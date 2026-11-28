@@ -1,0 +1,24 @@
+# 运行态与本地缓存（派生数据，不入库）
+__pycache__/
+*.py[cod]
+.*_cache.json
+.mem_report.html
+snapshot*.json
+*.log
+*.tmp
+
+# 备份与历史快照
+*.bak*
+.bak-*/
+
+# 本地预览截图（含页面展示内容）
+preview/
+
+# WorkBuddy / 发布工具内部状态（永不入库）
+.workbuddy/
+*.genie
+
+# OS / 编辑器
+.DS_Store
+*.swp
+*~
