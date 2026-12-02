@@ -25,8 +25,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 META_PATH = os.path.join(BASE, "manager_meta.json")
-JJJL_URL = "http://fundf10.eastmoney.com/jjjl_{code}.html"
-HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "http://fundf10.eastmoney.com/"}
+JJJL_URL = "https://fundf10.eastmoney.com/jjjl_{code}.html"
+HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://fundf10.eastmoney.com/"}
 _ROW = re.compile(r"<td>(\d{4}-\d{2}-\d{2})</td><td>至今</td><td><a[^>]*>([^<]+)</a>")
 _TIMEOUT = 12
 _TTL = 3600          # 全部核对成功时的缓存有效期：1 小时

@@ -13,7 +13,7 @@ import re
 import statistics
 import sys
 
-PROJ = os.path.dirname(os.path.abspath(__file__))
+PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJ)
 import newgen_core as ng
 import permanent_core as pc
@@ -26,11 +26,6 @@ NAVS = json.load(open(PROJ + "/.newgen_nav_cache.json", encoding="utf-8"))["navs
 def build():
     s = ng.compute(force=True)
     block = ng.render_block(s)
-    # 走真实外壳，才能核对导航高亮与页面注入（与线上 /newgen 一致）。
-    tpl = open(server.core.REPORT_HTML, encoding="utf-8").read()
-    css = re.search(r"<style>(.*?)</style>", tpl, re.S).group(1)
-    js = re.search(r"<script>(.*?)</script>", tpl, re.S).group(1)
-    server._shell_assets = lambda: (css, js)
     html = server._shell("本板块数据截至 " + s["end"], block, ng.CSS, active="/newgen")
     return s, html
 

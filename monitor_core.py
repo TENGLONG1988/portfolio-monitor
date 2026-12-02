@@ -18,6 +18,7 @@
     python3 fund_monitor/local_monitor.py
 无参数，完全由 config.local.json 驱动。建议挂到每日定时任务。
 """
+import html as _html
 import json
 import os
 import re
@@ -41,8 +42,8 @@ XLSX = {
     "永久组合50": os.path.join(ROOT, "永久组合50.xlsx"),
 }
 
-NAV_API = "http://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex=1&pageSize=20"
-NAV_HEADERS = {"Referer": "http://fundf10.eastmoney.com/"}
+NAV_API = "https://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex=1&pageSize=20"
+NAV_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://fundf10.eastmoney.com/"}
 
 NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 
@@ -120,6 +121,12 @@ def _save_cache(cache):
 _NAV_RETRY = 1           # 瞬时失败重试次数（共 2 次尝试）
 _NAV_RETRY_PAUSE = 0.2   # 有界退避，不改变失败后由上层标「滞后」的 fail-closed 行为
 
+# 货币基金净值口径：东财 lsjz 的 DWJZ 对货币基金返回「每万份收益」
+# （如 0.3472），非单位净值 1.0000，直接乘份额会把权重放大约 3 倍。
+# 白名单内基金估值固定 1.0；净值日仍用接口真实日期推进，保留「有新净值触发
+# 重算」行为。此常量是唯一口径实现，server 历史回填也引用它，禁止另写一份。
+NAV_FIXED_ONE = frozenset({"001821"})
+
 
 def _fetch_nav(code, cache):
     """返回 {date: nav}，优先缓存；瞬时失败有界重试，仍失败返回空由上层标滞后。
@@ -134,8 +141,14 @@ def _fetch_nav(code, cache):
             req = urllib.request.Request(NAV_API.format(code=code), headers=NAV_HEADERS)
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            navs = {it["FSRQ"]: float(it["DWJZ"])
-                    for it in data.get("Data", {}).get("LSJZList", [])}
+            navs = {}
+            for it in (data.get("Data") or {}).get("LSJZList") or []:
+                d_str, v_str = it.get("FSRQ"), it.get("DWJZ")
+                if d_str and v_str:
+                    try:
+                        navs[d_str] = float(v_str)
+                    except (TypeError, ValueError):
+                        continue
             if navs:
                 cache[code] = navs
                 return navs
@@ -222,7 +235,7 @@ def _migrate_to_shares(store, cache):
             d = seed_nav_dates.get(code, anchor)  # 混合时点优先，缺省回退 anchor
             if d not in navs:
                 return False, "迁移失败 {}: {} 在 {} 无净值".format(combo, code, d)
-            nav = navs[d]
+            nav = 1.0 if code in NAV_FIXED_ONE else navs[d]
             fs[code] = {"date": d, "nav": nav, "share": actual[code] / nav}
         st["funds_state"] = fs
     return True, ""
@@ -273,7 +286,7 @@ def _compute(combo, c, st, cache):
         prev = fs_prev[code]
         if code in all_navs:
             d = latest_i[code]
-            nav = all_navs[code][d]
+            nav = 1.0 if code in NAV_FIXED_ONE else all_navs[code][d]
         else:
             d, nav = prev["date"], prev["nav"]
         values[code] = prev["share"] * nav
@@ -291,8 +304,8 @@ def _compute(combo, c, st, cache):
 
 
 # ============ HTML 报告 ============
-def _sparkline(hist, w=300, h=44):
-    pts = [h["rate"] for h in hist[-30:]]
+def _sparkline(hist, w=300, h=44, gid=0):
+    pts = [h_item["rate"] for h_item in hist[-30:]]
     if len(pts) < 2:
         return ""
     lo, hi = min(pts), max(pts)
@@ -301,22 +314,33 @@ def _sparkline(hist, w=300, h=44):
     coords = []
     for i, v in enumerate(pts):
         x = i * step
-        # 顶部 0~14 专供「最新 X pp」读数，曲线只画在 16~h-3：
-        # 物理隔离，避免右上读数被折线穿过（不依赖 SVG 描边兼容性）。
-        y = 16 + (1.0 - (v - lo) / rng) * (h - 19)
+        y = 5 + (1.0 - (v - lo) / rng) * (h - 10)
         coords.append("{:.1f},{:.1f}".format(x, y))
     poly = " ".join(coords)
+    area = "0,{h} {poly} {w},{h}".format(w=w, h=h, poly=poly)
     last = pts[-1]
+    # 文字读数独立放在 HTML 头部，彻底避免 SVG preserveAspectRatio="none" 导致字体横向拉伸
     return (
+        '<div class="spark-wrap">'
+        '<div class="spark-head">'
+        '<span>近 {n} 期偏离走势 · 区间 {lo:.2f}–{hi:.2f}pp</span>'
+        '<b>最新 {last:.2f}pp</b>'
+        '</div>'
+        '<div class="spark">'
         '<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" preserveAspectRatio="none">'
-        '<polyline fill="none" stroke="#d97706" stroke-width="2" points="{poly}"/>'
-        '<text x="{w}" y="11" fill="#9ca3af" font-size="10" text-anchor="end">最新 {last:.2f}pp</text>'
-        "</svg>"
-    ).format(w=w, h=h, poly=poly, last=last)
+        '<defs><linearGradient id="spg{gid}" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" stop-color="var(--futu)" stop-opacity="0.22"/>'
+        '<stop offset="100%" stop-color="var(--futu)" stop-opacity="0.0"/>'
+        '</linearGradient></defs>'
+        '<polygon fill="url(#spg{gid})" points="{area}"/>'
+        '<polyline fill="none" stroke="var(--futu)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" points="{poly}"/>'
+        '</svg></div></div>'
+    ).format(n=len(pts), lo=lo, hi=hi, last=last, w=w, h=h, poly=poly, area=area, gid=gid)
 
 
-def _gen_html(results, store, threshold):
-    os.makedirs(REPORT_DIR, exist_ok=True)
+def _gen_html(results, store, threshold, write_file=True):
+    if write_file:
+        os.makedirs(REPORT_DIR, exist_ok=True)
     report_date = max((r.get("date", "") or "" for r in results), default="")
 
     # ---- 汇总每个组合的展示数据（数据派生逻辑保持不变）----
@@ -390,7 +414,7 @@ def _gen_html(results, store, threshold):
         for f in x["funds"]:
             fund_rows.append(
                 '<li class="fund">'
-                '<div class="fhead"><span class="fname">{name}</span>'
+                '<div class="fhead"><span class="fname" title="{name}">{name}</span>'
                 '<span class="fcode">{code}</span>{lag}</div>'
                 '<div class="fbar"><span class="fbar-target" style="width:{t:.2f}%"></span>'
                 '<span class="fbar-actual" style="width:{a:.2f}%"></span></div>'
@@ -398,12 +422,13 @@ def _gen_html(results, store, threshold):
                 '<span class="{tone}">{sign}{d:.2f}pp {dir}</span></div>'
                 '<div class="fdate">{nav_txt} · {fdate}</div>'
                 '</li>'.format(
-                    name=f["name"], code=f["code"], lag=f["lag"], t=f["target"], a=f["act"],
+                    name=_html.escape(str(f["name"])), code=_html.escape(str(f["code"])),
+                    lag=f["lag"], t=f["target"], a=f["act"],
                     tone=f["tone"], sign="+" if f["diff"] >= 0 else "", d=f["diff"],
-                    dir=f["direction"], fdate=f["fdate"], nav_txt=f["nav_txt"],
+                    dir=f["direction"], fdate=_html.escape(str(f["fdate"])), nav_txt=f["nav_txt"],
                 )
             )
-        spark = _sparkline(x["hist"])
+        spark = _sparkline(x["hist"], gid=i)
         init_txt = ("初始监控 {init} · ".format(init=x["init_date"])) if x["init_date"] else ""
         # 回测补齐标注直接随 HTML 输出（不依赖 JS 后注入）：走势含估算点，非逐日实盘记录。
         est_tag = ('<span class="est-tag" title="该组合缺逐日历史；走势由恒定份额+历史净值回测，'
@@ -427,125 +452,217 @@ def _gen_html(results, store, threshold):
             '</div>'
             '</div>'.format(
                 alert_cls=" is-alert" if x["status"] == "预警" else "",
-                i=i, combo=x["combo"], bar=bar, pct=pct, dev=x["dev"],
+                i=i, combo=_html.escape(str(x["combo"])), bar=bar, pct=pct, dev=x["dev"],
                 tag=tag, tag_cls=tag_cls, est=est_tag,
-                init=init_txt, date=x["latest"], md=x["max_fund_dev"],
+                init=init_txt, date=_html.escape(str(x["latest"])), md=x["max_fund_dev"],
                 spark=spark, thr=threshold, rows="".join(fund_rows),
             )
         )
+    n_total = len(items)
+    n_alert = sum(1 for x in items if x["status"] == "预警")
+    n_warn = sum(1 for x in items if x["status"] != "预警" and x["dev"] >= threshold * 0.85)
+    top = items[0] if items else None
+    if top:
+        gap = threshold - top["dev"]
+        top_sub = ("超出阈值 +{:.2f}pp".format(-gap)) if gap < 0 else ("距阈值余 {:.2f}pp".format(gap))
+        top_val = "{:.2f}pp".format(top["dev"])
+        top_name = _html.escape(str(top["combo"]))
+    else:
+        top_sub, top_val, top_name = "—", "—", "—"
+    alert_cls_kpi = "is-bad" if n_alert > 0 else ("is-warn" if n_warn > 0 else "is-ok")
+    alert_txt = "超标 {} 个".format(n_alert) if n_alert > 0 else ("留意 {} 个".format(n_warn) if n_warn > 0 else "全部正常")
+    kpi_html = (
+        '<section class="kpi-strip">'
+        '<div class="kpi-card"><span>监控组合</span><b>{n} 个</b><small>恒定份额 · 实时估值</small></div>'
+        '<div class="kpi-card {acls}"><span>调仓预警</span><b>{atxt}</b><small>超标 {na} · 留意 {nw} · 阈值 {thr:.1f}pp</small></div>'
+        '<div class="kpi-card"><span>最高偏离 · {tn}</span><b>{tv}</b><small>{ts}</small></div>'
+        '</section>'
+    ).format(n=n_total, acls=alert_cls_kpi, atxt=alert_txt, na=n_alert, nw=n_warn,
+             thr=threshold, tn=top_name, tv=top_val, ts=top_sub) if items else ""
+
     rank_html = (
+        kpi_html +
         '<section class="rank">'
-        '<div class="rank-h">组合列表 <span>按偏离率由高到低 · 满格即阈值 {thr:.0f}pp · 点组合展开基金明细</span></div>'
+        '<div class="rank-h"><b>组合偏离排行</b><span>按偏离率降序 · 满格即阈值 {thr:.0f}pp · 点击展开基金明细</span></div>'
         '{rows}'
         '</section>'
     ).format(thr=threshold, rows="".join(rank_rows))
 
     css = """
-:root{--bg:#f4f6f9;--card:#fff;--ink:#1a1d24;--muted:#8b93a1;--line:#eceef2;
---brand:#3b6fd4;--over:#d64545;--under:#2e9e6b;--flat:#9aa1ae;--accent:#c8892b;
---track:#eef0f4;--faint:#b6bdc9;--faint2:#aab0bb;--faint3:#b3b9c4;--faint4:#7d8696;
---strong:#5a6170;--target:#c9d3e8;--soft-blue:#6fa0e6;--soft-ok:#eaf6f0;
---soft-warn:#faf1e2;--soft-bad:#fbeaea;--alert-line:#f0c9c6;--lag-bg:#faf3e8;
---shadow:0 1px 3px rgba(20,30,50,.03)}
-html[data-theme="dark"]{--bg:#14161a;--card:#1e2128;--ink:#e8eaf0;--muted:#9aa2b2;--line:#303440;
---brand:#6d9bf0;--over:#f0736f;--under:#4fc08d;--flat:#8b93a1;--accent:#e0ab5a;
---track:#2b2f39;--faint:#6f7889;--faint2:#7e8796;--faint3:#737b8b;--faint4:#aeb6c4;
---strong:#c9cfdb;--target:#3a465e;--soft-blue:#5a86c9;--soft-ok:#1d3a30;
---soft-warn:#3d3220;--soft-bad:#40272a;--alert-line:#663733;--lag-bg:#3d3220;
---shadow:0 1px 4px rgba(0,0,0,.25)}
+:root{
+--futu:#002fa7;--futu-soft:rgba(0,47,167,.10);--futu-line:rgba(0,47,167,.28);
+--bg:#f6f6f4;--topbar-bg:#fbfbfa;
+--card:#fbfbfa;--surface:#f0f0ed;--surface-2:#e8e8e3;--row-hover:#f1f1ee;
+--ink:#111315;--muted:#686d72;--line:#d6d6d3;--line-strong:#bfbfba;--grid-line:#e7e7e2;
+--brand:#002fa7;--brand-soft:rgba(0,47,167,.10);
+--over:#b42318;--under:#087a5b;--flat:#686d72;--accent:#8a4b0f;--violet:#6b5ca8;
+--track:#e4e4df;--faint:#9a9b95;--faint2:#686d72;--faint3:#82837d;--faint4:#3a3f44;
+--strong:#3a3f44;--target:#c4c4be;--soft-blue:#002fa7;
+--soft-ok:rgba(8,122,91,.10);--soft-warn:rgba(138,75,15,.10);--soft-bad:rgba(180,35,24,.10);
+--alert-line:rgba(180,35,24,.30);--lag-bg:rgba(138,75,15,.10);
+--glass:rgba(251,251,250,.97);
+--shadow:0 1px 3px rgba(17,19,21,.05);
+--shadow-lg:0 8px 24px rgba(17,19,21,.13);
+--num:"DIN Alternate","DIN Condensed","Bahnschrift","Roboto","Inter",ui-monospace,"SF Mono",sans-serif;
+--mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace
+}
+html[data-theme="dark"]{
+--futu:#8fa9ff;--futu-soft:rgba(143,169,255,.16);--futu-line:rgba(143,169,255,.38);
+--bg:#0e0f11;--topbar-bg:#16181b;
+--card:#16181b;--surface:#1b1d20;--surface-2:#23262a;--row-hover:#191b1e;
+--ink:#ececea;--muted:#858b92;--line:#2a2d31;--line-strong:#3a3e44;--grid-line:#22252a;
+--brand:#8fa9ff;--brand-soft:rgba(143,169,255,.16);
+--over:#ff9a91;--under:#6ed7b5;--flat:#858b92;--accent:#f0b66c;--violet:#a89bf0;
+--track:#26292e;--faint:#6b7076;--faint2:#858b92;--faint3:#757a81;--faint4:#b6b9bd;
+--strong:#b6b9bd;--target:#3a3e44;--soft-blue:#8fa9ff;
+--soft-ok:rgba(110,215,181,.14);--soft-warn:rgba(240,182,108,.14);--soft-bad:rgba(255,154,145,.14);
+--alert-line:rgba(255,154,145,.35);--lag-bg:rgba(240,182,108,.14);
+--glass:rgba(22,24,27,.97);
+--shadow:0 1px 3px rgba(0,0,0,.4);
+--shadow-lg:0 10px 30px rgba(0,0,0,.7);
+--num:"DIN Alternate","DIN Condensed","Bahnschrift","Roboto","Inter",ui-monospace,"SF Mono",sans-serif;
+--mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace
+}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);
-font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
--webkit-font-smoothing:antialiased}
-.wrap{max-width:720px;margin:0 auto;padding:24px 16px 48px}
-.page-head{margin-bottom:18px}
-h1{font-size:21px;font-weight:600;letter-spacing:.3px;margin:0 0 5px}
-.page-sub{color:var(--muted);font-size:12.5px;display:flex;flex-wrap:wrap;gap:6px 14px}
-.page-sub .dot::before{content:"·";margin-right:14px;color:var(--faint)}
+font:13.5px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Inter",sans-serif;
+-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+.wrap{max-width:1100px;margin:0 auto;padding:0 16px 48px}
+.topbar{position:sticky;top:0;z-index:40;margin:0 -16px 12px;padding:0 16px;
+background:var(--topbar-bg);border-bottom:1px solid var(--line);box-shadow:0 1px 2px rgba(0,0,0,.03)}
+.topbar-in{max-width:1068px;margin:0 auto;min-height:54px;display:flex;align-items:center;gap:16px;justify-content:space-between;flex-wrap:wrap}
+.brand-box{display:flex;align-items:center;gap:10px;min-width:0;padding:8px 0}
+.brand-mark{width:30px;height:30px;border:1px solid var(--futu-line);border-radius:2px;background:var(--futu-soft);
+display:flex;align-items:center;justify-content:center;flex-shrink:0;
+font:700 12px/1 var(--num);color:var(--futu);letter-spacing:.02em}
+.page-head{margin-bottom:12px;position:relative;display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:16px;font-weight:500;letter-spacing:-.01em;margin:0;line-height:1.25;display:flex;align-items:center;gap:7px}
+.brand-slogan{color:var(--muted);font-size:11px;font-weight:400;line-height:1.4;margin-top:3px;letter-spacing:.01em}
+.status-bar{display:flex;align-items:center;flex-wrap:wrap;gap:4px 14px;
+background:var(--surface);border:1px solid var(--line);border-radius:6px;
+padding:7px 12px;margin:0 0 12px;font-variant-numeric:tabular-nums}
+.status-bar .sep{color:var(--line-strong)}
+.page-sub{color:var(--muted);font-size:11.5px;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;font-variant-numeric:tabular-nums}
+.page-sub b{color:var(--ink);font:600 11.5px/1 var(--num)}
+.page-sub .dot::before{content:"|";margin-right:10px;color:var(--line-strong)}
 .page-sub span:first-child .dot::before{content:""}
-.theme-btn{position:absolute;top:0;right:0;background:var(--card);color:var(--muted);
-border:1px solid var(--line);border-radius:8px;padding:5px 11px;font-size:12px;cursor:pointer;
-font-family:inherit;line-height:1.4}
-.theme-btn:hover{color:var(--ink);border-color:var(--faint)}
-.page-head{position:relative}
-.rank{background:var(--card);border:1px solid var(--line);border-radius:16px;
-padding:16px 20px;margin-bottom:18px;box-shadow:var(--shadow)}
-.rank-h{font-size:13.5px;font-weight:600;margin-bottom:8px}
-.rank-h span{font-weight:400;color:var(--muted);font-size:11.5px;margin-left:6px}
-.rank-row{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--line);
-color:inherit;text-decoration:none;cursor:pointer;border-radius:4px}
-.rank-row:hover .rank-name{color:var(--brand)}
-.rank-no{width:18px;color:var(--faint);font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}
-.rank-name{min-width:74px;flex-shrink:0;font-size:13px;font-weight:500;white-space:nowrap}
-.rank-track{position:relative;flex:1;height:7px;border-radius:4px;background:var(--track);overflow:hidden}
-.rank-track i{display:block;height:100%;border-radius:4px}
-.rank-go{color:var(--faint);font-size:18px;line-height:1;width:10px;text-align:right;
-transition:transform .18s ease}
-.combo-item.open .rank-go{transform:rotate(90deg);color:var(--brand)}
-.bar-ok{background:var(--soft-blue)}.bar-warn{background:var(--accent)}.bar-red{background:var(--over)}
-.rank-val{width:62px;text-align:right;font-size:14px;font-weight:650;font-variant-numeric:tabular-nums}
-.rank-val i{font-size:11px;font-style:normal;color:var(--muted);margin-left:1px}
-.est-tag{color:var(--accent);background:var(--soft-warn);border-radius:4px;
-padding:1px 6px;font-size:10px;margin-left:6px;white-space:nowrap;cursor:help}
-.tag{width:40px;text-align:center;font-size:11px;padding:2px 0;border-radius:6px;flex-shrink:0}
+.live-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--under);margin-right:5px;vertical-align:middle}
+.theme-btn{background:var(--surface);color:var(--strong);border:1px solid var(--line-strong);
+border-radius:5px;padding:5px 11px;font-size:12px;font-weight:550;cursor:pointer;font-family:inherit;
+line-height:1.35;transition:all .14s ease;white-space:nowrap}
+.theme-btn:hover{color:var(--futu);border-color:var(--futu);background:var(--futu-soft)}
+.pm-range{display:inline-flex;gap:2px;padding:2px;background:var(--surface);border:1px solid var(--line);border-radius:5px;margin-left:auto}
+.pm-range button{background:transparent;border:0;color:var(--muted);font:550 11.5px/1.3 inherit;padding:3.5px 9px;border-radius:3.5px;cursor:pointer;transition:all .12s ease;font-variant-numeric:tabular-nums}
+.pm-range button:hover{color:var(--ink)}
+.pm-range button.on{background:var(--futu-soft);color:var(--futu);font-weight:700}
+.kpi-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;margin-bottom:12px;
+background:var(--card);border:1px solid var(--line);border-top:2px solid var(--futu);border-radius:8px;overflow:hidden;box-shadow:var(--shadow)}
+.kpi-card{background:transparent;border:0;border-right:1px solid var(--line);border-radius:0;padding:14px 18px;
+display:flex;flex-direction:column;gap:4px;position:relative;overflow:hidden}
+.kpi-card:last-child{border-right:0}
+.kpi-card span{font-size:11.5px;font-weight:500;color:var(--muted)}
+.kpi-card b{font:700 25px/1.18 var(--num);font-variant-numeric:tabular-nums;color:var(--ink);letter-spacing:-.01em}
+.kpi-card small{font-size:11.5px;color:var(--faint2);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi-card.is-ok b{color:var(--under)}
+.kpi-card.is-warn b{color:var(--futu)}
+.kpi-card.is-bad{background:var(--soft-bad)}
+.kpi-card.is-bad b{color:var(--over)}
+.rank{background:var(--card);border:1px solid var(--line);border-radius:8px;
+padding:16px 18px;margin-bottom:14px;box-shadow:var(--shadow)}
+.rank-h{margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;
+padding-bottom:11px;border-bottom:1px solid var(--line)}
+.rank-h b{font-size:15px;font-weight:700;display:inline-flex;align-items:center;gap:8px}
+.rank-h b::before{content:"";width:3.5px;height:15px;border-radius:2px;background:var(--futu);display:inline-block}
+.rank-h span{font-weight:400;color:var(--muted);font-size:11.5px}
+.rank-row{display:flex;align-items:center;gap:12px;padding:11px 10px;margin:0 -10px;
+color:inherit;text-decoration:none;cursor:pointer;border-radius:5px;transition:background .12s ease}
+.rank-row:hover{background:var(--row-hover)}
+.rank-row:hover .rank-name{color:var(--futu)}
+.rank-no{width:20px;height:20px;border-radius:4px;background:var(--surface-2);color:var(--muted);
+font:700 11.5px/1 var(--num);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+#c1 .rank-no{background:var(--over);color:#fff}
+#c2 .rank-no{background:var(--futu);color:#fff}
+#c3 .rank-no{background:var(--accent);color:#fff}
+.rank-name{min-width:98px;flex-shrink:0;font-size:14px;font-weight:600;white-space:nowrap}
+.rank-track{position:relative;flex:1;height:6px;border-radius:3px;background:var(--track);overflow:hidden}
+.rank-track i{display:block;height:100%;border-radius:3px;transition:width .24s ease}
+.rank-go{color:var(--faint);font-size:17px;line-height:1;width:14px;text-align:center;transition:transform .16s ease,color .14s ease}
+.combo-item.open .rank-go{transform:rotate(90deg);color:var(--futu)}
+.bar-ok{background:var(--brand)}.bar-warn{background:var(--futu)}.bar-red{background:var(--over)}
+.rank-val{width:76px;text-align:right;font:700 15.5px/1.2 var(--num);font-variant-numeric:tabular-nums}
+.rank-val i{font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;color:var(--muted);margin-left:2px}
+.est-tag{color:var(--futu);background:var(--futu-soft);border:1px solid var(--futu-line);border-radius:3px;
+padding:1px 6px;font-size:10.5px;font-weight:580;margin-left:8px;white-space:nowrap;cursor:help}
+.tag{width:46px;text-align:center;font-size:11px;font-weight:650;padding:2.5px 0;border-radius:4px;flex-shrink:0}
 .tag-ok{background:var(--soft-ok);color:var(--under)}
-.tag-warn{background:var(--soft-warn);color:var(--accent)}
+.tag-warn{background:var(--futu-soft);color:var(--futu)}
 .tag-red{background:var(--soft-bad);color:var(--over)}
-/* 组合行内折叠：基金明细嵌在行下方，默认收起 */
 .combo-item{border-bottom:1px solid var(--line)}
 .combo-item:last-child{border-bottom:none}
-.combo-item.is-alert{background:var(--soft-bad);margin:0 -10px;padding:0 10px;border-radius:8px}
-.combo-body{display:none;padding:2px 2px 16px}
+.combo-item.is-alert{background:var(--soft-bad);margin:4px -10px;padding:0 10px;border-radius:6px;border:1px solid var(--alert-line)}
+.combo-body{display:none;padding:6px 2px 16px}
 .combo-item.open .combo-body{display:block}
-.combo-meta{color:var(--muted);font-size:11.5px;margin:0 0 4px 28px}
-.spark{margin:8px 0 2px 28px;height:40px}
+.combo-meta{color:var(--muted);font-size:11.5px;margin:2px 0 8px 32px;font-variant-numeric:tabular-nums}
+.spark-wrap{margin:6px 0 10px 32px;background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:10px 14px 8px}
+.spark-head{display:flex;justify-content:space-between;align-items:baseline;font-size:11.5px;color:var(--muted);margin-bottom:5px;font-variant-numeric:tabular-nums}
+.spark-head b{color:var(--futu);font:700 12px/1.2 var(--num)}
+.spark{height:44px}
 .spark svg{display:block}
-.thresh-line{color:var(--muted);font-size:11.5px;border-top:1px solid var(--line);
-padding-top:10px;margin:6px 0 2px 28px}
-.funds{list-style:none;margin:0;padding:0}
-.fund{padding:13px 0;border-bottom:1px solid var(--line)}
-.fund:last-child{border-bottom:none;padding-bottom:0}
-.fhead{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
-.fname{font-size:13.5px;font-weight:500}
-.fcode{color:var(--faint2);font-size:11px;font-variant-numeric:tabular-nums}
-.lag{color:var(--accent);background:var(--lag-bg);border-radius:4px;padding:0 6px;font-size:10px}
-.fbar{position:relative;height:5px;border-radius:3px;background:var(--track);margin:9px 0 7px;overflow:hidden}
-.fbar-target{position:absolute;left:0;top:0;height:100%;background:var(--target);border-radius:3px}
-.fbar-actual{position:absolute;left:0;top:0;height:100%;background:var(--brand);
-border-radius:3px;opacity:.85}
-.fstats{display:flex;justify-content:space-between;gap:10px;font-size:12px;color:var(--muted);
-font-variant-numeric:tabular-nums}
-.fstats b{color:var(--strong);font-weight:600}
-.fstats .over{color:var(--over);font-weight:600}
-.fstats .under{color:var(--under);font-weight:600}
-.fstats .flat{color:var(--flat)}
+.thresh-line{color:var(--muted);font-size:11.5px;margin:8px 0 8px 32px}
+.funds{list-style:none;margin:0;padding:0 0 0 32px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px}
+.fund{padding:10px 12px;background:var(--surface);border:1px solid var(--line);border-radius:6px;transition:border-color .12s ease}
+.fund:hover{border-color:var(--futu-line)}
+.fhead{display:flex;align-items:center;gap:6px;flex-wrap:nowrap}
+.fname{font-size:13px;font-weight:600;color:var(--ink);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fcode{color:var(--muted);font:600 11px/1.2 var(--num);background:var(--surface-2);padding:2px 5px;border-radius:3px;flex-shrink:0}
+.lag{color:var(--accent);background:var(--lag-bg);border-radius:3px;padding:1px 5px;font-size:10px;font-weight:650;flex-shrink:0}
+.fbar{position:relative;height:5px;border-radius:2px;background:var(--track);margin:8px 0 6px;overflow:hidden}
+.fbar-target{position:absolute;left:0;top:0;height:100%;background:var(--target);border-radius:2px}
+.fbar-actual{position:absolute;left:0;top:0;height:100%;background:var(--brand);border-radius:2px}
+.fstats{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.fstats b{color:var(--strong);font:650 12px/1.2 var(--num)}
+.fstats .over{color:var(--over);font:700 12px/1.2 var(--num)}
+.fstats .under{color:var(--under);font:700 12px/1.2 var(--num)}
+.fstats .flat{color:var(--flat);font:600 12px/1.2 var(--num)}
 .fdate{color:var(--faint3);font-size:10.5px;margin-top:3px;font-variant-numeric:tabular-nums}
-.fdate b{color:var(--faint4);font-weight:600}
-.foot{text-align:center;color:var(--faint2);font-size:11.5px;margin-top:26px}
-.rank-tip{color:var(--muted);font-size:11.5px;margin:10px 2px 0}
-@media(max-width:480px){
-.wrap{padding:16px 12px 36px}
-h1{font-size:19px}
-.rank{padding:14px 14px}
-.rank-name{min-width:64px;font-size:12px}
-.rank-h span{display:block;margin:3px 0 0}
-.combo-meta,.spark,.thresh-line{margin-left:0}
+.fdate b{color:var(--faint4);font:600 11px/1 var(--num)}
+.sec-meta{margin-top:14px;padding-top:12px;border-top:1px solid var(--line);display:grid;grid-template-columns:1fr;gap:8px}
+.sec-note{font-size:11.5px;color:var(--muted);line-height:1.68;font-variant-numeric:tabular-nums}
+.sec-note b{color:var(--strong);font-weight:600}
+.foot{text-align:center;color:var(--faint2);font-size:11px;margin-top:26px;letter-spacing:.02em}
+@media(max-width:720px){
+.wrap{padding:0 10px 36px}
+.topbar{margin:0 -10px 10px;padding:0 10px}
+h1{font-size:15.5px}
+.kpi-strip{grid-template-columns:1fr}
+.kpi-card{padding:11px 14px;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.kpi-card:last-child{border-bottom:0}
+.kpi-card b{font-size:20px}
+.kpi-card small{flex-basis:100%}
+.rank{padding:14px 12px}
+.rank-name{min-width:74px;font-size:13px}
+.combo-meta,.spark-wrap,.thresh-line,.funds{margin-left:0;padding-left:0}
+.funds{grid-template-columns:1fr}
 }
 """
 
     body = """
 <div class="wrap">
-<div class="page-head">
-<h1>大龙的基金组合监控</h1>
-<div class="page-sub">
-<span>组合数据截至 <b>{date}</b></span>
-<span class="dot">阈值 {thr:.1f}pp</span>
-</div>
+<div class="topbar"><div class="topbar-in">
+<div class="brand-box">
+<span class="brand-mark" aria-label="大龙监控标识">DL</span>
+<div><h1>大龙的基金组合监控</h1>
+<div class="brand-slogan">做一个没有感情的执行机器。</div>
+</div></div>
 <button class="theme-btn" id="themeBtn" type="button" aria-label="切换夜间模式">🌙 夜间</button>
+</div></div>
+<div class="status-bar">
+<span><i class="live-dot"></i>组合数据截至 <b>{date}</b></span>
+<span class="sep">·</span>
+<span>阈值 <b>{thr:.1f}pp</b></span>
 </div>
 <div class="view1" id="view1">
 {rank}
-<p class="rank-tip">点击组合展开其基金明细，其他组合保持可见 · 按偏离率由高到低</p>
 </div>
 <div class="foot">恒定份额假设 · 仅跟踪偏离，不构成投资建议</div>
 </div>
@@ -557,7 +674,7 @@ h1{font-size:19px}
     document.documentElement.setAttribute('data-theme',t);
     btn.textContent=(t==='dark')?'☀ 日间':'🌙 夜间';
   }}
-  try{{ applyTheme(localStorage.getItem(KEY)||'light'); }}catch(e){{ applyTheme('light'); }}
+  try{{ applyTheme(localStorage.getItem(KEY)||'dark'); }}catch(e){{ applyTheme('dark'); }}
   btn.addEventListener('click',function(){{
     var cur=document.documentElement.getAttribute('data-theme')==='dark'?'dark':'light';
     var next=cur==='dark'?'light':'dark';
@@ -592,9 +709,11 @@ h1{font-size:19px}
             '<title>大龙的基金组合监控</title><style>{}</style></head><body>{}</body></html>').format(
                 css, body)
 
-    with open(REPORT_HTML, "w", encoding="utf-8") as f:
-        f.write(html)
-    _log("报告已生成: {}".format(REPORT_HTML))
+    if write_file:
+        with open(REPORT_HTML, "w", encoding="utf-8") as f:
+            f.write(html)
+        _log("报告已生成: {}".format(REPORT_HTML))
+    return html
 
 
 def _recompute_dev(c, actual):

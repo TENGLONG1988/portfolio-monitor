@@ -10,7 +10,7 @@
 """
 import json, re, sys
 import os
-PROJ = os.path.dirname(os.path.abspath(__file__))
+PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJ)
 import server, permanent_core as p
 

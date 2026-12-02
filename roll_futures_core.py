@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""四大股指期货滚期指对比引擎（IC / IF / IH / IM，单一回测内核 + 单一图表内核）。
+
+口径（第一性原理修正版）：
+- 品种：IC(中证500, 200元/点)、IF(沪深300, 300元/点)、IH(上证50, 300元/点)、IM(中证1000, 200元/点)，各滚 1 手真实月合约。
+- 资金：每品种期货账户初始现金 254291 元；净值 = (现金 + 累计盯市 − 累计手续费) / 现金 × 100。
+- 策略与物理时序：点差分位择时（500 日窗口，阈值 0.60，近/季月点差率，严格因果无未来函数）。
+  仅在当前持仓到期日收盘决策并同步平旧开新（2 腿手续费万 0.24 单边），次日无缝衔接新合约盯市，
+  彻底消除「1 日未来函数」与「换月日 1 天 PnL 空窗」。
+- 统计口径（统一调用 metrics.futures_stats）：
+  - 累计/年化均以初始基准 100.0 为分母（真实计入首日建仓费），年化按真实日历天 CAGR；
+  - 波动率与夏普按固定初始现金日盈亏率 (Δ权益 / 初始现金) × √252 计算，杜绝穿仓负分母反转与除零崩溃；
+  - 账户权益曾跌破 0（理论穿仓）时卡玛比率标「—」，且页面动态派生所有穿仓品种与日期，不写死。
+- 缓存保鲜：复用 futures_engine.fetch_product（覆盖 today + 7 个月，所有未到期活跃合约持续增量更新），
+  线程安全 Singleflight TTL 缓存 + 原子写盘。
+"""
+import datetime
+import json
+import os
+import sys
+
+_BASE = os.path.dirname(os.path.abspath(__file__))
+if _BASE not in sys.path:
+    sys.path.insert(0, _BASE)
+
+import futures_engine as fe
+from cache_io import TTLCache, atomic_write_json, read_json
+from metrics import RF, futures_stats
+
+SPECS = fe.SPECS
+ORDER = fe.ORDER
+CASH = 254291.0
+FEE_RATE = fe.FEE_RATE
+WINDOW = fe.WINDOW
+HI = fe.HI
+MARGIN_RATE = 0.12
+
+CACHE_FILE = os.path.join(_BASE, ".roll_futures_cache.json")
+_CACHE = TTLCache(ttl=1800)
+
+COLORS = {
+    "IC": "var(--rf-ic)", "IF": "var(--rf-if)",
+    "IH": "var(--rf-ih)", "IM": "var(--rf-im)",
+}
+
+RF_CSS = """
+<style>
+.rf-panel{--rf-ic:#002fa7;--rf-if:#8a4b0f;--rf-ih:#087a5b;--rf-im:#6b5ca8;
+background:var(--card);border:1px solid var(--line);border-radius:8px;
+padding:16px 18px;margin-bottom:14px;box-shadow:var(--shadow)}
+html[data-theme="dark"] .rf-panel{--rf-ic:#8fa9ff;--rf-if:#f0b66c;--rf-ih:#6ed7b5;--rf-im:#a89bf0}
+.rf-head{margin-bottom:12px;padding-bottom:11px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px}
+.rf-head b{font-size:15px;font-weight:700;color:var(--ink);display:inline-flex;align-items:center;gap:8px}
+.rf-head b::before{content:"";width:3.5px;height:15px;border-radius:2px;background:var(--futu);display:inline-block}
+.rf-head span{font-weight:400;color:var(--muted);font:400 11.5px/1.3 var(--num);font-variant-numeric:tabular-nums}
+.rf-ctrl{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:2px 0 10px}
+.rf-legend{display:flex;gap:6px;flex-wrap:wrap}
+.rf-legend button{display:inline-flex;align-items:center;gap:6px;background:var(--surface);
+border:1px solid var(--line-strong);border-radius:4px;padding:4.5px 9.5px;font-size:12px;font-weight:600;
+color:var(--ink);cursor:pointer;transition:all .12s ease;font-variant-numeric:tabular-nums}
+.rf-legend button:hover{border-color:var(--sw)}
+.rf-legend button i{width:8px;height:8px;border-radius:2px;background:var(--sw);flex-shrink:0}
+.rf-legend button em{font:700 12.5px/1.2 var(--num);color:var(--sw);margin-left:2px}
+.rf-legend button.off{opacity:.36;filter:grayscale(.4)}
+.rf-chart{margin:4px 0 2px;position:relative}
+.rf-chart canvas{display:block;width:100%;height:310px;touch-action:none}
+.rf-hint{color:var(--faint2);font-size:11px;margin:5px 0 14px}
+.rf-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0 0 12px}
+.rf-mcard{position:relative;overflow:hidden;border:1px solid var(--line);border-top:2px solid var(--sw);border-radius:6px;padding:12px 14px;
+background:var(--surface);transition:border-color .14s ease}
+.rf-mcard:hover{border-color:var(--line-strong);border-top-color:var(--sw)}
+.rf-mhead{display:flex;align-items:center;gap:7px;font-size:14px;font-weight:700;
+color:var(--ink);margin-bottom:3px;flex-wrap:wrap}
+.rf-mhead i{width:8px;height:8px;border-radius:2px;background:var(--sw);flex-shrink:0}
+.rf-badge{font-size:10.5px;font-weight:650;padding:1.5px 6px;border-radius:3px;margin-left:auto}
+.rf-badge.is-blow{background:var(--soft-bad);color:var(--over)}
+.rf-badge.is-safe{background:var(--soft-ok);color:var(--under)}
+.rf-msub{font:500 11px/1.4 var(--num);color:var(--muted);margin-bottom:8px;padding-bottom:7px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+.rf-mgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px 18px}
+.rf-mrow{display:flex;justify-content:space-between;align-items:baseline;gap:6px;
+padding:3px 0;font-size:12px;border-bottom:1px solid var(--line)}
+.rf-mrow:nth-last-child(-n+2){border-bottom:0}
+.rf-mrow span{color:var(--muted)}
+.rf-mrow em{font:700 13px/1.2 var(--num);font-variant-numeric:tabular-nums;color:var(--ink)}
+.rf-mrow em.up{color:var(--over)}
+.rf-mrow em.down{color:var(--under)}
+.rf-fs{position:fixed;inset:0;z-index:9999;background:var(--bg);padding:16px 20px;
+display:flex;flex-direction:column;overflow:auto}
+.rf-fs[hidden]{display:none}
+.rf-fs-bar{display:flex;align-items:center;gap:10px;padding-bottom:12px;
+font-size:13.5px;font-weight:660;color:var(--ink)}
+.rf-fs-bar>span{margin-right:auto}
+.rf-fs-bar button{background:var(--surface);color:var(--strong);border:1px solid var(--line-strong);
+border-radius:8px;padding:5px 12px;font-size:11.5px;font-weight:580;cursor:pointer;margin-left:8px}
+.rf-fs-body{flex:1;position:relative;min-height:320px}
+.rf-fs-body canvas{width:100%;height:100%;display:block;touch-action:none}
+.rf-note{color:var(--muted);font-size:11px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line);font-variant-numeric:tabular-nums;line-height:1.72}
+.rf-note b{color:var(--strong);font-weight:620}
+.rf-risk{background:var(--soft-bad);border:1px solid var(--alert-line);border-left:3.5px solid var(--over);border-radius:6px;padding:11px 14px;
+font-size:12px;color:var(--strong);line-height:1.68}
+.rf-risk>b{display:block;color:var(--over);font-size:12.5px;font-weight:720;margin-bottom:4px}
+.rf-risk .warn{color:var(--over);font-weight:600;margin-top:4px}
+@media(max-width:720px){.rf-panel{padding:16px 14px}.rf-metrics{grid-template-columns:1fr;gap:10px}
+.rf-chart canvas{height:235px}.pm-range{margin-left:0}}
+</style>
+"""
+
+
+def _load_cache():
+    d = read_json(CACHE_FILE)
+    if isinstance(d, dict) and all(k in d for k in ORDER):
+        return d
+    return None
+
+
+def _fetch_all():
+    """抓四品种真实月合约（覆盖至 today+7月且刷新所有活跃合约）+ 现货指数。"""
+    cached = _load_cache() or {k: {"fut": {}, "spot": {}} for k in ORDER}
+    out = {}
+    for code in ORDER:
+        prev = cached.get(code, {})
+        prod = fe.fetch_product(code, cached_fut=prev.get("fut"),
+                                cached_spot=prev.get("spot"), full=False)
+        if not prod:
+            return None
+        out[code] = prod
+    atomic_write_json(CACHE_FILE, out)
+    return out
+
+
+def _compute_uncached():
+    data = _fetch_all()
+    if not data:
+        return None
+
+    spot_sets = [set(data[k]["spot"]) for k in ORDER]
+    common = set.intersection(*spot_sets)
+    if not common:
+        return None
+    max_common = max(common)
+
+    full = {}
+    metas = {}
+    for k in ORDER:
+        fut, spot = data[k]["fut"], data[k]["spot"]
+        meta = fe.build_meta(k, fut)
+        if not meta:
+            return None
+        metas[k] = meta
+        full[k] = sorted(d for d in spot if d <= max_common
+                         and fe.candidates(fut, spot, meta, d, datetime.date.fromisoformat(d)))
+
+    full_sets = {k: set(full[k]) for k in ORDER}
+    dates = sorted(d for d in common if all(d in full_sets[k] for k in ORDER))
+    if len(dates) < 250:
+        return None
+
+    lines = {}
+    blowups = []
+    for code in ORDER:
+        spec = SPECS[code]
+        fut, spot, meta = data[code]["fut"], data[code]["spot"], metas[code]
+        near, far, _, qmap = fe.gap_signals(fut, spot, meta, full[code], WINDOW)
+        sim = fe.simulate_roll(fut, meta, dates, near, far, qmap,
+                               mult=spec["mult"], hi=HI, fee_rate=FEE_RATE,
+                               mode="spread_timing")
+        daily = sim["daily_pnl"]
+        fees = sim["cum_fee"]
+        acct = [CASH + daily[i] - fees[i] for i in range(len(dates))]
+        vals = [a / CASH * 100.0 for a in acct]
+        st = futures_stats(vals, dates, rf=RF, base=100.0)
+        if st.get("ever_negative"):
+            blowups.append({"code": code, "date": st["min_date"], "min_val": st["min_val"]})
+        c0 = sim["holdings"].get(dates[0])
+        px0 = fut.get(c0, {}).get(dates[0]) if c0 else None
+        notional0 = (px0 * spec["mult"]) if px0 else 0.0
+        lev0 = notional0 / CASH if CASH else 0.0
+        lines[code] = {
+            "key": code, "label": "{} {}".format(code, spec["name"]),
+            "color": COLORS[code], "width": 1.9,
+            "v": vals, "ev": sim["rolls"],
+            "ret": st["ret"], "ann": st["ann"], "mdd": st["mdd"],
+            "vol": st["vol"], "sharpe": st["sharpe"], "calmar": st["calmar"],
+            "ever_negative": st["ever_negative"],
+            "min_val": st["min_val"], "min_date": st["min_date"],
+            "notional0": notional0, "lev0": lev0,
+            "n_rolls": len(sim["rolls"]),
+            "fee_total": fees[-1] if fees else 0.0,
+            "pnl": daily[-1],
+        }
+
+    return {
+        "name": "滚期指", "dates": dates, "lines": lines,
+        "start": dates[0], "end": dates[-1], "points": len(dates),
+        "cash": CASH, "fee_rate": FEE_RATE, "window": WINDOW, "hi": HI,
+        "mult": {k: SPECS[k]["mult"] for k in ORDER},
+        "margin_rate": MARGIN_RATE * 100.0, "rf": RF * 100.0,
+        "order": list(ORDER), "blowups": blowups,
+    }
+
+
+def compute(force=False):
+    """产出四品种对比结果（线程安全 Singleflight TTL 缓存）。失败返回 None。"""
+    return _CACHE.get_or_compute(_compute_uncached, force=force)
+
+
+def _chart_payload(series):
+    payload = {
+        "d": series["dates"],
+        "lines": [
+            {"key": k, "label": series["lines"][k]["label"],
+             "color": COLORS[k], "width": 1.9,
+             "v": [round(x, 3) for x in series["lines"][k]["v"]]}
+            for k in series["order"]
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _fmt_pct(v):
+    return "—" if v is None else "{:+.1f}%".format(v)
+
+
+def _fmt_ratio(v):
+    return "—" if v is None else "{:.2f}".format(v)
+
+
+def _metric_cards(series):
+    cards = []
+    for k in series["order"]:
+        L = series["lines"][k]
+        rows = [
+            ("ret", "累计收益", _fmt_pct(L["ret"]), "up" if L["ret"] >= 0 else "down"),
+            ("ann", "年化收益", _fmt_pct(L["ann"]),
+             ("up" if L["ann"] >= 0 else "down") if L["ann"] is not None else ""),
+            ("mdd", "最大回撤", _fmt_pct(L["mdd"]), "down"),
+            ("sharpe", "夏普率", _fmt_ratio(L["sharpe"]), ""),
+            ("vol", "年化波动", "{:.1f}%".format(L["vol"]), ""),
+            ("calmar", "卡玛比率", _fmt_ratio(L["calmar"]), ""),
+            ("n_rolls", "展期次数", "{} 次".format(L["n_rolls"]), ""),
+            ("fee_total", "手续费", "¥{:,.0f}".format(L["fee_total"]), ""),
+        ]
+        body = "".join(
+            '<div class="rf-mrow"><span>{label}</span>'
+            '<em data-k="{k}" data-m="{m}"{cls}>{v}</em></div>'.format(
+                label=label, k=k, m=m, cls=(' class="' + cls + '"') if cls else '', v=v)
+            for m, label, v, cls in rows)
+        if L.get("ever_negative"):
+            badge = '<span class="rf-badge is-blow" title="{} 净值最低 {:.1f}">曾穿仓</span>'.format(
+                L["min_date"], L["min_val"])
+        else:
+            badge = '<span class="rf-badge is-safe">未穿仓</span>'
+        cards.append(
+            '<div class="rf-mcard" data-key="{k}" style="--sw:{c}">'
+            '<div class="rf-mhead"><i></i><b>{k} {name}</b>{badge}</div>'
+            '<div class="rf-msub">1 手 · {mult:g} 元/点 · 起点名义 ¥{notional:,.0f} · 起点杠杆 {lev:.1f}×</div>'
+            '<div class="rf-mgrid">{body}</div></div>'.format(
+                k=k, c=COLORS[k], name=SPECS[k]["name"], badge=badge,
+                mult=SPECS[k]["mult"], notional=L.get("notional0", 0.0),
+                lev=L.get("lev0", 0.0), body=body))
+    return '<div class="rf-metrics" id="rfMetrics">' + "".join(cards) + '</div>'
+
+
+RF_CHART_JS = r"""
+(function () {
+  var C = window.PMChart;
+  var dataEl = document.getElementById('rfData');
+  if (!C || !dataEl || !window.CanvasRenderingContext2D) return;
+  var D;
+  try { D = JSON.parse(dataEl.textContent); } catch (e) { return; }
+  var dates = D.d, lines = D.lines, n = dates.length;
+  if (!n) return;
+  lines.forEach(function (L) { L.on = true; });
+  var main = document.getElementById('rfCanvas');
+  var tip = document.getElementById('rfTip');
+  var fs = document.getElementById('rfFs');
+  var fsCanvas = document.getElementById('rfFsCanvas');
+  var fsTip = document.getElementById('rfFsTip');
+  if (!main) return;
+  var host = main.closest('.rf-panel') || document.documentElement;
+  var view = { a: 0, b: n - 1 }, MINSPAN = Math.min(20, n - 1);
+  var hover = -1, pinned = -1, gMain = null, gFs = null;
+  function shown() { return lines.filter(function (L) { return L.on !== false; }); }
+  function draw(canvas, tipEl) {
+    var env = C.prepCanvas(canvas); if (!env) return null;
+    var ctx = env.ctx, w = env.w, h = env.h;
+    var padL = w < 420 ? 48 : 56, padR = 16, padT = 14, padB = 28;
+    var pw = w - padL - padR, ph = h - padT - padB;
+    var i0 = Math.max(0, Math.floor(view.a)), i1 = Math.min(n - 1, Math.ceil(view.b));
+    var vis = shown();
+    var bd = C.bounds(vis.map(function (L) { return L.v; }), i0, i1, [100], 5);
+    var X = function (i) { return padL + (i - view.a) / Math.max(0.0001, view.b - view.a) * pw; };
+    var Y = function (v) { return padT + (bd.max - v) / Math.max(0.0001, bd.max - bd.min) * ph; };
+    ctx.font = '500 10.5px "DIN Alternate",ui-monospace,"SF Mono",Menlo,sans-serif'; ctx.lineWidth = 1;
+    var hit100 = false;
+    for (var v = bd.min; v <= bd.max + bd.step * 0.001; v += bd.step) {
+      var gy = Y(v);
+      var isZ = Math.abs(v - 100) < 0.01;
+      if (isZ) hit100 = true;
+      C.drawGridY(ctx, host, gy, padL, w, padR, isZ);
+      ctx.fillStyle = isZ ? (C.cv(host, '--strong') || '#475569') : (C.cv(host, '--faint2') || '#64748b');
+      ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText(C.fmt(v - 100, 0) + '%', padL - 8, gy);
+    }
+    if (!hit100 && bd.min < 100 && bd.max > 100) {
+      C.drawGridY(ctx, host, Y(100), padL, w, padR, true);
+    }
+    C.drawXAxis(ctx, host, function (i) { return dates[i]; }, view, i0, i1, w, h, padL, padR, padT, padB, ph, X);
+    vis.forEach(function (L, idx) {
+      var col = C.cv(host, L.color);
+      var pts = [];
+      for (var i = i0; i <= i1; i++) pts.push({ x: X(i), y: Y(L.v[i]) });
+      if (idx === 0 || vis.length === 1) {
+        C.fillArea(ctx, pts, padT + ph, padT, col, vis.length === 1 ? 0.17 : 0.085);
+      }
+      C.strokePts(ctx, pts, col, vis.length === 1 ? 2.2 : L.width);
+      if (i1 === n - 1 && pts.length) {
+        var lp = pts[pts.length - 1];
+        C.drawEndDot(ctx, host, lp.x, lp.y, col, 2.7);
+      }
+    });
+    var ai = hover >= 0 ? hover : pinned;
+    if (ai >= i0 && ai <= i1) {
+      var hx = X(ai);
+      C.drawCrosshair(ctx, host, hx, padT, ph, dates[ai], w, h, padB, padL, padR);
+      vis.forEach(function (L) {
+        C.drawFocusDot(ctx, host, hx, Y(L.v[ai]), C.cv(host, L.color), 3.3);
+      });
+      var rows = ['<div class="pf-tip-d">' + dates[ai] + '</div>'];
+      vis.forEach(function (L) {
+        rows.push('<div><i style="background:' + C.cv(host, L.color) + '"></i>' + L.label +
+                  '<em>' + C.fmt(L.v[ai] - 100, 1) + '%</em></div>');
+      });
+      C.placeTip(tipEl, rows.join(''), hx, w, padT);
+    } else if (tipEl) { tipEl.style.display = 'none'; }
+    return { padL: padL, pw: pw, padT: padT, ph: ph };
+  }
+  function redraw() {
+    gMain = draw(main, tip);
+    if (fs && !fs.hidden) gFs = draw(fsCanvas, fsTip);
+  }
+  var rangeCtrl = C.bindRange(document.getElementById('rfRange'), {
+    getHi: function () { return n - 1; },
+    getDate: function (i) { return dates[i]; },
+    view: view,
+    getMinSpan: function () { return MINSPAN; },
+    onChange: function () { hover = -1; pinned = -1; redraw(); }
+  });
+  C.bindInteractive({
+    main: main, fs: fs, fsCanvas: fsCanvas,
+    fsClose: document.getElementById('rfFsClose'),
+    fsReset: document.getElementById('rfFsReset'),
+    view: view, getHi: function () { return n - 1; }, getMinSpan: function () { return MINSPAN; },
+    getGeom: function (isFs) { return isFs ? gFs : gMain; },
+    onHover: function (idx) { hover = idx; },
+    onClick: function (p) { pinned = p.idx; hover = -1; return false; },
+    onReset: function () { view.a = 0; view.b = n - 1; hover = -1; pinned = -1; },
+    onViewport: function () { rangeCtrl.sync(); },
+    redraw: redraw
+  });
+  var legend = document.getElementById('rfLegend');
+  if (legend) {
+    Array.prototype.forEach.call(legend.querySelectorAll('button[data-key]'), function (btn) {
+      var L = lines.filter(function (x) { return x.key === btn.getAttribute('data-key'); })[0];
+      if (!L) return;
+      btn.style.setProperty('--sw', C.cv(host, L.color));
+      btn.addEventListener('click', function () {
+        L.on = !L.on;
+        btn.classList.toggle('off', !L.on);
+        btn.setAttribute('aria-pressed', L.on ? 'true' : 'false');
+        redraw();
+      });
+    });
+  }
+  redraw();
+})();
+"""
+
+
+def render_block(series):
+    """生成滚期指四品种对比完整 HTML 板块（首屏优先呈现曲线与可交互图例）。"""
+    if not series:
+        return ""
+    dates = series["dates"]
+    legend = "".join(
+        '<button type="button" data-key="{k}" aria-pressed="true" style="--sw:{c}">'
+        '<i></i>{label}<em>{s:+.1f}%</em></button>'.format(
+            k=k, c=COLORS[k], label=series["lines"][k]["label"], s=series["lines"][k]["ret"])
+        for k in series["order"])
+
+    blowups = series.get("blowups") or []
+    if blowups:
+        b_txt = "、".join("{} 于 {} 最低跌至 {:.1f}".format(
+            b["code"], b["date"], b["min_val"]) for b in blowups)
+        blowup_line = (
+            "历史窗口内 {} 曾出现账户权益转负（理论穿仓），说明该固定现金口径在极端行情下会击穿初始本金；"
+            "回测未做强平/追保模拟，不可直接用于实盘。"
+        ).format(b_txt)
+    else:
+        blowup_line = "历史窗口内四品种账户权益未转负，但极端行情仍可能击穿保证金；回测未做强平/追保模拟，不可直接用于实盘。"
+
+    note = ("共同窗口 {start} → {end}（{pts} 个交易日）· 初始基准 100（含首日建仓费）· "
+            "每品种滚 1 手真实月合约，期货现金 {cash:,.0f} 元 · "
+            "点差分位择时（500 日窗口，阈值 {hi:.2f}，近/季月点差率，仅在到期日收盘同步平旧开新，无未来函数、无换月空窗）· "
+            "手续费万 {fee:.2f} 单边（建仓 1 腿、换仓 2 腿，按品种乘数）· "
+            "乘数 IC/IM 200、IF/IH 300 元/点 · 年化按真实日历天 CAGR；"
+            "波动率与夏普按固定初始现金日盈亏率 (Δ权益/现金)×√252、无风险利率 {rf:.0f}% 计（避免穿仓负分母失真）· "
+            "IM 合约 2022-07-22 上市，故四品种对比窗口从该日起，各品种信号用自身完整历史预热").format(
+                start=dates[0], end=dates[-1], pts=len(dates), cash=series["cash"],
+                hi=series["hi"], fee=series["fee_rate"] * 10000, rf=series["rf"])
+    risk = ("<b>高杠杆与穿仓警示（必读）</b>"
+            "<div>四品种各滚 1 手、相同现金（¥{cash:,.0f}），杠杆随名义敞口各异。{blowup}</div>"
+            "<div class=\"warn\">回撤为逐日盯市口径，未计滑点、冲击成本与交割差异；"
+            "单品种深回撤远高于现货指数回撤，请按真实风险承受能力评估。</div>").format(
+                cash=series["cash"], blowup=blowup_line)
+    chart = (
+        '<div class="rf-chart" id="rfChart">'
+        '<canvas id="rfCanvas" role="img" aria-label="四品种滚期指净值对比：滚轮或双指缩放，点击曲线锁定当日读数"></canvas>'
+        '<div class="pf-tip" id="rfTip"></div></div>'
+        '<div class="rf-hint">点击上方品种胶囊隐藏/显示曲线 · 滚轮/双指缩放 · 拖动平移 · 双击复位 · 点击空白全屏</div>'
+        '<div class="rf-fs" id="rfFs" hidden>'
+        '<div class="rf-fs-bar"><span>滚期指走势 · 全屏</span>'
+        '<button type="button" id="rfFsReset">复位</button>'
+        '<button type="button" id="rfFsClose">关闭 ✕</button></div>'
+        '<div class="rf-fs-body"><canvas id="rfFsCanvas"></canvas><div class="pf-tip" id="rfFsTip"></div></div>'
+        '</div>'
+        '<script type="application/json" id="rfData">' + _chart_payload(series) + '</script>'
+        '<script>' + RF_CHART_JS + '</script>'
+    )
+    head = '<div class="rf-head"><b>滚期指四品种对比</b><span>IC / IF / IH / IM 同现金 1 手滚动 · {} → {}</span></div>'.format(
+        dates[0], dates[-1])
+    range_bar = (
+        '<div class="pm-range" id="rfRange" role="group" aria-label="时间区间">'
+        '<button type="button" data-span="1y">近1年</button>'
+        '<button type="button" data-span="3y">近3年</button>'
+        '<button type="button" data-span="all" class="on">全部</button></div>'
+    )
+    return (
+        '<section class="rf-panel">'
+        + head +
+        '<div class="rf-ctrl">'
+        '<div class="rf-legend" id="rfLegend" role="group" aria-label="曲线显示控制">' + legend + '</div>'
+        + range_bar + '</div>'
+        + chart
+        + _metric_cards(series) +
+        '<div class="rf-risk">' + risk + '</div>'
+        '<div class="rf-note"><b>回测口径：</b>' + note + '</div>'
+        '</section>'
+    )
+
+
+if __name__ == "__main__":
+    s = compute(force=True)
+    if not s:
+        print("compute FAILED")
+        raise SystemExit(1)
+    print("共同窗口 {} → {} ({} 点)".format(s["start"], s["end"], s["points"]))
+    for k in ORDER:
+        L = s["lines"][k]
+        print("{:<3} 累计 {:>8.2f}%  年化 {:>8s}  回撤 {:>7.2f}%  波动 {:>6.2f}%  夏普 {:>5.2f}  换手 {:>3d}  费 {:>8.0f}".format(
+            k, L["ret"], _fmt_pct(L["ann"]), L["mdd"], L["vol"], L["sharpe"], L["n_rolls"], L["fee_total"]))

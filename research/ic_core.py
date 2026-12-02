@@ -559,8 +559,19 @@ DUAL_CHART_JS = r"""
   var fsSnap = document.getElementById('dqFsSnap');
   if (!main) return;
 
+  // 取 CSS 变量实际色值。两处历史坑（2026-11-29 三线全灰根因）：
+  //   1) payload.color 是 "var(--dq-dual)" 包装串，getPropertyValue 只认裸属性名，
+  //      传包装串会返回空串 → strokeStyle 沿用上次网格灰色；
+  //   2) --dq-* 定义在 .dq-panel 元素上，不在 :root，从 documentElement 读不到。
+  // 故：先剥离 var(...) 包装，再从 panel 元素读取（panel 同时继承 :root 变量）。
+  var cssHost = (main && main.closest) ? main.closest('.dq-panel') : null;
+  if (!cssHost) cssHost = document.documentElement;
   function cv(name) {
-    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    var key = String(name || '').trim();
+    var wrapped = key.match(/^var\(\s*(--[A-Za-z0-9_-]+)\s*\)$/);
+    if (wrapped) key = wrapped[1];
+    if (!key) return '';
+    return getComputedStyle(cssHost).getPropertyValue(key).trim();
   }
   function niceStep(range, target) {
     if (!(range > 0)) return 1;

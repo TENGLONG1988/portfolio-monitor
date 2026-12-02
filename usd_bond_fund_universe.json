@@ -1,0 +1,32 @@
+{
+  "source": "基金名称来自用户图片；基金代码经 domain_search 核对公告/产品资料概要，再经 NeoData fund_profile 二次确认",
+  "retrieved_at": "2026-11-30",
+  "report_period": "2026Q3",
+  "note": "原8只样本中002401.OF为南方C类、011940.OF为大成美元份额，已按图片口径改为002400.OF与008751.OF；原样本003973.OF不在图片清单中，按增量监控保留。017970.OF为QDII-FOF，非纯债基金，页面需标注。",
+  "funds": [
+    {"code": "002391.OF", "short": "华安全球美元收益债", "name": "华安全球美元收益债人民币A", "manager": "庄宇飞", "company": "华安基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-1)"},
+    {"code": "000274.OF", "short": "广发亚太中高收益债", "name": "广发亚太中高收益债A", "manager": "徐瀚", "company": "广发基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-2)"},
+    {"code": "100050.OF", "short": "富国全球债券", "name": "富国全球债券人民币A", "manager": "郭子琨", "company": "富国基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-3)"},
+    {"code": "008367.OF", "short": "富国亚洲收益债", "name": "富国亚洲收益债券人民币A", "manager": "郭子琨", "company": "富国基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-4)"},
+    {"code": "007360.OF", "short": "易方达中短期美元债", "name": "易方达中短期美元债人民币A", "manager": "祁广东", "company": "易方达基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-5)"},
+    {"code": "206006.OF", "short": "鹏华全球中短债", "name": "鹏华全球中短债", "manager": "郝黎黎", "company": "鹏华基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-6)"},
+    {"code": "007204.OF", "short": "银华美元债精选", "name": "银华美元债精选A", "manager": "师华鹏、范博扬", "company": "银华基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-7)"},
+    {"code": "002400.OF", "short": "南方亚洲美元收益", "name": "南方亚洲美元收益债券人民币A", "manager": "王子赟", "company": "南方基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-8)"},
+    {"code": "008095.OF", "short": "中银亚太精选债", "name": "中银亚太精选债券人民币A", "manager": "郑涛", "company": "中银基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-9)"},
+    {"code": "501300.SH", "short": "海富通全球收益", "name": "海富通全球收益债券人民币", "manager": "陈阳", "company": "海富通基金", "currency": "人民币", "category": "QDII-LOF", "color": "var(--ub-10)"},
+    {"code": "003385.OF", "short": "工银全球美元债", "name": "工银全球美元债人民币A", "manager": "陈涵", "company": "工银瑞信", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-11)"},
+    {"code": "002426.OF", "short": "华安全球美元票息", "name": "华安全球美元票息债人民币A", "manager": "庄宇飞", "company": "华安基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-12)"},
+    {"code": "000342.OF", "short": "嘉实新兴市场", "name": "嘉实新兴市场A1", "manager": "顾俊伦", "company": "嘉实基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-13)"},
+    {"code": "001061.OF", "short": "华夏收益债券", "name": "华夏收益债券A", "manager": "江伟轩", "company": "华夏基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-14)"},
+    {"code": "008751.OF", "short": "大成全球美元债", "name": "大成全球美元债人民币A", "manager": "陈会荣、冉凌浩", "company": "大成基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-15)"},
+    {"code": "004419.OF", "short": "汇添富精选美元债", "name": "汇添富精选美元债人民币A", "manager": "成涛", "company": "汇添富基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-16)"},
+    {"code": "002286.OF", "short": "中银美元债", "name": "中银美元债债券人民币A", "manager": "郑涛", "company": "中银基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-17)"},
+    {"code": "002877.OF", "short": "华夏大中华信用债", "name": "华夏大中华信用债A", "manager": "江伟轩", "company": "华夏基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-18)"},
+    {"code": "050030.OF", "short": "博时亚洲票息收益", "name": "博时亚洲票息收益债券人民币A", "manager": "杨涛、郭志辉", "company": "博时基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-19)"},
+    {"code": "017970.OF", "short": "摩根海外稳健配置", "name": "摩根海外稳健配置人民币A", "manager": "张军", "company": "摩根基金", "currency": "人民币", "category": "QDII-FOF", "color": "var(--ub-20)"},
+    {"code": "004998.OF", "short": "长信全球债券", "name": "长信全球债券人民币", "manager": "傅瑶纯、卢陈熠", "company": "长信基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-21)"},
+    {"code": "000290.OF", "short": "鹏华全球高收益债", "name": "鹏华全球高收益债", "manager": "郝黎黎", "company": "鹏华基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-22)"},
+    {"code": "000103.OF", "short": "国泰境外高收益债", "name": "国泰境外高收益债", "manager": "朱丹", "company": "国泰基金", "currency": "人民币", "category": "QDII债券", "color": "var(--ub-23)"},
+    {"code": "003973.OF", "short": "国富美元债一年持有", "name": "国富美元债一年持有期混合(QDII)", "manager": "徐成、马秋思", "company": "国海富兰克林", "currency": "美元", "category": "QDII债券", "color": "var(--ub-24)"}
+  ]
+}

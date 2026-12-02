@@ -15,7 +15,7 @@ import sys
 import time
 from unittest.mock import patch
 
-PROJ = os.path.dirname(os.path.abspath(__file__))
+PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJ)
 import manager_watch as mw
 import monitor_core as core
