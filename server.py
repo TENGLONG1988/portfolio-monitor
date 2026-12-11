@@ -34,10 +34,16 @@ import roll_futures_core
 from cache_io import TTLCache
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(BASE, "snapshot.json"), encoding="utf-8") as _f:
-    SNAP = json.load(_f)
-THRESHOLD = float(SNAP["threshold"])
-COMBO_NAMES = SNAP["combo_names"]
+_SNAP_PATH = os.path.join(BASE, "snapshot.json")
+if os.path.exists(_SNAP_PATH):
+    with open(_SNAP_PATH, encoding="utf-8") as _f:
+        SNAP = json.load(_f)
+    THRESHOLD = float(SNAP["threshold"])
+    COMBO_NAMES = SNAP["combo_names"]
+else:
+    SNAP = None
+    THRESHOLD = 10.0
+    COMBO_NAMES = []
 
 _NAV_POOL_TTL = 1800
 _NAV_POOL = TTLCache(ttl=_NAV_POOL_TTL)
@@ -90,6 +96,8 @@ def _navs_for_request():
 
 def compute_once():
     """现算所有组合，返回 (results, store, stale_combos)。"""
+    if SNAP is None:
+        raise RuntimeError("snapshot.json 缺失，无法计算组合偏离率")
     cache = _navs_for_request()
     stale = []
     results = []
@@ -357,7 +365,7 @@ _PAGE_NAMES = {p: n for p, n in PAGES}
 
 
 def _shell_assets():
-    """七页共用 core 的主题 CSS 与日夜切换脚本（纯内存抽取，零磁盘 I/O）。"""
+    """六页共用 core 的主题 CSS 与日夜切换脚本（纯内存抽取，零磁盘 I/O）。"""
     with _SHELL_LOCK:
         if _SHELL_ASSETS["css"] is None:
             tpl = core._gen_html([], {"combos": {}}, THRESHOLD, write_file=False)
@@ -554,7 +562,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/healthz":
             self._send(200, "application/json; charset=utf-8",
-                       json.dumps({"ok": True, "as_of": SNAP["as_of"],
+                       json.dumps({"ok": True, "as_of": SNAP["as_of"] if SNAP else None,
                                    "combos": len(COMBO_NAMES)}).encode("utf-8"))
             return
         if path == "/mgr-healthz":
@@ -682,7 +690,7 @@ def main():
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=_warmup_all, name="warmup-pages", daemon=True).start()
     print("serving on 0.0.0.0:{} as_of={} combos={}".format(
-        port, SNAP["as_of"], len(COMBO_NAMES)), flush=True)
+        port, SNAP["as_of"] if SNAP else "none", len(COMBO_NAMES)), flush=True)
     srv.serve_forever()
 
 
