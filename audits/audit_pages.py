@@ -25,20 +25,26 @@ import roll_futures_core
 import server
 
 SPEC = {
-    "/":          ("view1",      None,     "/"),
+    "/":          ("view1",      "pfData", "/"),
     "/permanent": ("perm-panel", "pfData", "/permanent"),
-    "/newgen":    ("perm-panel", "pfData", "/newgen"),
     "/basis":     ("bs-panel",   "bsData", "/basis"),
     "/dual":      ("rf-panel",   "rfData", "/dual"),
 }
 EXCLUSIVE_PANELS = {
-    "/":          ("perm-panel", "bs-panel", "st-panel", "rf-panel"),
+    "/":          ("bs-panel", "st-panel", "rf-panel"),
     "/permanent": ("view1", "bs-panel", "st-panel", "rf-panel"),
-    "/newgen":    ("view1", "bs-panel", "st-panel", "rf-panel"),
     "/basis":     ("view1", "perm-panel", "rf-panel"),
     "/dual":      ("view1", "perm-panel", "bs-panel", "st-panel"),
 }
-ALL_DATA_IDS = ("pfData", "bsData", "stData", "rfData")
+ALL_DATA_IDS = ("bsData", "stData", "rfData")
+EXPECTED_NAV = [
+    ("/", "组合监控"),
+    ("/permanent", "永久投资组合"),
+    ("/usd-bond", "美元债久期"),
+    ("/basis", "IC 价差"),
+    ("/dual", "滚期指"),
+    ("/dividend", "股息率策略"),
+]
 
 
 def _capture_send(code, ctype, body, accept_gzip=False):
@@ -72,11 +78,9 @@ def build():
     st = basis_core.compute()
     rf = roll_futures_core.compute()
     pages = {
-        "/": server.render_html(r, s, {}, active="/", stale=stale),
+        "/": server.render_html(r, s, {}, active="/", stale=stale, ng=ng),
         "/permanent": server._shell("本板块数据截至 " + perm["end"],
                                     permanent_core.render_block(perm), permanent_core.CSS, active="/permanent"),
-        "/newgen": server._shell("本板块数据截至 " + ng["end"],
-                                 newgen_core.render_block(ng), newgen_core.CSS, active="/newgen"),
         "/basis": server._shell("IC 价差数据截至 " + st["end"],
                                 basis_core.render_page_blocks(st), basis_core.CSS, active="/basis"),
         "/dual": server._shell("滚期指数据截至 " + rf["end"],
@@ -104,17 +108,22 @@ def audit(pages, st, rf):
         ons = re.findall(r'<a href="([^"]+)"[^>]*class="on"', h)
         if ons != [nav_path]:
             bad("NAV", "%s 导航高亮 %s != %s" % (path, ons, nav_path))
+        nav_items = re.findall(r'<a href="([^"]+)"[^>]*>([^<]+)</a>', h)
+        if nav_items[:len(EXPECTED_NAV)] != EXPECTED_NAV:
+            bad("NAV", "%s 导航顺序/名称不符: %s" % (path, nav_items[:len(EXPECTED_NAV)]))
         if "<title>大龙的基金组合监控</title>" not in h:
             bad("SHELL", "%s 标题不统一" % path)
         if "--bg:" not in h or 'id="themeBtn"' not in h:
             bad("SHELL", "%s 缺主题变量或日夜切换" % path)
+        if "window.PMChart" not in h:
+            bad("CHART", "%s 缺统一图表内核 PMChart" % path)
         if path == "/":
             found = [d for d in ALL_DATA_IDS if ('id="' + d + '"') in h]
             if found:
-                bad("LAZY", "组合列表页混入图表数据 %s" % found)
+                bad("LAZY", "组合监控页混入其他图表数据 %s" % found)
+            if 'id="pfData"' not in h or 'id="newgen"' not in h:
+                bad("ROUTE", "组合监控页未合并新生代回测")
         else:
-            if "window.PMChart" not in h:
-                bad("CHART", "%s 缺统一图表内核 PMChart" % path)
             if data_id and ('id="' + data_id + '"') not in h:
                 bad("LAZY", "%s 缺本页数据 %s" % (path, data_id))
 
@@ -180,7 +189,7 @@ if __name__ == "__main__":
     ok &= expect("LAZY", x)
 
     x = copy.deepcopy(pages)
-    x["/newgen"] = x["/newgen"].replace("window.PMChart", "window.XChart")
+    x["/permanent"] = x["/permanent"].replace("window.PMChart", "window.XChart")
     ok &= expect("CHART", x)
 
     x = copy.deepcopy(pages)

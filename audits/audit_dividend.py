@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""股息率模式 D8（2.0 红利低波质量增强版）独立审计闸门：python3 audits/audit_dividend.py
+
+纪律（rootcause-guard）：
+1. 证据不调用被审计模块的内部计算函数，按规范公式从原始事实源独立复算：
+   - 含息复权趋势 TR-MA60、120日年化波动率
+   - 同季扣非 EPS 同比（回退归母同比）、非金融资产负债率 <= 65%
+   - 股息率 >= 4% / < 3%、连续分红年限 >= 5 年、防 ST/僵尸/异常高息
+2. 逐笔核对全部建仓买入与清仓卖出信号及无未来函数边界。
+3. 核对含息再投资 vs 纯价格双净值、当前 25 只自动持仓、候补池与页面 DOM 标记。
+4. 故障注入必须报红（原有 14 项 + DEDUCT-GATE + DEBT-GATE + MA60-GATE）。
+"""
+import bisect
+import copy
+import json
+import os
+import re
+import sys
+
+PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJ)
+import dividend_core as dc
+import dividend_data as dd
+
+F = []
+
+
+def fail(tag, msg):
+    F.append("{}: {}".format(tag, msg))
+
+
+# ---------- 独立复算（不调用被审计模块内部计算函数） ----------
+
+def indep_is_st(name):
+    t = (name or "").upper()
+    return ("ST" in t) or ("退" in (name or ""))
+
+
+def indep_primary_ind(ind):
+    return (ind or "未知").split("-")[0].strip() or "未知"
+
+
+def indep_div_table(divs, code):
+    tbl = {}
+    for r in divs.get(code, []):
+        ratio = r["bonus10"] / 10.0
+        cash = (r["cash10"] / 10.0) / (1.0 + ratio)
+        y, nt, fe, tot = r["year"], r["notice"], r["ex_date"], cash
+        if y in tbl:
+            pnt, pfe, ptot = tbl[y]
+            nt, fe, tot = max(nt, pnt), min(fe, pfe), tot + ptot
+        tbl[y] = (nt, fe, tot)
+    return tbl
+
+
+def indep_div_state(tbl, day, px, max_yield, spike_ratio):
+    if px <= 0:
+        return 0.0, 0, False
+    cy, cm = int(day[:4]), int(day[5:7])
+    min_fy = cy - 1 if cm >= 9 else cy - 2
+    max_fy = cy - 1
+    by_y = {
+        y: tot for y, (nt, fe, tot) in tbl.items()
+        if y <= max_fy and nt <= day and fe <= day
+    }
+    if not by_y:
+        return 0.0, 0, False
+    fy = max(by_y)
+    if fy < min_fy:
+        return 0.0, 0, False
+    n, yy = 0, fy
+    while yy in by_y:
+        n += 1
+        yy -= 1
+    cash_now = by_y[fy]
+    priors = sorted(by_y[y] for y in range(fy - 3, fy) if y in by_y)
+    unsust = (len(priors) >= 2 and cash_now > spike_ratio * priors[len(priors) // 2])
+    yld = cash_now / px * 100.0
+    if yld > max_yield:
+        unsust = True
+    return yld, n, unsust
+
+
+def indep_qtr_bad(fin, day, threshold, use_deduct=True):
+    visible = sorted(
+        (f for f in fin if f["notice"] <= day),
+        key=lambda f: (f["notice"], f.get("report", "")),
+    )
+    if not visible:
+        return False
+    by_rp = {}
+    for f in visible:
+        if f.get("deps") is not None and f.get("report"):
+            by_rp[f["report"]] = float(f["deps"])
+    latest = max(visible, key=lambda f: (f["notice"], f.get("report", "")))
+    rp = latest.get("report", "")
+    yoy = float(latest["sjltz"])
+    if use_deduct and len(rp) >= 10 and latest.get("deps") is not None:
+        prev_rp = str(int(rp[:4]) - 1) + rp[4:]
+        if prev_rp in by_rp:
+            cur_d, prv_d = float(latest["deps"]), by_rp[prev_rp]
+            if prv_d > 0.01:
+                yoy = (cur_d - prv_d) / prv_d * 100.0
+            elif cur_d <= 0:
+                yoy = -100.0
+    return bool(yoy <= threshold)
+
+
+def indep_debt(debts, day):
+    visible = [d for d in debts if d["notice"] <= day]
+    if not visible:
+        return None
+    latest = max(visible, key=lambda d: (d["notice"], d.get("report", "")))
+    return float(latest["dar"])
+
+
+def indep_tr_ma_ok(prices, divs, code, day, ma_days):
+    if ma_days <= 0:
+        return True
+    pm = prices.get(code, {})
+    ds = sorted(d for d in pm if d <= day)
+    if len(ds) < ma_days:
+        return False
+    ex_map = {}
+    for r in divs.get(code, []):
+        rat = r["bonus10"] / 10.0
+        cps = (r["cash10"] / 10.0) / (1.0 + rat)
+        ex_map[r["ex_date"]] = (cps, rat)
+    tr = [pm[ds[0]]]
+    for i in range(1, len(ds)):
+        cps, rat = ex_map.get(ds[i], (0.0, 0.0))
+        r = ((pm[ds[i]] * (1.0 + rat) + cps) / pm[ds[i - 1]] - 1.0) if pm[ds[i - 1]] > 0 else 0.0
+        r = max(-0.11, min(0.11, r))
+        tr.append(tr[-1] * (1.0 + r))
+    ma = sum(tr[-ma_days:]) / ma_days
+    return tr[-1] >= ma
+
+
+def audit(r, data, uni, html):
+    fails = []
+    codes = [s["code"] for s in uni["stocks"]]
+    meta = {s["code"]: s for s in uni["stocks"]}
+    if len(codes) != len(set(codes)):
+        fails.append("UNIVERSE: 股票代码重复")
+
+    for c in codes:
+        if not data["prices"].get(c) or c not in data["divs"]:
+            fails.append("DATA: {} 缺价格或分红".format(c))
+        if not data.get("fin", {}).get(c):
+            fails.append("DATA: {} 缺季报事实".format(c))
+        for rec in data["divs"].get(c, []):
+            for k in ("year", "notice", "ex_date"):
+                if k not in rec:
+                    fails.append("DIVFIELD: {} 缺 {}".format(c, k))
+            if rec.get("cash10", 0) <= 0:
+                fails.append("DIVCASH: {} {}".format(c, rec.get("ex_date")))
+        for rec in data.get("fin", {}).get(c, []):
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", rec.get("notice", "")):
+                fails.append("FINNOTICE: {} {}".format(c, rec.get("notice")))
+            if rec.get("sjltz") is None:
+                fails.append("FINSJLTZ: {}".format(c))
+
+    if not r or not r.get("values") or not r.get("price_values"):
+        fails.append("RESULT: 回测双净值结果为空")
+        return fails
+
+    dates, vals, pvals, trades = r["dates"], r["values"], r["price_values"], r["trades"]
+    if len(dates) != len(vals) or len(dates) != len(pvals):
+        fails.append("NAV: 日期与含息/纯价格净值长度不一致")
+    if dates != sorted(dates):
+        fails.append("NAV: 日期非升序")
+    if abs(vals[0] - 100.0) > 1e-6 or abs(pvals[0] - 100.0) > 1e-6:
+        fails.append("NAV: 首净值不是 100")
+    if any(v <= 0 or v != v for v in vals) or any(v <= 0 or v != v for v in pvals):
+        fails.append("NAV: 净值非正或含 NaN")
+    if vals[-1] <= pvals[-1]:
+        fails.append("NAV-DIV: 含息末净值未高于纯价格末净值")
+
+    px_all = data["prices"]
+    debt_all = data.get("debt", {})
+    tbls = {c: indep_div_table(data["divs"], c) for c in codes}
+    idx = {d: i for i, d in enumerate(dates)}
+    shares = {}
+    qtr_sells = 0
+    prm = r["params"]
+    ma_days = int(prm.get("entry_ma_days", 0))
+    use_deduct = bool(prm.get("use_deduct", True))
+    max_debt = prm.get("max_debt")
+
+    for t in trades:
+        c = t["code"]
+        if t["date"] not in idx or c not in meta:
+            fails.append("TRADE: 日期或代码非法 {}".format(t))
+            continue
+        if indep_is_st(meta[c]["name"]):
+            fails.append("ST-TRADE: ST/退市风险股 {} {} 不应参与交易".format(c, meta[c]["name"]))
+        i = idx[t["date"]]
+        p = px_all[c].get(t["date"])
+        if not p or abs(p - t["price"]) > 0.011:
+            fails.append("PRICE: {} {} 价格不符".format(c, t["date"]))
+        y, consec, unsust = indep_div_state(
+            tbls[c], t["date"], t["price"], prm["max_yield"], prm["spike_ratio"])
+        if abs(y - t["yield"]) > 0.02:
+            fails.append("YIELD: {} {} 独立复算 {:.2f} vs {:.2f}".format(
+                c, t["date"], y, t["yield"]))
+        qbad = indep_qtr_bad(data["fin"][c], t["date"], prm["qtr_sell"], use_deduct=use_deduct)
+        ind1 = indep_primary_ind(meta[c].get("industry", ""))
+        if t["action"] == "买入":
+            if y < prm["buy_yield"] - 1e-9:
+                fails.append("BUY: {} {} 股息率 {:.2f} 未达买入线".format(c, t["date"], y))
+            if unsust:
+                fails.append("UNSUST-BUY: {} {} 异常一次性高息不应买入".format(c, t["date"]))
+            if consec < prm["min_years"]:
+                fails.append("YEARS: {} {} 连续分红年限 {} 不足".format(c, t["date"], consec))
+            if qbad:
+                fails.append("QTR-BUY: {} {} 扣非/季报恶化仍买入".format(c, t["date"]))
+            if max_debt is not None and ind1 != "金融":
+                dar = indep_debt(debt_all.get(c, []), t["date"])
+                if dar is not None and dar > max_debt:
+                    fails.append("DEBT-BUY: {} {} 非金融负债率 {:.1f}% 超 {}".format(
+                        c, t["date"], dar, max_debt))
+            if ma_days > 0 and not indep_tr_ma_ok(px_all, data["divs"], c, t["date"], ma_days):
+                fails.append("MA60-BUY: {} {} 未站上含息 MA{}".format(c, t["date"], ma_days))
+            if t["amount"] > vals[i] * prm["stock_cap"] + 0.02:
+                fails.append("CAP: {} {} 单股建仓超 {:.0f}%".format(
+                    c, t["date"], prm["stock_cap"] * 100))
+            if c in shares:
+                fails.append("DUP: {} {} 重复买入".format(c, t["date"]))
+            shares[c] = shares.get(c, 0) + t["shares"]
+        else:
+            if y >= prm["sell_yield"] and not qbad:
+                fails.append("SELL: {} {} 股息率 {:.2f} 未破卖出线且季报未恶化".format(
+                    c, t["date"], y))
+            if qbad:
+                qtr_sells += 1
+            if c not in shares:
+                fails.append("GHOST: {} {} 卖出未持有".format(c, t["date"]))
+            else:
+                del shares[c]
+        if len(shares) > prm["slots"]:
+            fails.append("SLOTS: {} 持仓超限".format(t["date"]))
+
+    if qtr_sells == 0:
+        fails.append("QTR-RULE: 全区间无季报卖出，规则未生效")
+
+    for c in codes:
+        for rec in data["divs"].get(c, []):
+            if rec["ex_date"] > dates[-1]:
+                fails.append("FUTURE-DIV: {} 除权日晚于数据截止 {}".format(c, rec["ex_date"]))
+        for rec in data.get("fin", {}).get(c, []):
+            if rec["notice"] > dates[-1]:
+                fails.append("FUTURE-FIN: {} 财报公告日晚于数据截止 {}".format(c, rec["notice"]))
+        for rec in debt_all.get(c, []):
+            if rec["notice"] > dates[-1]:
+                fails.append("FUTURE-DEBT: {} 资产负债表公告日晚于数据截止 {}".format(c, rec["notice"]))
+
+    # 持仓与候补池合规检查
+    if not r.get("holdings"):
+        fails.append("HOLDINGS: 当前自动持仓为空")
+    ind_w = {}
+    for h in r.get("holdings", []):
+        if indep_is_st(h.get("name", "")):
+            fails.append("ST-HOLD: 持仓含 ST/退 股 {}".format(h["code"]))
+        if h.get("div_years", 0) < prm["min_years"]:
+            fails.append("YEARS-HOLD: {} 连续分红 {} 不足".format(h["code"], h.get("div_years")))
+        if h.get("yield", 0) > prm["max_yield"]:
+            fails.append("YIELD-HOLD: {} 股息率 {} 超异常阈值".format(h["code"], h["yield"]))
+        ind1 = indep_primary_ind(h.get("industry", ""))
+        ind_w[ind1] = ind_w.get(ind1, 0.0) + h.get("weight", 0.0)
+    for h_ind in r.get("industry_exposure", []):
+        if abs(h_ind["weight"] - ind_w.get(h_ind["industry"], 0.0)) > 0.05:
+            fails.append("IND-EXP: {} 行业权重汇总不一致".format(h_ind["industry"]))
+
+    if not r.get("watchlist"):
+        fails.append("WATCHLIST: 全市场候补池为空")
+    for w in r.get("watchlist", []):
+        if indep_is_st(w.get("name", "")):
+            fails.append("ST-WL: 候补池含 ST 股 {}".format(w["code"]))
+        if w.get("yield", 0) < prm["buy_yield"] or w.get("yield", 0) > prm["max_yield"]:
+            fails.append("YIELD-WL: {} 候补股息率 {} 不合规范".format(w["code"], w.get("yield")))
+        if max_debt is not None and indep_primary_ind(w.get("industry", "")) != "金融":
+            if w.get("debt_ratio") is not None and w["debt_ratio"] > max_debt:
+                fails.append("DEBT-WL: {} 候补负债率超 {}".format(w["code"], max_debt))
+
+    st = r["stats"]
+    manual_ret = (vals[-1] / vals[0] - 1.0) * 100.0
+    if abs(st["ret"] - manual_ret) > 0.01:
+        fails.append("STATS: 累计收益不一致")
+    peak, mdd = vals[0], 0.0
+    for v in vals:
+        peak = max(peak, v)
+        mdd = min(mdd, (v / peak - 1.0) * 100.0)
+    if abs(st["mdd"] - mdd) > 0.01:
+        fails.append("STATS: 最大回撤不一致")
+
+    pst = r.get("price_stats", {})
+    manual_pret = (pvals[-1] / pvals[0] - 1.0) * 100.0
+    if abs(pst.get("ret", 0.0) - manual_pret) > 0.01:
+        fails.append("PSTATS: 纯价格累计收益不一致")
+    if abs(r.get("div_cagr_contrib", 0.0) - round(st["ann"] - pst["ann"], 2)) > 0.02:
+        fails.append("DIV-CONTRIB: 分红复利年化贡献不一致")
+
+    min_years = prm["min_years"]
+    for c in codes:
+        years = {rec["year"] for rec in data["divs"].get(c, [])}
+        if len(years) < min_years:
+            fails.append("UNIVERSE: {} 历史分红 {} 年 < {} 不应在候选池".format(
+                c, len(years), min_years))
+    if len(codes) < 100:
+        fails.append("UNIVERSE: 池仅 {} 只，疑似人工样本".format(len(codes)))
+    if not r.get("market_scan"):
+        fails.append("UNIVERSE: 结果未标记全市场扫描")
+
+    for token in ("dvCanvas", "dvData", "dv-tip", "持股守息，等待过激", "D8",
+                  "含息再投资净值", "纯价格净值", "股息率自动量化组合",
+                  "全市场合格候补池", "最近调仓流水", "规则与口径", "一级行业", "负债率"):
+        if token not in html:
+            fails.append("PAGE: 缺 {} 标记".format(token))
+    m = re.search(r'<script type="application/json" id="dvData">(.*?)</script>', html, re.S)
+    if not m:
+        fails.append("PAGE: 缺净值 payload")
+    else:
+        try:
+            payload = json.loads(m.group(1))
+        except Exception as e:
+            fails.append("PAGE: payload JSON 损坏 {}".format(e))
+        else:
+            if payload.get("d") != dates or payload.get("v") != vals or payload.get("p") != pvals:
+                fails.append("PAGE: payload 与结果对象不一致")
+    if "+" + "{:.2f}".format(st["ret"]) + "%" not in html and st["ret"] < 0:
+        fails.append("PAGE: KPI 收益符号错误")
+    return fails
+
+
+def expect(tag, got):
+    ok = bool(got)
+    print("  {:<18} {}".format(tag, "PASS" if ok else "FAIL"))
+    return ok
+
+
+def main():
+    uni = dd.load_universe()
+    data = dd.load_data()
+    r = dc.compute()
+    html = dc.render_block(r)
+    print("=== 正常审计 ===")
+    f = audit(r, data, uni, html)
+    for x in f:
+        print("  FAIL", x)
+    print("  正常审计:", "PASS" if not f else "FAIL ({} 项)".format(len(f)))
+    ok = not f
+
+    print("=== 故障注入（移除被验证对象必须报红）===")
+    stocks = uni["stocks"]
+    fin = data.get("fin", {})
+    debt = data.get("debt", {})
+
+    bad = dc.simulate(data["prices"], data["divs"], fin, stocks,
+                      {"buy_yield": 30.0, "max_yield": 50.0}, debt=debt)
+    n_bad = len([t for t in bad["trades"] if t["action"] == "买入"]) if bad else 0
+    ok &= expect("BUY-THRESHOLD", n_bad < len([t for t in r["trades"] if t["action"] == "买入"]))
+
+    bad2 = dc.simulate(data["prices"], data["divs"], fin, stocks, {"sell_yield": 30.0}, debt=debt)
+    ok &= expect("SELL-THRESHOLD", bool(bad2) and
+                 len([t for t in bad2["trades"] if t["action"] == "卖出"]) >
+                 len([t for t in r["trades"] if t["action"] == "卖出"]))
+
+    bad3 = dc.simulate(data["prices"], data["divs"], fin, stocks, {"min_years": 100}, debt=debt)
+    ok &= expect("YEARS-GATE", bad3 is None or
+                 not [t for t in bad3["trades"] if t["action"] == "买入"])
+
+    empty_divs = {c: [] for c in data["divs"]}
+    bad4 = dc.simulate(data["prices"], empty_divs, fin, stocks, debt=debt)
+    ok &= expect("DIVIDEND-EFFECT", bad4 is None or
+                 abs(bad4["values"][-1] - r["values"][-1]) > 1.0)
+
+    bad5 = dc.simulate(data["prices"], data["divs"], fin, stocks, {"qtr_sell": -1e9}, debt=debt)
+    b5q = len([t for t in bad5["trades"] if "同比" in t["reason"]]) if bad5 else 0
+    ok &= expect("QTR-SELL-GATE", b5q == 0 and
+                 len([t for t in r["trades"] if "同比" in t["reason"]]) > 0)
+
+    late_divs = {c: [dict(e, notice="9999-12-31") for e in v]
+                 for c, v in data["divs"].items()}
+    bad6 = dc.simulate(data["prices"], late_divs, fin, stocks, debt=debt)
+    ok &= expect("NOTICE-VISIBILITY", bad6 is None or
+                 not [t for t in bad6["trades"] if t["action"] == "买入"])
+
+    bad7 = dc.simulate(data["prices"], data["divs"], fin, stocks,
+                       {"slots": 1, "stock_cap": 1.0, "industry_cap": 1.0}, debt=debt)
+    ok &= expect("SLOT-CAP", bool(bad7) and len(bad7["holdings"]) <= 1)
+
+    ok &= expect("DOM", bool(audit(r, data, uni, html.replace("dvCanvas", "dvX"))))
+
+    x = copy.deepcopy(r)
+    x["values"] = list(x["values"])
+    x["values"][-1] += 10
+    ok &= expect("NAV-TAMPER", bool(audit(x, data, uni, html)))
+
+    x = copy.deepcopy(r)
+    x["price_values"] = list(x["price_values"])
+    x["price_values"][-1] += 10
+    ok &= expect("PRICE-VS-TOTAL", bool(audit(x, data, uni, html)))
+
+    x = copy.deepcopy(r)
+    x["trades"] = list(x["trades"])
+    if x["trades"]:
+        x["trades"][0] = dict(x["trades"][0])
+        x["trades"][0]["yield"] = round(x["trades"][0]["yield"] + 1.0, 2)
+    ok &= expect("YIELD-TAMPER", bool(audit(x, data, uni, html)))
+
+    x_st = copy.deepcopy(r)
+    x_st["holdings"] = list(x_st["holdings"])
+    x_st["holdings"][0] = dict(x_st["holdings"][0], name="*ST测试")
+    ok &= expect("ST-FILTER", bool(audit(x_st, data, uni, html)))
+
+    z_tbl = indep_div_table({
+        "Z001": [{"year": y, "notice": f"{y+1}-04-20", "ex_date": f"{y+1}-06-10",
+                  "cash10": 5.0, "bonus10": 0.0} for y in range(2018, 2023)]
+    }, "Z001")
+    zy, zn, _ = indep_div_state(z_tbl, "2026-12-04", 2.0, 15.0, 3.0)
+    fake_hold = copy.deepcopy(r)
+    fake_hold["holdings"] = list(fake_hold["holdings"])
+    fake_hold["holdings"][0] = dict(fake_hold["holdings"][0], div_years=zn)
+    ok &= expect("ZOMBIE-DIV", zy == 0.0 and zn == 0 and bool(audit(fake_hold, data, uni, html)))
+
+    fake_uni = dict(uni)
+    fake_uni["stocks"] = list(uni["stocks"]) + [
+        {"code": "TEST000", "name": "测试股", "industry": "测试"}]
+    fake_data = dict(data)
+    fake_data["divs"] = dict(data["divs"])
+    fake_data["divs"]["TEST000"] = [
+        {"year": 2023, "notice": "2024-04-01", "ex_date": "2024-07-01",
+         "cash10": 10.0, "bonus10": 0.0}]
+    ok &= expect("UNIVERSE-GATE", bool(audit(r, fake_data, fake_uni, html)))
+
+    # 新增 D8 门禁故障注入（移除扣非/负债率/MA60门禁均须产生可观测差异或审计报错）
+    bad_ded = dc.simulate(data["prices"], data["divs"], fin, stocks, {"use_deduct": False}, debt=debt)
+    ok &= expect("DEDUCT-GATE", bool(bad_ded) and abs(bad_ded["values"][-1] - r["values"][-1]) > 1.0)
+
+    bad_debt = dc.simulate(data["prices"], data["divs"], fin, stocks, {"max_debt": 1e9}, debt=debt)
+    ok &= expect("DEBT-GATE", bool(bad_debt) and abs(bad_debt["values"][-1] - r["values"][-1]) > 1.0)
+
+    bad_ma = dc.simulate(data["prices"], data["divs"], fin, stocks, {"entry_ma_days": 0}, debt=debt)
+    ok &= expect("MA60-GATE", bool(bad_ma) and abs(bad_ma["stats"]["mdd"] - r["stats"]["mdd"]) > 1.0)
+
+    print("=== 闸门结论 ===", "PASS" if ok and not F else "FAIL")
+    sys.exit(0 if ok and not F else 1)
+
+
+if __name__ == "__main__":
+    main()

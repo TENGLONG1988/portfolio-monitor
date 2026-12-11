@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import basis_core
 import chart_core
+import iv_momentum_core
 import manager_watch
 import monitor_core as core
 import newgen_core
@@ -319,43 +320,44 @@ _MGR_SCRIPT = """
 _MGR_CSS = """
 <style>
 .mgr-alert{background:var(--card);border:1px solid var(--alert-line);border-left:3.5px solid var(--over);border-radius:8px;
-padding:12px 16px;margin-bottom:12px;box-shadow:var(--shadow)}
+padding:14px 18px;margin-bottom:14px;box-shadow:var(--shadow)}
 .mgr-alert.is-ok{border-color:var(--line);border-left:3.5px solid var(--under);
-display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 16px}
-.mgr-h{font-size:13px;font-weight:660;margin-bottom:6px;color:var(--over)}
+display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:12px 18px}
+.mgr-h{font-size:var(--text-body);font-weight:650;margin-bottom:8px;color:var(--over)}
 .mgr-alert.is-ok .mgr-h{color:var(--ink);margin-bottom:0}
-.mgr-h span{font-weight:400;color:var(--muted);font-size:11.5px;margin-left:6px;font-variant-numeric:tabular-nums}
-.mgr-ok-line{font-size:11.5px;font-weight:600;color:var(--under);background:var(--soft-ok);padding:2px 8px;border-radius:4px}
-.mgr-row{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line);flex-wrap:wrap}
-.mgr-dot{width:6px;height:6px;border-radius:2px;background:var(--over);flex-shrink:0}
+.mgr-h span{font-weight:400;color:var(--muted);font-size:var(--text-sm);margin-left:8px;font-variant-numeric:tabular-nums}
+.mgr-ok-line{font-size:var(--text-sm);font-weight:600;color:var(--under);background:var(--soft-ok);padding:3px 10px;border-radius:5px}
+.mgr-row{display:flex;align-items:center;gap:10px;padding:9px 0;border-top:1px solid var(--line);flex-wrap:wrap}
+.mgr-dot{width:7px;height:7px;border-radius:2px;background:var(--over);flex-shrink:0}
 .mgr-failrow .mgr-dot{background:var(--accent)}
-.mgr-name{font-size:13px;font-weight:600;min-width:155px;color:var(--ink)}
-.mgr-name i{color:var(--muted);font:600 11px/1 var(--num);background:var(--surface-2);padding:2px 5px;border-radius:3px;margin-left:4px}
-.mgr-change{font-size:12px;color:var(--muted);flex:1}
+.mgr-name{font-size:var(--text-body);font-weight:600;min-width:165px;color:var(--ink)}
+.mgr-name i{color:var(--muted);font:600 var(--text-sm)/1 var(--num);font-style:normal;background:var(--surface-2);padding:2px 6px;border-radius:4px;margin-left:5px}
+.mgr-change{font-size:var(--text-sm);color:var(--muted);flex:1}
 .mgr-change b{color:var(--over);font-weight:700}
-.mgr-ops{display:flex;gap:6px;margin-left:auto}
-.mgr-ops button{font-family:inherit;font-size:11.5px;font-weight:580;padding:4px 10px;border-radius:4px;cursor:pointer;
-border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);transition:all .12s ease}
+.mgr-ops{display:flex;gap:8px;margin-left:auto}
+.mgr-ops button{font-family:inherit;font-size:var(--text-sm);font-weight:580;padding:5px 12px;border-radius:5px;cursor:pointer;
+border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);
+transition:color .16s var(--ease),border-color .16s var(--ease),background-color .16s var(--ease)}
 .mgr-ack:hover:not(:disabled){border-color:var(--futu);color:var(--futu);background:var(--futu-soft)}
 .mgr-close:disabled{opacity:.38;cursor:not-allowed}
 .mgr-close:not(:disabled){background:var(--over);color:#fff;border-color:var(--over)}
-@media(max-width:520px){.mgr-alert{padding:11px 12px}.mgr-name{min-width:0;width:100%}.mgr-ops{margin-left:0}}
+@media(max-width:520px){.mgr-alert{padding:12px 14px}.mgr-name{min-width:0;width:100%}.mgr-ops{margin-left:0}}
 </style>
 """
 
 PAGES = (
-    ("/", "组合列表"),
+    ("/", "组合监控"),
     ("/permanent", "永久投资组合"),
-    ("/newgen", "新生代回测"),
+    ("/usd-bond", "美元债久期"),
     ("/basis", "IC 价差"),
     ("/dual", "滚期指"),
-    ("/usd-bond", "美元债久期"),
+    ("/dividend", "股息率策略"),
 )
 _PAGE_NAMES = {p: n for p, n in PAGES}
 
 
 def _shell_assets():
-    """六页共用 core 的主题 CSS 与日夜切换脚本（纯内存抽取，零磁盘 I/O）。"""
+    """七页共用 core 的主题 CSS 与日夜切换脚本（纯内存抽取，零磁盘 I/O）。"""
     with _SHELL_LOCK:
         if _SHELL_ASSETS["css"] is None:
             tpl = core._gen_html([], {"combos": {}}, THRESHOLD, write_file=False)
@@ -370,33 +372,34 @@ def _shell_assets():
 
 _TIP_CSS = """
 .pf-tip{display:none;position:absolute;z-index:20;background:var(--glass);
-border:1px solid var(--line-strong);border-top:2px solid var(--futu);border-radius:6px;padding:8px 11px;pointer-events:none;
-box-shadow:var(--shadow-lg);font-size:11.5px;color:var(--strong);
-font-variant-numeric:tabular-nums;line-height:1.7;min-width:176px}
-.pf-tip>div{display:flex;align-items:center;gap:5px;white-space:nowrap}
-.pf-tip>div.pf-tip-d{display:block;color:var(--ink);font:700 11.5px/1.35 var(--num);margin-bottom:4px;padding-bottom:4px;border-bottom:1px solid var(--line)}
-.pf-tip i{display:inline-block;width:7px;height:7px;border-radius:2px;flex-shrink:0}
-.pf-tip em{font:700 12px/1.65 var(--num);font-style:normal;margin-left:auto;padding-left:14px;color:var(--ink)}
+border:1px solid var(--line-strong);border-top:2px solid var(--futu);border-radius:8px;padding:9px 12px;pointer-events:none;
+box-shadow:var(--shadow-lg);font-size:var(--text-sm);color:var(--strong);
+font-variant-numeric:tabular-nums;line-height:1.65;min-width:186px}
+.pf-tip>div{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.pf-tip>div.pf-tip-d{display:block;color:var(--ink);font:700 var(--text-sm)/1.35 var(--num);margin-bottom:5px;padding-bottom:5px;border-bottom:1px solid var(--line)}
+.pf-tip i{display:inline-block;width:8px;height:8px;border-radius:2px;flex-shrink:0}
+.pf-tip em{font:700 var(--text-sm)/1.65 var(--num);font-style:normal;margin-left:auto;padding-left:14px;color:var(--ink)}
 .pf-tip b{color:var(--futu);font-weight:650}
 """
 
 _NAV_CSS = """
 <nav class="pnav" aria-label="页面导航">
-<a href="/" data-page="/">组合列表</a>
+<a href="/" data-page="/">组合监控</a>
 <a href="/permanent" data-page="/permanent">永久投资组合</a>
-<a href="/newgen" data-page="/newgen">新生代回测</a>
+<a href="/usd-bond" data-page="/usd-bond">美元债久期</a>
 <a href="/basis" data-page="/basis">IC 价差</a>
 <a href="/dual" data-page="/dual">滚期指</a>
-<a href="/usd-bond" data-page="/usd-bond">美元债久期</a>
+<a href="/dividend" data-page="/dividend">股息率策略</a>
 </nav>
 <style>
-.pnav{display:inline-flex;align-items:stretch;gap:2px;flex-wrap:wrap;align-self:stretch}
-.pnav a{display:inline-flex;align-items:center;justify-content:center;font-size:13.5px;color:var(--muted);
-text-decoration:none;padding:14px 15px;transition:color .14s ease;font-weight:550;white-space:nowrap;position:relative}
+.pnav{display:inline-flex;align-items:stretch;gap:2px;flex-wrap:nowrap;align-self:stretch}
+.pnav a{display:inline-flex;align-items:center;justify-content:center;font-size:var(--text-body);color:var(--muted);
+text-decoration:none;padding:15px 13px;transition:color .18s var(--ease);font-weight:550;white-space:nowrap;position:relative}
 .pnav a:hover{color:var(--ink)}
-.pnav a.on{color:var(--futu);font-weight:700}
-.pnav a.on::after{content:"";position:absolute;left:14px;right:14px;bottom:0;height:3px;border-radius:3px 3px 0 0;background:var(--futu)}
-@media(max-width:960px){.pnav{display:flex;width:100%;order:3;border-top:1px solid var(--line)}.pnav a{flex:1;padding:10px 6px;font-size:12.5px}.pnav a.on::after{left:10px;right:10px}}
+.pnav a.on{color:var(--futu);font-weight:680}
+.pnav a.on::after{content:"";position:absolute;left:12px;right:12px;bottom:0;height:2.5px;border-radius:3px 3px 0 0;background:var(--futu)}
+@media(max-width:960px){.pnav{display:flex;width:100%;order:3;border-top:1px solid var(--line);overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.pnav::-webkit-scrollbar{display:none}.pnav a{flex:0 0 auto;padding:11px 12px;font-size:var(--text-sm)}.pnav a.on::after{left:10px;right:10px}}
 </style>
 """
 
@@ -435,8 +438,8 @@ def _shell(subtitle, content, extra_css="", active=""):
             '<body>' + body + '</body></html>')
 
 
-def render_html(results, store, mgr=None, active="/", stale=None):
-    """组合列表页（纯内存渲染）：毛玻璃顶栏集成导航 + 滞后/经理横幅 + 组合排行。"""
+def render_html(results, store, mgr=None, active="/", stale=None, ng=None):
+    """组合监控页（纯内存渲染）：组合偏离排行 + 滞后/经理横幅 + 底部新生代三方案回测。"""
     html = core._gen_html(results, store, THRESHOLD, write_file=False)
     banners = []
     if stale:
@@ -449,9 +452,101 @@ def render_html(results, store, mgr=None, active="/", stale=None):
         html = html.replace('<div class="view1" id="view1">',
                             "".join(banners) + '<div class="view1" id="view1">', 1)
         html = html.replace("</body>", _MGR_CSS + (_MGR_SCRIPT if mgr else "") + "</body>", 1)
-    # 将胶囊导航嵌入顶栏（品牌与日夜按钮之间），与其余四页完全一致
+    if ng:
+        ng_block = newgen_core.render_block(ng)
+        if ng_block:
+            html = html.replace("</head>", "<style>" + newgen_core.CSS + "</style></head>", 1)
+            html = html.replace(
+                '<div class="foot">',
+                '<script>' + chart_core.CHART_CORE_JS + '</script>'
+                '<div id="newgen" style="margin-top:20px">' + ng_block + '</div>'
+                '<div class="foot">',
+                1,
+            )
+    # 将胶囊导航嵌入顶栏（品牌与日夜按钮之间），与其他页面完全一致
     html = html.replace('<button class="theme-btn"', _nav(active) + '<button class="theme-btn"', 1)
     return html
+
+
+_PAGE_TTL = 300
+_PAGE_CACHES = {p: TTLCache(ttl=_PAGE_TTL) for p in _PAGE_NAMES}
+
+
+def _render_page_bytes(path):
+    """现算指定页面并返回 (raw_utf8_bytes, pre_gz_bytes)；失败直接抛异常，不缓存。"""
+    if path == "/":
+        results, store, stale = compute_once()
+        mres = manager_watch.check_all()
+        msum = manager_watch.summary(mres)
+        mgr = {
+            "total": msum["total"], "normal": msum["normal"],
+            "changed_detail": msum["changed_detail"], "failed": msum["failed"],
+            "details": mres,
+            "baseline_as_of": manager_watch._load_meta().get("as_of", ""),
+        }
+        ng = newgen_core.compute()
+        html = render_html(results, store, mgr=mgr, active="/", stale=stale, ng=ng)
+    elif path == "/permanent":
+        perm = permanent_core.compute()
+        if not perm:
+            raise RuntimeError("永久组合数据不可用")
+        try:
+            iv_series = iv_momentum_core.compute()
+        except Exception:
+            iv_series = None
+        block = permanent_core.render_block(perm, iv_series=iv_series)
+        if not block:
+            raise RuntimeError("永久组合板块渲染失败")
+        html = _shell("本板块数据截至 " + perm["end"], block,
+                      permanent_core.CSS, active=path)
+    elif path == "/basis":
+        st = basis_core.compute()
+        if not st:
+            raise RuntimeError("IC 价差数据不可用")
+        block = basis_core.render_page_blocks(st)
+        if not block:
+            raise RuntimeError("IC 价差板块渲染失败")
+        html = _shell("IC 价差数据截至 " + st["end"], block,
+                      basis_core.CSS, active=path)
+    elif path == "/dual":
+        d = roll_futures_core.compute()
+        if not d:
+            raise RuntimeError("滚期指数据不可用")
+        block = roll_futures_core.render_block(d)
+        if not block:
+            raise RuntimeError("滚期指板块渲染失败")
+        html = _shell("滚期指数据截至 " + d["end"], block,
+                      roll_futures_core.RF_CSS, active=path)
+    elif path == "/usd-bond":
+        import usd_bond_duration_core as ubd
+        d = ubd.compute()
+        if not d:
+            raise RuntimeError("美元债久期数据不可用")
+        block = ubd.render_block(d)
+        if not block:
+            raise RuntimeError("美元债久期板块渲染失败")
+        html = _shell("美元债久期数据截至 " + d["summary"]["latest"],
+                      block, ubd.UB_CSS, active=path)
+    elif path == "/dividend":
+        import dividend_core as dv
+        d = dv.compute()
+        if not d:
+            raise RuntimeError("股息率策略回测数据不可用")
+        block = dv.render_block(d)
+        if not block:
+            raise RuntimeError("股息率策略板块渲染失败")
+        html = _shell("股息率策略回测数据截至 " + d["end"], block,
+                      dv.DV_CSS, active=path)
+    else:
+        raise RuntimeError("未知页面: " + path)
+    raw = html.encode("utf-8")
+    gz = gzip.compress(raw, compresslevel=6) if len(raw) > 1024 else None
+    return raw, gz
+
+
+def get_page_cached(path, force=False):
+    """Singleflight 页面缓存（含预压缩 gzip 字节），异常不写入缓存。"""
+    return _PAGE_CACHES[path].get_or_compute(lambda: _render_page_bytes(path), force=force)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -499,84 +594,52 @@ class Handler(BaseHTTPRequestHandler):
                            "rn_mean": round(st["rn_mean"], 2),
                        }, ensure_ascii=False).encode("utf-8"))
             return
+        if path == "/dividend-healthz":
+            import dividend_core as dv
+            d = dv.compute()
+            if not d:
+                self._send(503, "application/json; charset=utf-8",
+                           b'{"ok":false,"reason":"dividend compute failed"}')
+                return
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps({
+                           "ok": True, "page": "dividend",
+                           "start": d["start"], "end": d["end"],
+                           "points": len(d["dates"]),
+                           "ret": round(d["stats"].get("ret", 0), 2),
+                           "ann": round(d["stats"].get("ann", 0), 2),
+                           "mdd": round(d["stats"].get("mdd", 0), 2),
+                           "trades": d["trade_count"],
+                           "holdings": len(d["holdings"]),
+                       }, ensure_ascii=False).encode("utf-8"))
+            return
         if path == "/index.html":
             path = "/"
+        if path == "/newgen":
+            self.send_response(302)
+            self.send_header("Location", "/#newgen")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path not in _PAGE_NAMES:
             self._send(404, "text/plain; charset=utf-8", b"not found")
             return
         try:
-            if path == "/":
-                results, store, stale = compute_once()
-                mres = manager_watch.check_all()
-                msum = manager_watch.summary(mres)
-                mgr = {
-                    "total": msum["total"], "normal": msum["normal"],
-                    "changed_detail": msum["changed_detail"], "failed": msum["failed"],
-                    "details": mres,
-                    "baseline_as_of": manager_watch._load_meta().get("as_of", ""),
-                }
-                html = render_html(results, store, mgr=mgr, active="/", stale=stale)
-            elif path == "/permanent":
-                perm = permanent_core.compute()
-                if not perm:
-                    raise RuntimeError("永久组合数据不可用")
-                block = permanent_core.render_block(perm)
-                if not block:
-                    raise RuntimeError("永久组合板块渲染失败")
-                html = _shell("本板块数据截至 " + perm["end"], block,
-                              permanent_core.CSS, active=path)
-            elif path == "/newgen":
-                ng = newgen_core.compute()
-                if not ng:
-                    raise RuntimeError("新生代回测数据不可用")
-                block = newgen_core.render_block(ng)
-                if not block:
-                    raise RuntimeError("新生代回测板块渲染失败")
-                html = _shell("本板块数据截至 " + ng["end"], block,
-                              newgen_core.CSS, active=path)
-            elif path == "/basis":
-                st = basis_core.compute()
-                if not st:
-                    raise RuntimeError("IC 价差数据不可用")
-                block = basis_core.render_page_blocks(st)
-                if not block:
-                    raise RuntimeError("IC 价差板块渲染失败")
-                html = _shell("IC 价差数据截至 " + st["end"], block,
-                              basis_core.CSS, active=path)
-            elif path == "/dual":
-                d = roll_futures_core.compute()
-                if not d:
-                    raise RuntimeError("滚期指数据不可用")
-                block = roll_futures_core.render_block(d)
-                if not block:
-                    raise RuntimeError("滚期指板块渲染失败")
-                html = _shell("滚期指数据截至 " + d["end"], block,
-                              roll_futures_core.RF_CSS, active=path)
-            elif path == "/usd-bond":
-                # 国内美元债久期监测：基金经理观点 × 重仓券期限变化。
-                # 事实源为本地报告快照，不在请求时联网；源不一致则 fail-closed。
-                import usd_bond_duration_core as ubd
-                d = ubd.compute()
-                if not d:
-                    raise RuntimeError("美元债久期数据不可用")
-                block = ubd.render_block(d)
-                if not block:
-                    raise RuntimeError("美元债久期板块渲染失败")
-                html = _shell("美元债久期数据截至 " + d["summary"]["latest"],
-                              block, ubd.UB_CSS, active=path)
-            self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
+            raw, gz = get_page_cached(path)
+            self._send(200, "text/html; charset=utf-8", raw, pre_gz=gz)
         except Exception as e:
             body = ("<!DOCTYPE html><meta charset='utf-8'><title>大龙的基金组合监控</title>"
                     "<h2>数据暂时不可用</h2><p>现算失败，未展示可能过期或错误的数据。</p>"
                     "<pre>{}</pre>").format(_esc(e))
             self._send(503, "text/html; charset=utf-8", body.encode("utf-8"))
 
-    def _send(self, code, ctype, body):
+    def _send(self, code, ctype, body, pre_gz=None):
         accepts_gzip = ("gzip" in self.headers.get("Accept-Encoding", "").lower()
                         and ctype.startswith(("text/", "application/json")))
-        gzipped = accepts_gzip and len(body) > 1024
+        gzipped = accepts_gzip and (pre_gz is not None or len(body) > 1024)
         if gzipped:
-            body = gzip.compress(body, compresslevel=6)
+            body = pre_gz if pre_gz is not None else gzip.compress(body, compresslevel=6)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -593,19 +656,31 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def _warmup_manager():
-    time.sleep(2)
-    try:
-        manager_watch.check_all()
-        print("warmup manager done", flush=True)
-    except Exception as exc:
-        print("warmup manager failed: {}".format(exc), flush=True)
+def _warmup_all():
+    """后台预热与定时保鲜全部 6 个页面，让切页与首屏命中内存预压缩缓存。"""
+    time.sleep(0.5)
+    order = ("/usd-bond", "/dividend", "/", "/permanent", "/basis", "/dual")
+
+    def warm_one(p, force=False):
+        try:
+            get_page_cached(p, force=force)
+        except Exception as exc:
+            print("warmup {} failed: {}".format(p, exc), flush=True)
+
+    first_round = True
+    while True:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(lambda p: warm_one(p, force=not first_round), order))
+        print("warmup pages done (round={})".format("init" if first_round else "refresh"),
+              flush=True)
+        first_round = False
+        time.sleep(240)
 
 
 def main():
     port = int(os.environ.get("PORT", "3000"))
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    threading.Thread(target=_warmup_manager, name="warmup-mgr", daemon=True).start()
+    threading.Thread(target=_warmup_all, name="warmup-pages", daemon=True).start()
     print("serving on 0.0.0.0:{} as_of={} combos={}".format(
         port, SNAP["as_of"], len(COMBO_NAMES)), flush=True)
     srv.serve_forever()

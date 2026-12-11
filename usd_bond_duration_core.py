@@ -8,16 +8,20 @@
 
 口径纪律（rootcause-guard）：
 1. 所有数值从上述快照派生，不在代码中写死久期/涨跌幅/结论。
-2. 「久期」是重仓债券按占净值比加权的剩余期限代理，不是基金披露的修正久期；无到期日债券剔除并披露覆盖率。
-3. 观点标签由原文关键词规则派生，不预先给个基贴标签。
+2. 「久期代理」是基于重仓债券简称/代码解析到期日与票面利率、在统一基准收益率假设下计算的近似修正久期
+   （浮息债按重置久期上限计，无到期日债券剔除），同时披露重仓覆盖率与占基金净值覆盖率。
+3. 观点标签由原文关键词规则派生，区分方向变化陈述与久期水平陈述，不预先给个基贴标签。
 4. 观点与持仓窗口均为 2026Q3（截至 2026-09-30），来源与发布日期逐条可追溯。
 5. fail-closed：快照缺失或报告期不一致时不产出，不沿用旧数据冒充最新。
 """
 import datetime
+import html as _html
 import json
 import os
 import re
 import statistics
+
+from cache_io import TTLCache
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
 HOLDINGS_FILE = os.path.join(_BASE, "usd_bond_holdings_raw.json")
@@ -30,98 +34,237 @@ FUNDS = UNIVERSE.get("funds", [])
 ORDER = [f["code"] for f in FUNDS]
 META = {f["code"]: f for f in FUNDS}
 
-_DATE_RE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{2}|\d{4})")
+# 尾部日期优先（适配 glued 格式如 FRESHK57/803/05/28）及四位年份优先（\d{4}|\d{2}）
+_DATE_TAIL_RE = re.compile(r"(\d{2})\s*/\s*(\d{2})\s*/\s*(\d{4}|\d{2})(?:\s*$|\s)")
+_DATE_ANY_RE = re.compile(r"(?<!\d)(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{4}|\d{2})(?!\d)")
+_FRN_RE = re.compile(r"\bfloat\b|\bflr\b", re.I)
+
 DAYS_PER_YEAR = 365.25          # 剩余年数换算（闰年平均）
-DIR_THRESHOLD = 0.25            # 持仓方向判定阈值（年）；说明文字与计算共用此常量
+DIR_THRESHOLD = 0.25            # 主动调仓方向判定阈值（年）；说明文字与计算共用
+ASSUMED_YTM = 0.045             # 近似修正久期基准收益率假设（4.5%）
+COUPON_FREQ = 2                 # 美元债惯例半年付息
+DEFAULT_COUPON = 0.045          # 固息债未解析出票息时的默认平价票息（4.5%）
+FRN_DURATION = 0.25             # 浮息债重置久期上限（年）
+LOW_NAV_COVERAGE = 15.0         # 占基金净值可解析覆盖率低于 15.0% 标为低置信
+SHORT_LEVEL_MAX = 4.5           # 水平型观点「偏短」核对上限（年）
+LONG_LEVEL_MIN = 5.0            # 水平型观点「偏长」核对下限（年）
+
+
+def _clean_bond_str(s):
+    return re.sub(r"\.UNKNOWN$", "", (s or "").strip())
+
+
+def _match_date(s):
+    clean = _clean_bond_str(s)
+    if not clean:
+        return None, None
+    m = _DATE_TAIL_RE.search(clean) or _DATE_ANY_RE.search(clean)
+    if not m:
+        return None, None
+    a, b, yr_s = int(m.group(1)), int(m.group(2)), m.group(3)
+    yr = int(yr_s) + (2000 if len(yr_s) == 2 else 0)
+    # 美债常规 MM/DD/YY(YY)；若首位 > 12（如 31/03/2028）则按 DD/MM 兜底
+    pairs = ((b, a),) if a > 12 else ((a, b),)
+    for mo, day in pairs:
+        try:
+            return datetime.date(yr, mo, day), m.start()
+        except ValueError:
+            pass
+    return None, None
 
 
 def _maturity(name):
-    """从债券简称解析到期日；无到期日（PERP 等）返回 None。"""
-    m = _DATE_RE.search(name or "")
-    if not m:
-        return None
-    mo, day = int(m.group(1)), int(m.group(2))
-    yr = int(m.group(3))
-    if len(m.group(3)) == 2:
-        yr += 2000
-    try:
-        return datetime.date(yr, mo, day)
-    except ValueError:
-        return None
+    """从债券简称或代码解析到期日；无到期日（PERP 等）返回 None。"""
+    d, _ = _match_date(name)
+    return d
 
 
-def _wam(rows, report_date):
-    """重仓券加权剩余期限（年）与覆盖率；只含有明确到期日的券。"""
+def _parse_coupon(text):
+    """从含到期日的债券简称/代码提取年化票面利率（小数）；浮息债或纯 ISIN 返回 None。"""
+    clean = _clean_bond_str(text)
+    if not clean or _FRN_RE.search(clean):
+        return None
+    _, pos = _match_date(clean)
+    if pos is None:
+        return None
+    prefix = clean[:pos].strip()
+    # 带空格的分数票息（如 "T 4 5/8" / "T 0 1/2"）
+    m = re.search(r"(?:^|\s)(\d{1,2})\s+(\d)\s*/\s*(\d+)\s*$", prefix)
+    if m:
+        return (int(m.group(1)) + int(m.group(2)) / int(m.group(3))) / 100.0
+    # 带空格的小数/整数票息（如 "HKIQCL 5.4" / "T 5"）
+    m = re.search(r"(?:^|\s)(\d{1,2}(?:\.\d+)?)\s*$", prefix)
+    if m:
+        val = float(m.group(1))
+        if 0.0 <= val <= 20.0:
+            return val / 100.0
+    # 国库券简写（如 "B 10/20/26"）按零息处理
+    if re.match(r"^B\s*$", prefix):
+        return 0.0
+    # 粘贴在 ticker 尾部的代码格式（如 "T45/8"、"FRESHK57/8"、"CPDEV6.8"、"MEITUA0"）
+    m = re.search(r"[A-Za-z](\d)(\d)\s*/\s*(\d+)\s*$", prefix)
+    if m:
+        return (int(m.group(1)) + int(m.group(2)) / int(m.group(3))) / 100.0
+    m = re.search(r"[A-Za-z](\d{1,2}(?:\.\d+)?)\s*$", prefix)
+    if m:
+        val = float(m.group(1))
+        if 0.0 <= val <= 20.0:
+            return val / 100.0
+    return None
+
+
+def _mod_duration(years, coupon=DEFAULT_COUPON, ytm=ASSUMED_YTM, freq=COUPON_FREQ):
+    """按现金流现值加权计算近似修正久期（年）。"""
+    if years <= 0:
+        return 0.0
+    if coupon == 0.0 or years <= 0.5:
+        return years / (1.0 + ytm / freq)
+    n_full = int(years * freq)
+    rem = years - n_full / freq
+    if rem > 1e-6:
+        times = [rem + k / freq for k in range(n_full + 1)]
+    else:
+        times = [k / freq for k in range(1, max(1, n_full) + 1)]
+    y = ytm / freq
+    c = coupon / freq
+    pv, mac = 0.0, 0.0
+    for i, t in enumerate(times):
+        cf = c + (1.0 if i == len(times) - 1 else 0.0)
+        df = (1.0 + y) ** (-t * freq)
+        pv += cf * df
+        mac += t * cf * df
+    if pv <= 0:
+        return 0.0
+    return (mac / pv) / (1.0 + y)
+
+
+def _build_isin_index(rows_by_fund):
+    """全快照 ISIN/代码交叉索引，补全仅写发行人名的重仓券（如 Us Treasury N/B）。"""
+    idx = {}
+    for rows in rows_by_fund.values():
+        for r in rows or []:
+            bc = r.get("bond_code", "")
+            bn = r.get("bond_name", "")
+            mat = _maturity(bn) or _maturity(bc)
+            cpn = _parse_coupon(bn)
+            if cpn is None:
+                cpn = _parse_coupon(bc)
+            is_frn = bool(_FRN_RE.search(bn or "") or _FRN_RE.search(bc or ""))
+            if bc and mat:
+                if bc not in idx or (idx[bc][1] is None and cpn is not None):
+                    idx[bc] = (mat, cpn, is_frn)
+    return idx
+
+
+def _resolve_bond(row, isin_index=None):
+    """单券解析：bond_name -> bond_code -> 快照同代码交叉回填。"""
+    bn = row.get("bond_name", "")
+    bc = row.get("bond_code", "")
+    mat = _maturity(bn) or _maturity(bc)
+    cpn = _parse_coupon(bn)
+    if cpn is None:
+        cpn = _parse_coupon(bc)
+    is_frn = bool(_FRN_RE.search(bn or "") or _FRN_RE.search(bc or ""))
+    if mat is None and isin_index and bc in isin_index:
+        mat, cpn_fb, frn_fb = isin_index[bc]
+        if cpn is None:
+            cpn = cpn_fb
+        is_frn = is_frn or frn_fb
+    return mat, cpn, is_frn
+
+
+def _bond_duration(mat, rd, cpn, is_frn):
+    years = (mat - rd).days / DAYS_PER_YEAR
+    if years <= 0:
+        return 0.0, 0.0
+    dur = min(FRN_DURATION, years) if is_frn else _mod_duration(
+        years, cpn if cpn is not None else DEFAULT_COUPON
+    )
+    return dur, years
+
+
+def _wam(rows, report_date, isin_index=None, allow_matured_zero=False):
+    """重仓券近似修正久期代理（年）、重仓内覆盖率与期限桶分布。
+
+    allow_matured_zero=True 用于计算上期持仓自然衰减到本期的反事实久期：
+    上期持有但已在本期前到期的债券按 0 久期（到期现金）计入，防止分母缩水产生伪信号。
+    """
     if not rows:
-        return None, None, {}
+        return None, None, {"short": 0.0, "mid": 0.0, "long": 0.0, "nav": 0.0}
     rd = datetime.date(int(report_date[:4]), int(report_date[4:6]), int(report_date[6:8]))
     total = sum(float(r.get("bond_ratio_in_net_value") or 0) for r in rows)
-    buckets = {"short": 0.0, "mid": 0.0, "long": 0.0}
+    buckets = {"short": 0.0, "mid": 0.0, "long": 0.0, "nav": 0.0}
     acc, covered = 0.0, 0.0
     for r in rows:
         w = float(r.get("bond_ratio_in_net_value") or 0)
-        mat = _maturity(r.get("bond_name", ""))
-        if not mat or mat <= rd:
+        mat, cpn, is_frn = _resolve_bond(r, isin_index)
+        if not mat:
             continue
-        years = (mat - rd).days / DAYS_PER_YEAR
-        acc += w * years
+        if mat <= rd:
+            if allow_matured_zero:
+                covered += w
+                buckets["short"] += w
+            continue
+        dur, _ = _bond_duration(mat, rd, cpn, is_frn)
+        acc += w * dur
         covered += w
-        buckets["long" if years > 5 else "short" if years < 2 else "mid"] += w
+        buckets["long" if dur > 5 else "short" if dur < 2 else "mid"] += w
+    buckets["nav"] = covered
     if covered <= 0:
         return None, 0.0, buckets
     return acc / covered, covered / total * 100.0 if total else 0.0, buckets
 
 
+# 方向变化陈述关键词 vs 久期水平陈述关键词（_stance 与 _explicit_duration 共用）
+_SHORT_CHG = ("降低久期", "降低组合久期", "缩短久期", "减小组合久期",
+              "下调美元债久期", "下调久期", "压降久期")
+_LONG_CHG = ("拉长久期", "增加组合久期", "增加了组合久期", "增加久期",
+             "加长组合久期", "久期上升", "上调久期", "提高久期")
+_MID_CHG = ("久期保持平稳", "久期平稳", "久期保持中性")
+
+_SHORT_LVL = ("保持克制", "久期方面保持克制", "久期保持克制", "中短久期", "短久期",
+              "相对较低", "较低的久期", "较低久期", "中性偏低", "久期偏低",
+              "久期略超", "控久期")
+_LONG_LVL = ("中性偏高", "相对较高的利率敞口", "较高利率敞口")
+
+
 def _stance(text):
-    """从原文关键词派生久期立场，规则可读、可注入验证。"""
+    """从原文关键词派生久期立场，区分「变化陈述」与「水平陈述」。"""
     t = text or ""
-    if any(k in t for k in ("降低久期", "降低组合久期", "缩短久期", "减小组合久期",
-                            "下调美元债久期", "下调久期", "压降久期")):
+    if any(k in t for k in _SHORT_CHG):
         return "缩短"
-    if any(k in t for k in ("拉长久期", "增加组合久期", "增加了组合久期",
-                            "加长组合久期", "久期上升至")):
+    if any(k in t for k in _LONG_CHG):
         return "拉长"
-    if any(k in t for k in ("保持克制", "中短久期", "短久期", "相对较低",
-                            "中性偏低", "久期略超")):
+    if any(k in t for k in _MID_CHG):
+        return "平稳"
+    if any(k in t for k in _SHORT_LVL):
         return "偏短"
-    if any(k in t for k in ("久期保持平稳", "中性偏高")):
-        return "中性偏高"
+    if any(k in t for k in _LONG_LVL):
+        return "偏长"
     return "未明确"
 
 
-_STANCE_DIR = {"拉长": 1, "缩短": -1, "偏短": -1, "中性偏高": 0, "未明确": None}
-
-# 季报「明确说出久期」判据：方向词或具体年数；仅提"久期性价比"等不算明示。
-_EXPLICIT_LONG = ("拉长久期", "增加组合久期", "增加了组合久期", "增加久期",
-                  "久期上升", "上调久期", "提高久期", "加长组合久期")
-_EXPLICIT_SHORT = ("下调美元债久期", "下调久期", "降低组合久期", "降低久期", "压降久期",
-                   "缩短久期", "减小组合久期", "短久期", "中短久期", "较低的久期",
-                   "较低久期", "中性偏低久期", "久期偏低", "控久期", "久期保持克制",
-                   "久期方面保持克制")
-_EXPLICIT_MID = ("久期保持平稳", "久期平稳", "中性偏高", "久期保持中性")
-_YEARS_RE = re.compile(r"久期[^。；;]{0,16}?(\d+(?:\.\d+)?)\s*年")
+_STANCE_CHG_DIR = {"拉长": 1, "缩短": -1, "平稳": 0}
+_YEARS_RE = re.compile(r"(?:久期|利率敞口)[^。；;]{0,16}?(\d+(?:\.\d+)?)\s*年")
 
 
 def _explicit_duration(text):
-    """从季报原文抽取基金经理明确说出的久期表述；未明示返回 None。
-
-    与 _stance 区分：_stance 给方向标签（用于一致性比较），本函数只回答
-    「原文是否明确说出久期水平」，并原样摘录含久期的分句与具体年数，供看板显著标明。
-    """
+    """从季报原文抽取基金经理明确说出的久期或利率敞口表述；未明示返回 None。"""
     t = text or ""
-    if "久期" not in t:
+    if "久期" not in t and "利率敞口" not in t:
         return None
-    sents = [s.strip() for s in re.split(r"(?<=[。；;])", t) if "久期" in s]
+    sents = [s.strip() for s in re.split(r"(?<=[。；;])", t)
+             if ("久期" in s or "利率敞口" in s)]
     if not sents:
         return None
     blob = "".join(sents)
-    hit_long = [k for k in _EXPLICIT_LONG if k in blob]
-    hit_short = [k for k in _EXPLICIT_SHORT if k in blob]
-    hit_mid = [k for k in _EXPLICIT_MID if k in blob]
+    hit_long = [k for k in (_LONG_CHG + _LONG_LVL) if k in blob]
+    hit_short = [k for k in (_SHORT_CHG + _SHORT_LVL) if k in blob]
+    hit_mid = [k for k in _MID_CHG if k in blob]
     my = _YEARS_RE.search(blob)
     years = my.group(1) if my else None
     if not (hit_long or hit_short or years or hit_mid):
-        return None  # 仅提"久期性价比"等，未明示水平
+        return None
     level = "偏长" if hit_long else ("偏短" if hit_short else "中性")
     return {"level": level, "years": years,
             "quote": sents[0], "hits": hit_long + hit_short + hit_mid}
@@ -135,6 +278,22 @@ def _direction(delta):
     if delta < -DIR_THRESHOLD:
         return "缩短", -1
     return "持平", 0
+
+
+def _consistency(stance, wam, active_delta, low_confidence=False):
+    """一致性判定：变化陈述核对扣衰减主动变化，水平陈述核对当期久期代理。"""
+    if stance == "未明确" or wam is None or low_confidence:
+        return "待确认"
+    if stance in _STANCE_CHG_DIR:
+        _, ddir = _direction(active_delta)
+        if ddir is None:
+            return "待确认"
+        return "一致" if ddir == _STANCE_CHG_DIR[stance] else "背离"
+    if stance == "偏短":
+        return "一致" if wam <= SHORT_LEVEL_MAX else "背离"
+    if stance == "偏长":
+        return "一致" if wam >= LONG_LEVEL_MIN else "背离"
+    return "待确认"
 
 
 def _changes(cur, prev):
@@ -185,7 +344,32 @@ def load():
     return rows_by_fund, views, meta
 
 
-def compute():
+def _is_consecutive_quarter(prev_p, cur_p):
+    if not prev_p or not cur_p:
+        return False
+    py, pm = int(prev_p[:4]), int(prev_p[4:6])
+    cy, cm = int(cur_p[:4]), int(cur_p[4:6])
+    return (cy * 12 + cm) - (py * 12 + pm) == 3
+
+
+_CACHE = TTLCache(ttl=1800)
+_SNAP_SIG = None
+
+
+def _snap_sig():
+    return tuple(os.path.getmtime(p) for p in (HOLDINGS_FILE, VIEWS_FILE, UNIVERSE_FILE))
+
+
+def compute(force=False):
+    global _SNAP_SIG
+    sig = _snap_sig()
+    if sig != _SNAP_SIG:
+        _CACHE.clear()
+        _SNAP_SIG = sig
+    return _CACHE.get_or_compute(_compute_uncached, force=force)
+
+
+def _compute_uncached():
     got = load()
     if not got:
         return None
@@ -203,53 +387,83 @@ def compute():
     if not any(rows_by_fund.get(code) for code in ORDER):
         return None
 
+    isin_index = _build_isin_index(rows_by_fund)
     funds = {}
     periods_all = sorted({r["report_date"] for rows in rows_by_fund.values() for r in rows})
     latest = periods_all[-1]
     if latest != views["report_date"]:
         return None
+    rd_latest = datetime.date(int(latest[:4]), int(latest[4:6]), int(latest[6:8]))
 
     for f in FUNDS:
         code = f["code"]
         rows = rows_by_fund.get(code, [])
         periods = sorted({r["report_date"] for r in rows})
         cur_rows = [r for r in rows if r["report_date"] == latest]
-        prev_period = periods[-2] if len(periods) >= 2 else None
-        prev_rows = [r for r in rows if r["report_date"] == prev_period]
-        wam, coverage, buckets = _wam(cur_rows, latest)
-        wam_prev, _, _ = _wam(prev_rows, prev_period) if prev_period else (None, None, {})
+        prev_cand = periods[-2] if len(periods) >= 2 and periods[-1] == latest else None
+        prev_period = prev_cand if _is_consecutive_quarter(prev_cand, latest) else None
+        prev_rows = [r for r in rows if r["report_date"] == prev_period] if prev_period else []
+
+        wam, coverage, buckets = _wam(cur_rows, latest, isin_index=isin_index)
+        nav_coverage = buckets.get("nav", 0.0)
+        low_confidence = (wam is not None) and (nav_coverage < LOW_NAV_COVERAGE)
+
+        wam_prev, _, _ = _wam(prev_rows, prev_period, isin_index=isin_index) if prev_period else (None, None, {})
+        wam_prev_rolled, _, _ = (
+            _wam(prev_rows, latest, isin_index=isin_index, allow_matured_zero=True)
+            if prev_period else (None, None, {})
+        )
         delta = wam - wam_prev if wam is not None and wam_prev is not None else None
-        direction, ddir = _direction(delta)
+        active_delta = (
+            wam - wam_prev_rolled if wam is not None and wam_prev_rolled is not None else None
+        )
+        direction, _ = _direction(active_delta)
         view = views["funds"].get(code, {})
         stance = _stance(view.get("view", ""))
         explicit = _explicit_duration(view.get("view", ""))
-        sdir = _STANCE_DIR.get(stance)
-        if ddir is None or sdir is None:
-            consistency = "待确认"
-        elif ddir == sdir:
-            consistency = "一致"
-        else:
-            consistency = "背离"
+        consistency = _consistency(stance, wam, active_delta, low_confidence=low_confidence)
+
         trend = []
         for p in periods:
             pr = [r for r in rows if r["report_date"] == p]
-            w, _, _ = _wam(pr, p)
+            w, _, _ = _wam(pr, p, isin_index=isin_index)
             if w is not None:
                 trend.append({"period": p, "wam": round(w, 3)})
-        top = sorted(cur_rows, key=lambda r: float(r.get("bond_ratio_in_net_value") or 0), reverse=True)[:5]
-        top = [{"name": r.get("bond_name", ""), "weight": float(r.get("bond_ratio_in_net_value") or 0),
-                "years": round((_maturity(r.get("bond_name", "")) - datetime.date(
-                    int(latest[:4]), int(latest[4:6]), int(latest[6:8]))).days / 365.25, 2)
-                if _maturity(r.get("bond_name", "")) else None} for r in top]
+
+        top_rows = sorted(
+            cur_rows,
+            key=lambda r: float(r.get("bond_ratio_in_net_value") or 0),
+            reverse=True,
+        )[:5]
+        top = []
+        for r in top_rows:
+            mat, cpn, is_frn = _resolve_bond(r, isin_index)
+            if mat and mat > rd_latest:
+                dur, years = _bond_duration(mat, rd_latest, cpn, is_frn)
+                dur_r, years_r = round(dur, 2), round(years, 2)
+            else:
+                dur_r, years_r = None, None
+            top.append({
+                "name": r.get("bond_name", ""),
+                "code": r.get("bond_code", ""),
+                "weight": float(r.get("bond_ratio_in_net_value") or 0),
+                "years": years_r,
+                "dur": dur_r,
+                "is_frn": is_frn,
+            })
+
         funds[code] = {
             "code": code, "short": f["short"], "name": f.get("name", f["short"]),
             "manager": f["manager"], "company": f["company"],
             "currency": f["currency"], "category": f.get("category", ""),
             "aum": f.get("aum"), "color": f["color"],
-            "wam": wam, "wam_prev": wam_prev,
-            "delta": delta, "direction": direction, "stance": stance,
+            "wam": wam, "wam_prev": wam_prev, "wam_prev_rolled": wam_prev_rolled,
+            "delta": delta, "active_delta": active_delta,
+            "direction": direction, "stance": stance,
             "explicit": explicit,
-            "consistency": consistency, "coverage": coverage, "buckets": buckets,
+            "consistency": consistency, "coverage": coverage,
+            "nav_coverage": nav_coverage, "low_confidence": low_confidence,
+            "buckets": buckets,
             "trend": trend, "top": top,
             "changes": _changes(cur_rows, prev_rows),
             "view": view.get("view", ""), "source": view.get("source", ""),
@@ -260,12 +474,14 @@ def compute():
 
     has_rows = [v for v in funds.values() if v["has_holdings"]]
     valid = [v for v in funds.values() if v["wam"] is not None]
-    deltas = [v["delta"] for v in valid if v["delta"] is not None]
+    high_conf = [v for v in valid if not v["low_confidence"]]
+    pool = high_conf or valid
+    act_deltas = [v["active_delta"] for v in pool if v["active_delta"] is not None]
     summary = {
         "latest": latest, "total": len(funds), "with_holdings": len(has_rows),
-        "with_wam": len(valid),
-        "avg_wam": statistics.mean(v["wam"] for v in valid) if valid else None,
-        "avg_delta": statistics.mean(deltas) if deltas else None,
+        "with_wam": len(valid), "high_conf": len(high_conf),
+        "avg_wam": statistics.mean(v["wam"] for v in pool) if pool else None,
+        "avg_delta": statistics.mean(act_deltas) if act_deltas else None,
         "lengthen": sum(1 for v in valid if v["direction"] == "拉长"),
         "shorten": sum(1 for v in valid if v["direction"] == "缩短"),
         "aligned": sum(1 for v in valid if v["consistency"] == "一致"),
@@ -291,9 +507,8 @@ def _years(x):
 
 
 def _esc(s):
-    """原文摘录的 HTML 转义，防止季报摘录里的特殊字符破坏卡片结构。"""
-    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;").replace('"', "&quot;"))
+    """HTML 转义，防止文本与属性里的特殊字符破坏卡片结构。"""
+    return _html.escape(str(s or ""), quote=True)
 
 
 def _sign(x, digits=2, suffix=""):
@@ -304,88 +519,95 @@ def _sign(x, digits=2, suffix=""):
 
 UB_CSS = """
 <style>
-.ub-panel{--ub-1:#3b6fd4;--ub-2:#c8892b;--ub-3:#2e9e6b;--ub-4:#8a63d2;
---ub-5:#d64545;--ub-6:#20a4a8;--ub-7:#d07aa5;--ub-8:#6b7a8f;
---ub-9:#b06f3c;--ub-10:#4a8fb8;--ub-11:#7a5cc7;--ub-12:#3f9b78;
---ub-13:#c05a7a;--ub-14:#9a8b3f;--ub-15:#5c6bc0;--ub-16:#2f8f9d;
---ub-17:#b8792e;--ub-18:#7b52a8;--ub-19:#4f8f57;--ub-20:#c44f5f;
---ub-21:#4d6fa3;--ub-22:#a06fb0;--ub-23:#7c8f3a;--ub-24:#b56a4a;
-background:var(--card);border:1px solid var(--line);border-radius:16px;
-padding:16px 20px;margin-bottom:18px;box-shadow:var(--shadow)}
-html[data-theme="dark"] .ub-panel{--ub-1:#6d9bf0;--ub-2:#e0ab5a;--ub-3:#4fc08d;--ub-4:#b795ff;
---ub-5:#f0736f;--ub-6:#4fc3c7;--ub-7:#e69ec0;--ub-8:#9aa8bb;
---ub-9:#d79a67;--ub-10:#7fc0e5;--ub-11:#a992ff;--ub-12:#68c9a6;
---ub-13:#ea90ab;--ub-14:#cbbd69;--ub-15:#8f9df0;--ub-16:#60bfcd;
---ub-17:#dca15a;--ub-18:#a985e0;--ub-19:#7fbf88;--ub-20:#f07c8c;
---ub-21:#7e9cd6;--ub-22:#c99ada;--ub-23:#aec26b;--ub-24:#df9c7c}
-.ub-h{font-size:13.5px;font-weight:600;margin-bottom:12px;color:var(--ink)}
-.ub-h span{font-weight:400;color:var(--muted);font-size:11.5px;margin-left:6px}
-.ub-kpis{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:12px}
-.ub-kpis>div{display:flex;flex-direction:column;gap:2px;min-width:104px}
-.ub-kpis span{font-size:11px;color:var(--muted)}
-.ub-kpis b{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--ink)}
-.ub-toggle{display:flex;gap:8px;margin:8px 0}
-.ub-toggle button{background:var(--track);color:var(--muted);border:1px solid var(--line);
-border-radius:7px;padding:4px 10px;font-size:11px;cursor:pointer}
-.ub-toggle button.on{background:var(--soft-blue);color:var(--brand);border-color:var(--brand)}
+.ub-panel{--ub-1:#0038d1;--ub-2:#b45309;--ub-3:#047857;--ub-4:#6d4aff;
+--ub-5:#c81e1e;--ub-6:#0e7490;--ub-7:#be185d;--ub-8:#475569;
+--ub-9:#9a3412;--ub-10:#0369a1;--ub-11:#5b21b6;--ub-12:#0f766e;
+--ub-13:#9f1239;--ub-14:#854d0e;--ub-15:#3730a3;--ub-16:#155e75;
+--ub-17:#92400e;--ub-18:#6b21a8;--ub-19:#166534;--ub-20:#b91c1c;
+--ub-21:#1e40af;--ub-22:#7e22ce;--ub-23:#4d7c0f;--ub-24:#9a3412;
+background:var(--card);border:1px solid var(--line);border-radius:8px;
+padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}
+html[data-theme="dark"] .ub-panel{--ub-1:#6b9eff;--ub-2:#fbbf24;--ub-3:#34d399;--ub-4:#a78bfa;
+--ub-5:#ff7b72;--ub-6:#22d3ee;--ub-7:#f472b6;--ub-8:#94a3b8;
+--ub-9:#fb923c;--ub-10:#38bdf8;--ub-11:#c4b5fd;--ub-12:#2dd4bf;
+--ub-13:#fb7185;--ub-14:#facc15;--ub-15:#818cf8;--ub-16:#67e8f9;
+--ub-17:#fcd34d;--ub-18:#d8b4fe;--ub-19:#4ade80;--ub-20:#fca5a5;
+--ub-21:#93c5fd;--ub-22:#e9d5ff;--ub-23:#a3e635;--ub-24:#fdba74}
+.ub-h{font-size:var(--text-heading);font-weight:680;letter-spacing:-.015em;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--line);color:var(--ink);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.ub-h span{font-weight:400;color:var(--muted);font-size:var(--text-sm);margin-left:auto}
+.ub-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:0;margin-bottom:16px;
+background:var(--surface);border:1px solid var(--line);border-top:2.5px solid var(--futu);border-radius:7px;overflow:hidden}
+.ub-kpis>div{display:flex;flex-direction:column;gap:4px;padding:13px 16px;border-right:1px solid var(--line)}
+.ub-kpis>div:last-child{border-right:0}
+.ub-kpis span{font-size:var(--text-sm);color:var(--muted);font-weight:500}
+.ub-kpis b{font:700 21px/1.18 var(--num);font-variant-numeric:tabular-nums;color:var(--ink);letter-spacing:-.02em}
+.ub-toggle{display:inline-flex;gap:2px;padding:3px;background:var(--surface);border:1px solid var(--line);border-radius:7px;margin:6px 0 10px}
+.ub-toggle button{background:transparent;color:var(--muted);border:0;border-radius:5px;padding:5px 12px;font-size:var(--text-sm);font-weight:550;cursor:pointer;font-family:inherit;
+transition:color .16s var(--ease),background-color .16s var(--ease)}
+.ub-toggle button:hover{color:var(--ink)}
+.ub-toggle button.on{background:var(--card);color:var(--futu);font-weight:650;box-shadow:0 1px 2px rgba(15,23,42,.06)}
+html[data-theme="dark"] .ub-toggle button.on{background:var(--futu-soft);box-shadow:none}
 .ub-chart{position:relative}
-.ub-chart canvas{display:block;width:100%;height:270px;touch-action:none}
-.ub-tip{position:absolute;z-index:5;background:var(--card);border:1px solid var(--line);
-border-radius:9px;padding:8px 10px;box-shadow:var(--shadow);max-width:280px;
-font-size:11px;color:var(--strong);line-height:1.6;pointer-events:none}
+.ub-chart canvas{display:block;width:100%;height:280px;touch-action:none}
+.ub-tip{position:absolute;z-index:5;background:var(--glass);border:1px solid var(--line-strong);border-top:2px solid var(--futu);
+border-radius:8px;padding:9px 12px;box-shadow:var(--shadow-lg);max-width:290px;
+font-size:var(--text-sm);color:var(--strong);line-height:1.6;pointer-events:none}
 .ub-tip[hidden]{display:none}
-.ub-table{overflow-x:auto;margin-top:6px}
-.ub-table table{border-collapse:collapse;width:100%;font-size:11px;color:var(--strong)}
-.ub-table th,.ub-table td{border-bottom:1px solid var(--line);padding:5px 7px;text-align:right;white-space:nowrap}
+.ub-table{overflow-x:auto;margin-top:8px;border:1px solid var(--line);border-radius:7px}
+.ub-table table{border-collapse:collapse;width:100%;font-size:var(--text-sm);color:var(--strong);font-variant-numeric:tabular-nums}
+.ub-table th,.ub-table td{border-bottom:1px solid var(--line);padding:8px 11px;text-align:right;white-space:nowrap}
 .ub-table th:first-child,.ub-table td:first-child{text-align:left}
-.ub-table th{color:var(--muted);font-weight:500}
+.ub-table th{color:var(--muted);font-weight:600;background:var(--surface)}
+.ub-table tr:last-child td{border-bottom:0}
+.ub-table tbody tr:hover{background:var(--row-hover)}
 .ub-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}
-.ub-card{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--card)}
-.ub-chead{display:flex;align-items:flex-start;gap:8px;margin-bottom:8px}
-.ub-chead i{width:10px;height:10px;border-radius:50%;background:var(--sw);flex-shrink:0;margin-top:4px}
-.ub-chead b{font-size:12.5px;color:var(--ink)}
-.ub-chead small{display:block;font-size:10px;color:var(--muted);font-weight:400;margin-top:2px}
-.ub-wam{display:flex;align-items:baseline;gap:10px;margin:4px 0 8px}
-.ub-wam b{font-size:23px;font-weight:650;color:var(--ink);font-variant-numeric:tabular-nums}
-.ub-wam em{font-style:normal;font-size:11px;font-variant-numeric:tabular-nums}
+.ub-card{border:1px solid var(--line);border-radius:7px;padding:14px 16px;background:var(--surface);transition:border-color .16s var(--ease)}
+.ub-card:hover{border-color:var(--line-strong)}
+.ub-chead{display:flex;align-items:flex-start;gap:9px;margin-bottom:8px}
+.ub-chead i{width:9px;height:9px;border-radius:2px;background:var(--sw);flex-shrink:0;margin-top:5px}
+.ub-chead b{font-size:var(--text-body);color:var(--ink);font-weight:650}
+.ub-chead small{display:block;font-size:var(--text-sm);color:var(--muted);font-weight:400;margin-top:2px}
+.ub-wam{display:flex;align-items:baseline;gap:10px;margin:4px 0 10px}
+.ub-wam b{font-size:24px;font-weight:700;color:var(--ink);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.ub-wam em{font-style:normal;font-size:var(--text-sm);font-variant-numeric:tabular-nums;font-weight:600}
 .ub-wam em.up{color:var(--over)}.ub-wam em.down{color:var(--under)}
-.ub-tags{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
-.ub-tags span{font-size:10px;padding:2px 7px;border-radius:20px;background:var(--track);color:var(--muted)}
-.ub-tags span.hi{background:var(--soft-blue);color:var(--brand)}
-.ub-gap{font-size:10px;color:var(--muted);background:var(--track);
-border-radius:7px;padding:5px 8px;margin-bottom:8px}
-.ub-explicit{border-radius:8px;padding:7px 9px;margin-bottom:8px;
-border:1px solid var(--line);background:var(--soft-blue)}
-.ub-explicit b{font-size:11px}
-.ub-explicit.long{color:#b0412e;border-color:#e2b4a8;background:rgba(176,65,46,.08)}
-.ub-explicit.short{color:#1f7a52;border-color:#a8d6bf;background:rgba(31,122,82,.08)}
-.ub-explicit.mid{color:var(--brand)}
-html[data-theme="dark"] .ub-explicit.long{color:#f08b78;background:rgba(240,139,120,.12)}
-html[data-theme="dark"] .ub-explicit.short{color:#5fd39c;background:rgba(95,211,156,.12)}
-.ub-explicit .ex-quote{display:block;font-size:9.5px;color:var(--muted);
-margin-top:3px;line-height:1.5}
-.ub-view{font-size:10.5px;color:var(--strong);line-height:1.65;margin:6px 0;
-padding:8px 10px;background:var(--track);border-radius:8px}
-.ub-view a{color:var(--brand);font-size:10px;text-decoration:none;margin-left:5px}
-.ub-src{font-size:10px;color:var(--muted);margin-top:-2px;margin-bottom:6px}
+.ub-tags{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.ub-tags span{font-size:12px;padding:2px 8px;border-radius:4px;background:var(--surface-2);color:var(--muted);font-weight:550}
+.ub-tags span.hi{background:var(--futu-soft);color:var(--futu)}
+.ub-gap{font-size:var(--text-sm);color:var(--muted);background:var(--card);border:1px solid var(--line);
+border-radius:6px;padding:6px 10px;margin-bottom:10px}
+.ub-explicit{border-radius:6px;padding:8px 11px;margin-bottom:10px;
+border:1px solid var(--line);background:var(--futu-soft)}
+.ub-explicit b{font-size:var(--text-sm)}
+.ub-explicit.long{color:var(--over);border-color:var(--alert-line);background:var(--soft-bad)}
+.ub-explicit.short{color:var(--under);border-color:rgba(4,120,87,.28);background:var(--soft-ok)}
+.ub-explicit.mid{color:var(--futu)}
+html[data-theme="dark"] .ub-explicit.short{border-color:rgba(52,211,153,.3)}
+.ub-explicit .ex-quote{display:block;font-size:12px;color:var(--muted);margin-top:4px;line-height:1.55}
+.ub-view{font-size:var(--text-sm);color:var(--strong);line-height:1.65;margin:8px 0;
+padding:9px 11px;background:var(--card);border:1px solid var(--line);border-radius:6px}
+.ub-view a{color:var(--futu);font-size:12px;text-decoration:none;margin-left:6px;font-weight:600}
+.ub-view a:hover{text-decoration:underline}
+.ub-src{font-size:var(--text-sm);color:var(--muted);margin-top:0;margin-bottom:6px}
 .ub-src b{font-weight:600;color:var(--strong)}
-.ub-mini{font-size:10px;color:var(--muted);line-height:1.6}
+.ub-mini{font-size:var(--text-sm);color:var(--muted);line-height:1.6}
 .ub-mini b{font-weight:600;color:var(--strong)}
-.ub-chg{margin-top:6px}
-.ub-chg div{display:flex;justify-content:space-between;gap:8px;font-size:10px;padding:1px 0}
+.ub-chg{margin-top:8px}
+.ub-chg div{display:flex;justify-content:space-between;gap:8px;font-size:var(--text-sm);padding:2px 0}
 .ub-chg i{font-style:normal;color:var(--muted)}
-.ub-note{font-size:10.5px;color:var(--muted);line-height:1.7;margin-top:14px;
-border-top:1px solid var(--line);padding-top:10px}
-.ub-method{font-size:10.5px;color:var(--strong);line-height:1.75;margin-top:10px;
-background:var(--track);border-radius:9px;padding:10px 12px}
+.ub-note{font-size:var(--text-sm);color:var(--muted);line-height:1.7;margin-top:14px;
+border-top:1px solid var(--line);padding-top:12px}
+.ub-method{font-size:var(--text-sm);color:var(--strong);line-height:1.75;margin-top:12px;
+background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:12px 14px}
 .ub-method b{color:var(--ink)}
-.ub-method ol{margin:5px 0 0;padding-left:20px}
-.ub-method li{margin:2px 0}
-.ub-sort{font-size:10px;color:var(--muted);margin:-2px 0 10px}
-.ub-risk{font-size:10.5px;color:var(--strong);line-height:1.65;margin-top:8px;
-background:var(--track);border-radius:9px;padding:10px 12px}
-@media(max-width:480px){.ub-panel{padding:14px}.ub-grid{grid-template-columns:1fr}
-.ub-chart canvas{height:230px}.ub-kpis{gap:10px}.ub-kpis b{font-size:14px}}
+.ub-method ol{margin:6px 0 0;padding-left:20px}
+.ub-method li{margin:3px 0}
+.ub-sort{font-size:var(--text-sm);color:var(--muted);margin:-4px 0 12px}
+.ub-risk{font-size:var(--text-sm);color:var(--strong);line-height:1.68;margin-top:10px;
+background:var(--surface);border:1px solid var(--line);border-left:3.5px solid var(--accent);border-radius:7px;padding:11px 14px}
+@media(max-width:720px){.ub-panel{padding:14px 12px}.ub-grid{grid-template-columns:1fr}
+.ub-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.ub-kpis>div{border-bottom:1px solid var(--line)}
+.ub-chart canvas{height:240px}.ub-kpis b{font-size:18px}}
 </style>
 """
 
@@ -524,8 +746,8 @@ def render_block(data):
         '<div><span>样本</span><b data-ub-k="total" data-ub-k2="with_holdings" '
         'data-ub-k3="with_wam">{} 只（{} 有持仓 / {} 有久期）</b></div>'
         '<div><span>报告期</span><b data-ub-k="latest">{}</b></div>'
-        '<div><span>平均久期代理</span><b data-ub-k="avg_wam">{} 年</b></div>'
-        '<div><span>平均环比</span><b data-ub-k="avg_delta">{} 年</b></div>'
+        '<div><span>平均修正久期代理</span><b data-ub-k="avg_wam">{} 年</b></div>'
+        '<div><span>主动调仓均值</span><b data-ub-k="avg_delta">{} 年</b></div>'
         '<div><span>拉长 / 缩短</span><b data-ub-k="lengthen" data-ub-k2="shorten">{} / {}</b></div>'
         '<div><span>季报明示久期</span><b data-ub-k="explicit">{} 只</b></div>'
         '<div><span>观点与持仓一致</span><b data-ub-k="aligned">{} 只</b></div>'
@@ -538,11 +760,11 @@ def render_block(data):
         '<button type="button" class="on" data-mode="chart">久期趋势图</button>'
         '<button type="button" data-mode="table">精确数据表</button></div>'
         '<div class="ub-chart" id="ubChartWrap">'
-        '<canvas id="ubCanvas" role="img" aria-label="各基金重仓券加权剩余期限趋势"></canvas>'
+        '<canvas id="ubCanvas" role="img" aria-label="各基金重仓券近似修正久期趋势"></canvas>'
         '<div class="ub-tip" id="ubTip" hidden></div></div>'
         '<div class="ub-table" id="ubTableWrap" style="display:none">'
         '<table><thead><tr><th>报告期</th>' +
-        "".join('<th>{}</th>'.format(data["funds"][c]["short"][:6])
+        "".join('<th>{}</th>'.format(_esc(data["funds"][c]["short"][:6]))
                 for c in _display_order(data)) +
         '</tr></thead><tbody>' +
         "".join('<tr><td>{}</td>'.format(p) +
@@ -557,21 +779,25 @@ def render_block(data):
     cards = []
     for code in _display_order(data):
         f = data["funds"][code]
-        delta_html = ('<em class="{}">{} 年 {}</em>'.format(
-            "up" if (f["delta"] or 0) >= 0 else "down",
-            _sign(f["delta"], 2), f["direction"]))
+        act_d = f["active_delta"]
+        delta_html = ('<em class="{}">表观 {} 年 · 主动 {} 年 {}</em>'.format(
+            "up" if (act_d if act_d is not None else (f["delta"] or 0)) >= 0 else "down",
+            _sign(f["delta"], 2), _sign(act_d, 2), f["direction"]))
         cat = f["category"] or "QDII"
         if "FOF" in cat.upper():
             cat += "（非纯债）"
         tags = ('<span class="hi">观点：{}</span><span>持仓：{}</span>'
-                '<span>{}</span><span>覆盖率 {}</span><span>{}</span>').format(
-                    f["stance"], f["direction"],
-                    "一致" if f["consistency"] == "一致" else f["consistency"],
-                    _pct(f["coverage"]), cat)
+                '<span>{}</span><span>重仓覆盖 {} · 净值覆盖 {}</span><span>{}</span>').format(
+                    _esc(f["stance"]), _esc(f["direction"]),
+                    _esc(f["consistency"]),
+                    _pct(f["coverage"]), _pct(f["nav_coverage"]), _esc(cat))
         if not f["has_holdings"]:
             gap_html = '<div class="ub-gap">持仓数据缺口</div>'
         elif f["parse_gap"]:
             gap_html = '<div class="ub-gap">含到期日券覆盖不足，久期代理不可计算</div>'
+        elif f["low_confidence"]:
+            gap_html = '<div class="ub-gap">净值覆盖仅 {:.1f}%（&lt; {:.0f}%），样本代表性弱，不计入行业均值</div>'.format(
+                f["nav_coverage"], LOW_NAV_COVERAGE)
         else:
             gap_html = ""
 
@@ -589,20 +815,34 @@ def render_block(data):
                      years=ex["years"] or "")
         else:
             explicit_html = ""
-        top = "".join(
-            '<div data-bond="{name}" data-weight="{weight:.2f}" data-years="{years}">'
-            '<span>{name}</span><b>{weight:.2f}% / {years}年</b></div>'.format(
-                name=x["name"], weight=x["weight"], years=_years(x["years"])) for x in f["top"])
+        top_parts = []
+        for x in f["top"]:
+            dur_lbl = "{}{}年".format(
+                _years(x["dur"]),
+                "（浮息）" if x["is_frn"] else (
+                    "（剩{}年）".format(_years(x["years"])) if x["years"] is not None else ""
+                ),
+            ) if x["dur"] is not None else "—年"
+            top_parts.append(
+                '<div data-bond="{name}" data-weight="{weight:.2f}" '
+                'data-years="{years}" data-dur="{dur}">'
+                '<span>{name}</span><b>{weight:.2f}% / {dur_lbl}</b></div>'.format(
+                    name=_esc(x["name"]), weight=x["weight"],
+                    years=_years(x["years"]), dur=_years(x["dur"]), dur_lbl=dur_lbl)
+            )
+        top = "".join(top_parts)
         chg = "".join(
             '<div data-kind="{kind}" data-diff="{diff:+.2f}">'
             '<i>{kind} {bond}</i><span>{prev:+.2f}pp → {cur:+.2f}pp</span></div>'.format(
-                kind=x["kind"], diff=x["diff"], bond=x["bond"][:22],
+                kind=_esc(x["kind"]), diff=x["diff"], bond=_esc(x["bond"][:22]),
                 prev=x["prev"], cur=x["cur"]) for x in f["changes"][:4])
         cards.append(
             '<div class="ub-card" data-fund="{code}" data-name="{name}" '
             'data-category="{category}" data-wam="{wam_raw}" '
-            'data-delta="{delta_raw}" data-stance="{stance}" data-direction="{direction}" '
+            'data-delta="{delta_raw}" data-active-delta="{active_delta_raw}" '
+            'data-stance="{stance}" data-direction="{direction}" '
             'data-consistency="{consistency}" data-coverage="{coverage_raw}" '
+            'data-nav-coverage="{nav_coverage_raw}" data-low-conf="{low_conf}" '
             'data-has-holdings="{has_holdings}" data-parse-gap="{parse_gap}" '
             'data-explicit="{ex_level}" style="--sw:{color}">'
             '<div class="ub-chead"><i></i><div><b>{short}（{code6}）</b>'
@@ -614,23 +854,26 @@ def render_block(data):
             '<div class="ub-view">“{view}”'
             '<a href="{url}" target="_blank" rel="noopener">公告原文 ↗</a></div>'
             '<div class="ub-src">来源：<b>{source_level}</b> · {source}</div>'
-            '<div class="ub-mini"><b>前五大重仓</b>（占净值比 / 剩余期限）<br>{top}</div>'
+            '<div class="ub-mini"><b>前五大重仓</b>（占净值比 / 近似修正久期）<br>{top}</div>'
             '<div class="ub-chg"><b>持仓变化</b><br>{chg}</div>'
             '</div>'.format(
-                code=code, color=f["color"], short=f["short"], code6=code[:6],
-                name=f["name"], category=f["category"],
-                company=f["company"], manager=f["manager"], currency=f["currency"],
+                code=_esc(code), color=_esc(f["color"]), short=_esc(f["short"]), code6=_esc(code[:6]),
+                name=_esc(f["name"]), category=_esc(f["category"]),
+                company=_esc(f["company"]), manager=_esc(f["manager"]), currency=_esc(f["currency"]),
                 wam=_years(f["wam"]), wam_raw="" if f["wam"] is None else "{:.4f}".format(f["wam"]),
                 delta_raw="" if f["delta"] is None else "{:.4f}".format(f["delta"]),
-                stance=f["stance"], direction=f["direction"],
-                consistency=f["consistency"],
+                active_delta_raw="" if act_d is None else "{:.4f}".format(act_d),
+                stance=_esc(f["stance"]), direction=_esc(f["direction"]),
+                consistency=_esc(f["consistency"]),
                 coverage_raw="" if f["coverage"] is None else "{:.2f}".format(f["coverage"]),
+                nav_coverage_raw="" if f["nav_coverage"] is None else "{:.2f}".format(f["nav_coverage"]),
+                low_conf="1" if f["low_confidence"] else "0",
                 has_holdings="1" if f["has_holdings"] else "0",
                 parse_gap="1" if f["parse_gap"] else "0",
-                ex_level=ex["level"] if ex else "",
+                ex_level=_esc(ex["level"]) if ex else "",
                 delta=delta_html, tags=tags, gap_html=gap_html, explicit_html=explicit_html,
-                view=f["view"], url=f["source_url"], source_level=f["source_level"],
-                source=f["source"],
+                view=_esc(f["view"]), url=_esc(f["source_url"]), source_level=_esc(f["source_level"]),
+                source=_esc(f["source"]),
                 top=top or ("持仓数据缺口" if not f["has_holdings"] else "无可解析到期日债券"),
                 chg=chg or "无可比上期"))
 
@@ -639,39 +882,46 @@ def render_block(data):
         key=lambda z: abs(z[1]["diff"]), reverse=True)[:12]
     change_list = "".join(
         '<div><i>{} · {} {}</i><span>{:+.2f}pp</span></div>'.format(
-            name, c["kind"], c["bond"][:26], c["diff"]) for name, c in all_changes)
+            _esc(name), _esc(c["kind"]), _esc(c["bond"][:26]), c["diff"]) for name, c in all_changes)
 
     method = (
-        '<div class="ub-method"><b>久期计算方法（久期代理，非基金披露久期）</b>'
+        '<div class="ub-method"><b>久期计算方法（近似修正久期代理，非基金披露久期）</b>'
         '<ol>'
         '<li>取定期报告披露的重仓债券及各自占净值比，作为权重；报告期 {}。</li>'
-        '<li>从债券简称解析到期日；剩余期限 =（到期日 − 报告期日）/ {:.2f} 天。</li>'
-        '<li>已到期或无明确到期日的债券（如 PERP 永续债）剔除，不参与加权。</li>'
-        '<li>久期代理 = Σ(权重 × 剩余期限) / Σ(可解析券权重)，即按权重加权的平均剩余期限。</li>'
-        '<li>覆盖率 = 可解析券权重 / 全部重仓券权重；见各卡「覆盖率」，为 0 时久期不可计算。</li>'
-        '<li>环比 = 本期久期代理 − 上期久期代理；变动超过 ±{:.2f} 年判为拉长/缩短，否则持平。</li>'
-        '<li>观点方向由季报原文关键词派生；「一致/背离」= 观点方向 vs 持仓期限变动方向。</li>'
-        '<li>卡片带 ★ 标记者，为季报原文<b>明确说出久期水平</b>的基金（如「拉长久期」「缩短久期」'
-        '「中性偏高久期」「久期上升至 6.8 年」）；徽章显示原文方向与具体年数，并摘录原话。'
-        '仅提「久期性价比」等未给水平的，不打此标记。</li>'
+        '<li>从债券简称解析到期日与票面利率；若简称缺失，依次回退解析债券代码及全快照同 ISIN 交叉回填；'
+        '剩余期限 =（到期日 − 报告期日）/ {:.2f} 天。</li>'
+        '<li>单券近似修正久期：固息债按半年付息、基准收益率 {:.1f}%（缺票面利率时默认 {:.1f}%）折现计算麦考利与修正久期；'
+        '浮息债（Float/FLR）按重置久期上限 {:.2f} 年计；已到期或无明确到期日债券（如 PERP 永续债）剔除。</li>'
+        '<li>久期代理 = Σ(权重 × 单券近似修正久期) / Σ(可解析券权重)。</li>'
+        '<li>同时披露「重仓覆盖率 = 可解析券权重 / 重仓总权重」与「净值覆盖率 = 可解析券权重」；'
+        '净值覆盖率 &lt; {:.1f}% 标为低置信，不计入行业均值与一致性校验。</li>'
+        '<li>主动调仓 = 本期久期代理 − 上期持仓顺延至本期的自然衰减久期（已到期转现金按 0 计）；'
+        '扣减自然衰减后变动超过 ±{:.2f} 年判为拉长/缩短，否则持平。</li>'
+        '<li>观点与持仓「一致/背离」分离检验：方向陈述（拉长/缩短/平稳）核对主动调仓方向；'
+        '水平陈述（偏短 ≤ {:.1f} 年 / 偏长 ≥ {:.1f} 年）核对当期久期水平。</li>'
+        '<li>卡片带 ★ 标记者，为季报原文<b>明确说出久期或利率敞口水平</b>的基金；'
+        '徽章显示原文方向与具体年数，并摘录原话。</li>'
         '</ol>'
-        '<b>为什么是代理</b>：基金季报不披露逐券现金流与修正久期，公开可得的只有重仓券名称、'
-        '占净值比与到期日。因此这里算的是「重仓券加权剩余期限」，用于横向比较各基金久期的高低与变化方向，'
-        '<b>不是</b>基金的修正久期或 Macaulay 久期，也不等于组合真实利率敏感度。'
+        '<b>为什么仍是代理</b>：季报仅披露前五大重仓且不含未披露持仓、现金、杠杆、美债期货空头对冲及可赎回债首赎回日，'
+        '且单券按统一 {:.1f}% 基准收益率估算。因此用于横向比较各基金久期高低与主动调节方向，'
+        '<b>不是</b>基金的精确修正久期或组合真实利率敏感度。'
         '</div>'
-    ).format(s["latest"], DAYS_PER_YEAR, DIR_THRESHOLD)
+    ).format(s["latest"], DAYS_PER_YEAR, ASSUMED_YTM * 100, DEFAULT_COUPON * 100,
+             FRN_DURATION, LOW_NAV_COVERAGE, DIR_THRESHOLD,
+             SHORT_LEVEL_MAX, LONG_LEVEL_MIN, ASSUMED_YTM * 100)
 
     note = (
-        "口径：久期代理 = 定期报告披露重仓债券按占净值比加权的剩余期限，"
-        "不是基金披露的修正久期或 Macaulay 久期；PERP 等无明确到期日的债券剔除，"
-        "覆盖率见各基金卡片。观点标签由 2026Q3 报告原文关键词派生；"
-        "「一致/背离」比较观点方向与重仓券加权剩余期限的环比方向。"
+        "口径：久期代理 = 定期报告披露重仓债券在 {:.1f}% 基准收益率下的加权近似修正久期（浮息债上限 {:.2f} 年），"
+        "不是基金披露的精确修正久期；PERP 等无明确到期日的债券剔除，"
+        "重仓与净值覆盖率见各基金卡片（净值覆盖低于 {:.1f}% 不计入均值）。观点标签由 2026Q3 报告原文关键词派生；"
+        "「一致/背离」按方向陈述（核对扣衰减主动变化）与水平陈述（核对当期久期）分别检验。"
         "持仓原始数据：{}（抓取 {}，报告期 {}）；观点来源：{}（抓取 {}）。"
         "监控清单：{}（抓取 {}；{}）。"
         "披露有滞后，季报仅披露前五大/前十大重仓，不能代表全部组合。"
-    ).format(data["source_holdings"], data["holdings_retrieved_at"], s["latest"],
-             data["source_views"], data["views_retrieved_at"],
-             data["source_universe"], data["universe_retrieved_at"], data["universe_note"])
+    ).format(ASSUMED_YTM * 100, FRN_DURATION, LOW_NAV_COVERAGE,
+             _esc(data["source_holdings"]), _esc(data["holdings_retrieved_at"]), s["latest"],
+             _esc(data["source_views"]), _esc(data["views_retrieved_at"]),
+             _esc(data["source_universe"]), _esc(data["universe_retrieved_at"]), _esc(data["universe_note"]))
 
     sort_note = (
         '<div class="ub-sort">排序：基金卡片按久期代理由长到短排列；'
@@ -681,7 +931,7 @@ def render_block(data):
 
     return (
         '<section class="ub-panel">'
-        '<div class="ub-h">国内美元债久期监测 <span>基金经理观点 × 重仓券期限变化 · 2026Q3 · 非投资建议</span></div>'
+        '<div class="ub-h">国内美元债久期监测 <span>基金经理观点 × 重仓券近似修正久期变化 · 2026Q3 · 非投资建议</span></div>'
         '<div class="ub-kpis">' + kpis + '</div>' + sort_note
         + chart_table +
         '<div class="ub-grid">' + "".join(cards) + '</div>'
@@ -703,10 +953,11 @@ if __name__ == "__main__":
     if not d:
         print("compute FAILED")
         raise SystemExit(1)
-    print("报告期 {} | 样本 {} | 有持仓 {}".format(
-        d["summary"]["latest"], d["summary"]["total"], d["summary"]["with_holdings"]))
-    for code in d["order"]:
+    print("报告期 {} | 样本 {} | 有持仓 {} | 高置信 {}".format(
+        d["summary"]["latest"], d["summary"]["total"],
+        d["summary"]["with_holdings"], d["summary"]["high_conf"]))
+    for code in d["display_order"]:
         f = d["funds"][code]
-        print("{:<10} WAM {:>6} Δ {:>7} 观点 {:>6} 持仓 {:>4} {}".format(
-            code, _years(f["wam"]), _sign(f["delta"], 2),
-            f["stance"], f["direction"], f["consistency"]))
+        print("{:<10} ModDur {:>6} 表观Δ {:>7} 主动Δ {:>7} 净值覆盖 {:>5} 观点 {:>4} 持仓 {:>4} {}".format(
+            code, _years(f["wam"]), _sign(f["delta"], 2), _sign(f["active_delta"], 2),
+            _pct(f["nav_coverage"]), f["stance"], f["direction"], f["consistency"]))

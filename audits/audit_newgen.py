@@ -25,8 +25,7 @@ NAVS = json.load(open(PROJ + "/.newgen_nav_cache.json", encoding="utf-8"))["navs
 
 def build():
     s = ng.compute(force=True)
-    block = ng.render_block(s)
-    html = server._shell("本板块数据截至 " + s["end"], block, ng.CSS, active="/newgen")
+    html = server.render_html([], {"combos": {}}, mgr=None, active="/", ng=s)
     return s, html
 
 
@@ -159,8 +158,8 @@ def audit(s, html):
                     bad("PAGE", "%s 圆点数 %d != %d" % (L["key"], len(L["ev"]), exp))
             if len(payload["legs"]) != len(codes):
                 bad("PAGE", "页面标的数 != 快照标的数")
-    if '<a href="/newgen" data-page="/newgen" class="on">' not in html:
-        bad("PAGE", "导航缺新生代高亮")
+    if '<a href="/" data-page="/" class="on">组合监控</a>' not in html:
+        bad("PAGE", "导航缺组合监控高亮")
     for kw in ["买入持有（不平衡）", "10% 偏离", "8% 偏离",
                "Σ|目标权重 − 实际权重| / 2"]:
         if kw not in html:

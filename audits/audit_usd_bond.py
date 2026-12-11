@@ -10,6 +10,7 @@
 """
 import copy
 import datetime
+import html as _html
 import json
 import os
 import re
@@ -26,36 +27,44 @@ UNIVERSE = json.load(open(os.path.join(PROJ, "usd_bond_fund_universe.json"), enc
 ORDER = tuple(f["code"] for f in UNIVERSE.get("funds", []))
 META = {f["code"]: f for f in UNIVERSE.get("funds", [])}
 ROWS = {r["fund_code"]: r.get("key_bonds", []) for r in HOLD.get("result", [])}
-DATE_RE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{2}|\d{4})")
 
-SHORT_KEYS = ("降低久期", "降低组合久期", "缩短久期", "减小组合久期",
-              "下调美元债久期", "下调久期", "压降久期")
-LONG_KEYS = ("拉长久期", "增加组合久期", "增加了组合久期", "加长组合久期", "久期上升至")
-SHORT_HINT = ("保持克制", "中短久期", "短久期", "相对较低", "中性偏低", "久期略超")
-HIGH_HINT = ("久期保持平稳", "中性偏高")
-STANCE_DIR = {"拉长": 1, "缩短": -1, "偏短": -1, "中性偏高": 0, "未明确": None}
-# 季报久期明示判据（独立复算，不调用 ub._explicit_duration）
-EX_LONG = ("拉长久期", "增加组合久期", "增加了组合久期", "增加久期",
-           "久期上升", "上调久期", "提高久期", "加长组合久期")
-EX_SHORT = ("下调美元债久期", "下调久期", "降低组合久期", "降低久期", "压降久期",
-            "缩短久期", "减小组合久期", "短久期", "中短久期", "较低的久期",
-            "较低久期", "中性偏低久期", "久期偏低", "控久期", "久期保持克制",
-            "久期方面保持克制")
-EX_MID = ("久期保持平稳", "久期平稳", "中性偏高", "久期保持中性")
-EX_YEARS = re.compile(r"久期[^。；;]{0,16}?(\d+(?:\.\d+)?)\s*年")
+DATE_TAIL_RE = re.compile(r"(\d{2})\s*/\s*(\d{2})\s*/\s*(\d{4}|\d{2})(?:\s*$|\s)")
+DATE_ANY_RE = re.compile(r"(?<!\d)(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{4}|\d{2})(?!\d)")
+FRN_RE = re.compile(r"\bfloat\b|\bflr\b", re.I)
+
+ASSUMED_YTM = 0.045
+COUPON_FREQ = 2
+DEFAULT_COUPON = 0.045
+FRN_DURATION = 0.25
+LOW_NAV_COVERAGE = 15.0
+SHORT_LEVEL_MAX = 4.5
+LONG_LEVEL_MIN = 5.0
+
+SHORT_CHG = ("降低久期", "降低组合久期", "缩短久期", "减小组合久期",
+             "下调美元债久期", "下调久期", "压降久期")
+LONG_CHG = ("拉长久期", "增加组合久期", "增加了组合久期", "增加久期",
+            "加长组合久期", "久期上升", "上调久期", "提高久期")
+MID_CHG = ("久期保持平稳", "久期平稳", "久期保持中性")
+SHORT_LVL = ("保持克制", "久期方面保持克制", "久期保持克制", "中短久期", "短久期",
+             "相对较低", "较低的久期", "较低久期", "中性偏低", "久期偏低",
+             "久期略超", "控久期")
+LONG_LVL = ("中性偏高", "相对较高的利率敞口", "较高利率敞口")
+STANCE_CHG_DIR = {"拉长": 1, "缩短": -1, "平稳": 0}
+EX_YEARS = re.compile(r"(?:久期|利率敞口)[^。；;]{0,16}?(\d+(?:\.\d+)?)\s*年")
 
 
 def _explicit(text):
     t = text or ""
-    if "久期" not in t:
+    if "久期" not in t and "利率敞口" not in t:
         return None
-    sents = [s.strip() for s in re.split(r"(?<=[。；;])", t) if "久期" in s]
+    sents = [s.strip() for s in re.split(r"(?<=[。；;])", t)
+             if ("久期" in s or "利率敞口" in s)]
     if not sents:
         return None
     blob = "".join(sents)
-    hl = [k for k in EX_LONG if k in blob]
-    hs = [k for k in EX_SHORT if k in blob]
-    hm = [k for k in EX_MID if k in blob]
+    hl = [k for k in (LONG_CHG + LONG_LVL) if k in blob]
+    hs = [k for k in (SHORT_CHG + SHORT_LVL) if k in blob]
+    hm = [k for k in MID_CHG if k in blob]
     my = EX_YEARS.search(blob)
     years = my.group(1) if my else None
     if not (hl or hs or years or hm):
@@ -78,35 +87,149 @@ def _nums(s):
     return [float(x) for x in re.findall(r"[+-]?\d+(?:\.\d+)?", str(s or "").replace(",", ""))]
 
 
-def _maturity(name):
-    m = DATE_RE.search(name or "")
+def _clean_bond(s):
+    return re.sub(r"\.UNKNOWN$", "", (s or "").strip())
+
+
+def _match_date(s):
+    clean = _clean_bond(s)
+    if not clean:
+        return None, None
+    m = DATE_TAIL_RE.search(clean) or DATE_ANY_RE.search(clean)
     if not m:
-        return None
-    mo, day = int(m.group(1)), int(m.group(2))
-    yr = int(m.group(3)) + (2000 if len(m.group(3)) == 2 else 0)
-    try:
-        return datetime.date(yr, mo, day)
-    except ValueError:
-        return None
+        return None, None
+    a, b, ys = int(m.group(1)), int(m.group(2)), m.group(3)
+    yr = int(ys) + (2000 if len(ys) == 2 else 0)
+    for mo, day in (((b, a),) if a > 12 else ((a, b),)):
+        try:
+            return datetime.date(yr, mo, day), m.start()
+        except ValueError:
+            pass
+    return None, None
 
 
-def _wam(rows, report_date):
-    """独立复算重仓券加权剩余期限与覆盖率。"""
+def _maturity(name):
+    d, _ = _match_date(name)
+    return d
+
+
+def _parse_coupon(text):
+    clean = _clean_bond(text)
+    if not clean or FRN_RE.search(clean):
+        return None
+    _, pos = _match_date(clean)
+    if pos is None:
+        return None
+    prefix = clean[:pos].strip()
+    m = re.search(r"(?:^|\s)(\d{1,2})\s+(\d)\s*/\s*(\d+)\s*$", prefix)
+    if m:
+        return (int(m.group(1)) + int(m.group(2)) / int(m.group(3))) / 100.0
+    m = re.search(r"(?:^|\s)(\d{1,2}(?:\.\d+)?)\s*$", prefix)
+    if m:
+        val = float(m.group(1))
+        if 0.0 <= val <= 20.0:
+            return val / 100.0
+    if re.match(r"^B\s*$", prefix):
+        return 0.0
+    m = re.search(r"[A-Za-z](\d)(\d)\s*/\s*(\d+)\s*$", prefix)
+    if m:
+        return (int(m.group(1)) + int(m.group(2)) / int(m.group(3))) / 100.0
+    m = re.search(r"[A-Za-z](\d{1,2}(?:\.\d+)?)\s*$", prefix)
+    if m:
+        val = float(m.group(1))
+        if 0.0 <= val <= 20.0:
+            return val / 100.0
+    return None
+
+
+def _mod_duration(years, coupon=DEFAULT_COUPON, ytm=ASSUMED_YTM, freq=COUPON_FREQ):
+    if years <= 0:
+        return 0.0
+    if coupon == 0.0 or years <= 0.5:
+        return years / (1.0 + ytm / freq)
+    n_full = int(years * freq)
+    rem = years - n_full / freq
+    times = [rem + k / freq for k in range(n_full + 1)] if rem > 1e-6 else [
+        k / freq for k in range(1, max(1, n_full) + 1)
+    ]
+    y = ytm / freq
+    c = coupon / freq
+    pv = mac = 0.0
+    for i, t in enumerate(times):
+        cf = c + (1.0 if i == len(times) - 1 else 0.0)
+        df = (1.0 + y) ** (-t * freq)
+        pv += cf * df
+        mac += t * cf * df
+    return (mac / pv) / (1.0 + y) if pv > 0 else 0.0
+
+
+def _build_isin_index():
+    idx = {}
+    for rows in ROWS.values():
+        for r in rows or []:
+            bc, bn = r.get("bond_code", ""), r.get("bond_name", "")
+            mat = _maturity(bn) or _maturity(bc)
+            cpn = _parse_coupon(bn)
+            if cpn is None:
+                cpn = _parse_coupon(bc)
+            is_frn = bool(FRN_RE.search(bn or "") or FRN_RE.search(bc or ""))
+            if bc and mat:
+                if bc not in idx or (idx[bc][1] is None and cpn is not None):
+                    idx[bc] = (mat, cpn, is_frn)
+    return idx
+
+
+ISIN_INDEX = _build_isin_index()
+
+
+def _resolve_bond(r):
+    bn, bc = r.get("bond_name", ""), r.get("bond_code", "")
+    mat = _maturity(bn) or _maturity(bc)
+    cpn = _parse_coupon(bn)
+    if cpn is None:
+        cpn = _parse_coupon(bc)
+    is_frn = bool(FRN_RE.search(bn or "") or FRN_RE.search(bc or ""))
+    if mat is None and bc in ISIN_INDEX:
+        mat, cpn_fb, frn_fb = ISIN_INDEX[bc]
+        if cpn is None:
+            cpn = cpn_fb
+        is_frn = is_frn or frn_fb
+    return mat, cpn, is_frn
+
+
+def _bond_dur(mat, rd, cpn, is_frn):
+    years = (mat - rd).days / 365.25
+    if years <= 0:
+        return 0.0, 0.0
+    dur = min(FRN_DURATION, years) if is_frn else _mod_duration(
+        years, cpn if cpn is not None else DEFAULT_COUPON
+    )
+    return dur, years
+
+
+def _wam(rows, report_date, allow_matured_zero=False):
+    """独立复算重仓券近似修正久期代理、覆盖率与净值覆盖。"""
     if not rows:
-        return None, None, {}
+        return None, None, {"short": 0.0, "mid": 0.0, "long": 0.0, "nav": 0.0}
     rd = datetime.date(int(report_date[:4]), int(report_date[4:6]), int(report_date[6:8]))
     total = sum(float(r.get("bond_ratio_in_net_value") or 0) for r in rows)
     acc = covered = 0.0
-    buckets = {"short": 0.0, "mid": 0.0, "long": 0.0}
+    buckets = {"short": 0.0, "mid": 0.0, "long": 0.0, "nav": 0.0}
     for r in rows:
         w = float(r.get("bond_ratio_in_net_value") or 0)
-        mat = _maturity(r.get("bond_name", ""))
-        if not mat or mat <= rd:
+        mat, cpn, is_frn = _resolve_bond(r)
+        if not mat:
             continue
-        years = (mat - rd).days / 365.25
-        acc += w * years
+        if mat <= rd:
+            if allow_matured_zero:
+                covered += w
+                buckets["short"] += w
+            continue
+        dur, _ = _bond_dur(mat, rd, cpn, is_frn)
+        acc += w * dur
         covered += w
-        buckets["long" if years > 5 else "short" if years < 2 else "mid"] += w
+        buckets["long" if dur > 5 else "short" if dur < 2 else "mid"] += w
+    buckets["nav"] = covered
     if covered <= 0:
         return None, 0.0, buckets
     return acc / covered, (covered / total * 100.0 if total else 0.0), buckets
@@ -114,14 +237,16 @@ def _wam(rows, report_date):
 
 def _stance(text):
     t = text or ""
-    if any(k in t for k in SHORT_KEYS):
+    if any(k in t for k in SHORT_CHG):
         return "缩短"
-    if any(k in t for k in LONG_KEYS):
+    if any(k in t for k in LONG_CHG):
         return "拉长"
-    if any(k in t for k in SHORT_HINT):
+    if any(k in t for k in MID_CHG):
+        return "平稳"
+    if any(k in t for k in SHORT_LVL):
         return "偏短"
-    if any(k in t for k in HIGH_HINT):
-        return "中性偏高"
+    if any(k in t for k in LONG_LVL):
+        return "偏长"
     return "未明确"
 
 
@@ -135,11 +260,25 @@ def _direction(delta):
     return "持平", 0
 
 
-def _consistency(stance, direction):
-    sd, dd = STANCE_DIR.get(stance), _direction(direction)[1] if isinstance(direction, float) else None
-    if sd is None or dd is None:
+def _consistency(stance, wam, active_delta, low_conf=False):
+    if stance == "未明确" or wam is None or low_conf:
         return "待确认"
-    return "一致" if sd == dd else "背离"
+    if stance in STANCE_CHG_DIR:
+        _, dd = _direction(active_delta)
+        if dd is None:
+            return "待确认"
+        return "一致" if dd == STANCE_CHG_DIR[stance] else "背离"
+    if stance == "偏短":
+        return "一致" if wam <= SHORT_LEVEL_MAX else "背离"
+    if stance == "偏长":
+        return "一致" if wam >= LONG_LEVEL_MIN else "背离"
+    return "待确认"
+
+
+def _is_consecutive_q(prev_p, cur_p):
+    if not prev_p or not cur_p:
+        return False
+    return (int(cur_p[:4]) * 12 + int(cur_p[4:6])) - (int(prev_p[:4]) * 12 + int(prev_p[4:6])) == 3
 
 
 def _changes(cur, prev):
@@ -243,7 +382,7 @@ def audit(d, html):
         url = view.get("source_url", "")
         if not url.startswith("http") or not view.get("source_level"):
             bad("SOURCE", "%s 来源链接或等级缺失" % code)
-        if url and ('href="%s"' % url) not in html:
+        if url and ('href="%s"' % url) not in html and ('href="%s"' % _html.escape(url, quote=True)) not in html:
             bad("SOURCE", "%s 页面缺公告链接" % code)
         if not view.get("source_level", "").startswith("一手公告") \
                 and "需核实原文" not in view.get("source_level", ""):
@@ -259,18 +398,24 @@ def audit(d, html):
         return F
 
     expected = {}
+    rd_latest = datetime.date(int(latest[:4]), int(latest[4:6]), int(latest[6:8]))
     for code in ORDER:
         rows = ROWS.get(code, [])
         periods = sorted({r["report_date"] for r in rows})
         cur = [r for r in rows if r["report_date"] == latest]
-        prev_p = periods[-2] if len(periods) >= 2 else None
-        prev = [r for r in rows if r["report_date"] == prev_p]
+        prev_cand = periods[-2] if len(periods) >= 2 and periods[-1] == latest else None
+        prev_p = prev_cand if _is_consecutive_q(prev_cand, latest) else None
+        prev = [r for r in rows if r["report_date"] == prev_p] if prev_p else []
         wam, cov, buckets = _wam(cur, latest)
+        nav_cov = buckets.get("nav", 0.0)
+        low_conf = (wam is not None) and (nav_cov < LOW_NAV_COVERAGE)
         wam_prev, _, _ = _wam(prev, prev_p) if prev_p else (None, None, {})
+        wam_prev_rolled, _, _ = _wam(prev, latest, allow_matured_zero=True) if prev_p else (None, None, {})
         delta = wam - wam_prev if wam is not None and wam_prev is not None else None
-        direction, ddir = _direction(delta)
+        active_delta = wam - wam_prev_rolled if wam is not None and wam_prev_rolled is not None else None
+        direction, _ = _direction(active_delta)
         stance = _stance(VIEWS["funds"][code].get("view", ""))
-        cons = _consistency(stance, delta)
+        cons = _consistency(stance, wam, active_delta, low_conf=low_conf)
         trend = []
         for p in periods:
             w, _, _ = _wam([r for r in rows if r["report_date"] == p], p)
@@ -280,12 +425,16 @@ def audit(d, html):
                      reverse=True)[:5]
         top_exp = []
         for r in top:
-            mat = _maturity(r.get("bond_name", ""))
-            rd = datetime.date(int(latest[:4]), int(latest[4:6]), int(latest[6:8]))
+            mat, cpn, is_frn = _resolve_bond(r)
+            if mat and mat > rd_latest:
+                dur, years = _bond_dur(mat, rd_latest, cpn, is_frn)
+            else:
+                dur, years = None, None
             top_exp.append({"name": r.get("bond_name", ""),
                             "weight": float(r.get("bond_ratio_in_net_value") or 0),
-                            "years": (mat - rd).days / 365.25 if mat else None})
-        expected[code] = {"wam": wam, "cov": cov, "buckets": buckets, "delta": delta,
+                            "years": years, "dur": dur, "is_frn": is_frn})
+        expected[code] = {"wam": wam, "cov": cov, "nav_cov": nav_cov, "low_conf": low_conf,
+                          "buckets": buckets, "delta": delta, "active_delta": active_delta,
                           "direction": direction, "stance": stance, "cons": cons,
                           "has_holdings": bool(cur),
                           "parse_gap": bool(cur) and (cov is None or cov <= 0),
@@ -300,9 +449,15 @@ def audit(d, html):
             bad("WAM", "%s WAM 页面 %.3f != 独立复算 %s" % (
                 code, f["wam"] or 0, "—" if wam is None else "%.3f" % wam))
         if not close(f["delta"], delta):
-            bad("DELTA", "%s 环比 %s != 独立复算 %s" % (code, f["delta"], delta))
+            bad("DELTA", "%s 表观环比 %s != 独立复算 %s" % (code, f["delta"], delta))
+        if not close(f.get("active_delta"), active_delta):
+            bad("ACTIVE_DELTA", "%s 主动环比 %s != 独立复算 %s" % (code, f.get("active_delta"), active_delta))
         if not close(f["coverage"], cov):
-            bad("COV", "%s 覆盖率 %s != 独立复算 %s" % (code, f["coverage"], cov))
+            bad("COV", "%s 重仓覆盖率 %s != 独立复算 %s" % (code, f["coverage"], cov))
+        if not close(f.get("nav_coverage"), nav_cov):
+            bad("NAV_COV", "%s 净值覆盖率 %s != 独立复算 %s" % (code, f.get("nav_coverage"), nav_cov))
+        if bool(f.get("low_confidence")) != low_conf:
+            bad("LOW_CONF", "%s 低置信标记与独立复算不一致" % code)
         if f["stance"] != stance:
             bad("STANCE", "%s 观点标签 %s != 原文派生 %s" % (code, f["stance"], stance))
         ex = _explicit(VIEWS["funds"][code].get("view", ""))
@@ -329,7 +484,7 @@ def audit(d, html):
             bad("TREND", "%s 趋势序列与独立复算不一致" % code)
         for i, (a, b) in enumerate(zip(f["top"], top_exp)):
             if a["name"] != b["name"] or not close(a["weight"], b["weight"]) \
-                    or not close(a["years"], b["years"]):
+                    or not close(a["years"], b["years"]) or not close(a.get("dur"), b["dur"]):
                 bad("TOP", "%s 第 %d 大重仓不一致" % (code, i + 1))
         for i, (a, b) in enumerate(zip(f["changes"][:4], expected[code]["changes"][:4])):
             if a["kind"] != b["kind"] or not close(a["diff"], b["diff"]):
@@ -343,8 +498,14 @@ def audit(d, html):
             bad("WAM", "%s 卡片 WAM 属性错误" % code)
         if not close(_num(_attr(attrs, "data-delta")), delta):
             bad("DELTA", "%s 卡片环比属性错误" % code)
+        if not close(_num(_attr(attrs, "data-active-delta")), active_delta):
+            bad("ACTIVE_DELTA", "%s 卡片主动环比属性错误" % code)
         if not close(_num(_attr(attrs, "data-coverage")), cov):
             bad("COV", "%s 卡片覆盖率属性错误" % code)
+        if not close(_num(_attr(attrs, "data-nav-coverage")), nav_cov):
+            bad("NAV_COV", "%s 卡片净值覆盖率属性错误" % code)
+        if _attr(attrs, "data-low-conf") != ("1" if low_conf else "0"):
+            bad("LOW_CONF", "%s 卡片低置信标记错误" % code)
         if _attr(attrs, "data-stance") != stance:
             bad("STANCE", "%s 卡片观点标签错误" % code)
         if _attr(attrs, "data-direction") != direction:
@@ -371,7 +532,8 @@ def audit(d, html):
             bad("GAP", "%s 期限缺口未在页面明示" % code)
         if "FOF" in META.get(code, {}).get("category", "").upper() and "非纯债" not in html:
             bad("CATEGORY", "%s FOF 未标注非纯债" % code)
-        if VIEWS["funds"][code].get("view", "") not in html:
+        view_txt = VIEWS["funds"][code].get("view", "")
+        if view_txt not in html and _html.escape(view_txt, quote=True) not in html:
             bad("VIEW", "%s 卡片缺报告原文" % code)
         if VIEWS["funds"][code].get("source_level", "") not in html:
             bad("SOURCE_LEVEL", "%s 卡片缺来源等级" % code)
@@ -389,17 +551,23 @@ def audit(d, html):
         bad("DISP", "卡片 DOM 顺序与久期降序不一致")
 
     # 久期计算方法说明：必须含分步方法、代理声明、阈值与换算天数（均从常量派生）
-    for kw in ("久期计算方法", "加权剩余期限", "不是</b>基金的修正久期",
-               "覆盖率 = 可解析券权重", "按久期代理由长到短"):
+    for kw in ("久期计算方法", "近似修正久期", "不是</b>基金的精确修正久期",
+               "重仓覆盖率", "净值覆盖率", "自然衰减", "按久期代理由长到短"):
         if kw not in html:
             bad("METHOD", "页面缺久期计算方法说明: %s" % kw)
     method_blob = re.search(r'<div class="ub-method">(.*?)</div>', html, re.S)
     if method_blob:
         tb = method_blob.group(1)
-        if "{:.2f}".format(ub.DAYS_PER_YEAR) not in tb:
+        if "/ {:.2f} 天".format(ub.DAYS_PER_YEAR) not in tb:
             bad("METHOD", "方法说明的剩余期限换算天数与核心常量不一致")
-        if "{:.2f}".format(ub.DIR_THRESHOLD) not in tb:
+        if "±{:.2f} 年".format(ub.DIR_THRESHOLD) not in tb:
             bad("METHOD", "方法说明的持仓方向阈值与核心常量不一致")
+        if "基准收益率 {:.1f}%".format(ub.ASSUMED_YTM * 100) not in tb:
+            bad("METHOD", "方法说明的基准收益率与核心常量不一致")
+        if "上限 {:.2f} 年".format(ub.FRN_DURATION) not in tb:
+            bad("METHOD", "方法说明的浮息债久期上限与核心常量不一致")
+        if "&lt; {:.1f}%".format(ub.LOW_NAV_COVERAGE) not in tb:
+            bad("METHOD", "方法说明的低置信净值覆盖阈值与核心常量不一致")
 
     # 图表 payload
     m = re.search(r'<script type="application/json" id="ubData">(.*?)</script>', html, re.S)
@@ -431,16 +599,19 @@ def audit(d, html):
             elif not close(vals[i], round(want, 3)):
                 bad("TREND", "%s %s 图表值 != 独立复算" % (code, p))
 
-    # 汇总 KPI：全部由独立复算结果派生
+    # 汇总 KPI：全部由独立复算结果派生（仅高置信样本计入均值）
     has_rows = [e for e in expected.values() if e["has_holdings"]]
     valid = [e for e in expected.values() if e["wam"] is not None]
-    deltas = [e["delta"] for e in valid if e["delta"] is not None]
+    high_conf = [e for e in valid if not e["low_conf"]]
+    pool = high_conf or valid
+    act_deltas = [e["active_delta"] for e in pool if e["active_delta"] is not None]
     sum_exp = {
         "total": len(ORDER),
         "with_holdings": len(has_rows),
         "with_wam": len(valid),
-        "avg_wam": sum(e["wam"] for e in valid) / len(valid) if valid else None,
-        "avg_delta": sum(deltas) / len(deltas) if deltas else None,
+        "high_conf": len(high_conf),
+        "avg_wam": sum(e["wam"] for e in pool) / len(pool) if pool else None,
+        "avg_delta": sum(act_deltas) / len(act_deltas) if act_deltas else None,
         "lengthen": sum(1 for e in valid if e["direction"] == "拉长"),
         "shorten": sum(1 for e in valid if e["direction"] == "缩短"),
         "aligned": sum(1 for e in valid if e["cons"] == "一致"),
@@ -461,8 +632,8 @@ def audit(d, html):
         bad("KPI", "页面拉长/缩短 KPI 错误")
 
     # 结构与风险披露
-    for kw in ("美元债久期数据截至", "久期代理", "不是基金披露的修正久期",
-               "覆盖率", "免责声明", "利率风险、信用风险与人民币汇率风险",
+    for kw in ("美元债久期数据截至", "久期代理", "不是基金披露的精确修正久期",
+               "重仓覆盖", "净值覆盖", "免责声明", "利率风险、信用风险与人民币汇率风险",
                "公告原文", "披露有滞后", "监控清单", "非纯债"):
         if kw not in html:
             bad("RISK", "页面缺必要披露: %s" % kw)
@@ -555,13 +726,16 @@ if __name__ == "__main__":
     nonfirst = next(c for c in ORDER
                     if not VIEWS["funds"][c]["source_level"].startswith("一手公告"))
     url = VIEWS["funds"][nonfirst]["source_url"]
-    h7 = html.replace('href="%s"' % url, 'href="#"', 1)
+    h7 = html.replace('href="%s"' % _html.escape(url, quote=True), 'href="#"', 1)
+    if h7 == html:
+        h7 = html.replace('href="%s"' % url, 'href="#"', 1)
     ok &= expect("SOURCE", audit(d, h7))
 
     h8 = html.replace("免责声明", "说明", 1)
     ok &= expect("RISK", audit(d, h8))
 
-    x9 = copy.deepcopy(d); x9["funds"][first]["direction"] = "持平"
+    dir_code = next(c for c in ORDER if d["funds"][c]["wam"] is not None and d["funds"][c]["direction"] != "持平")
+    x9 = copy.deepcopy(d); x9["funds"][dir_code]["direction"] = "持平"
     ok &= expect("DIR", audit(x9, html))
 
     cons_code = next(c for c in ORDER if d["funds"][c]["consistency"] != "一致")
@@ -617,10 +791,10 @@ if __name__ == "__main__":
     ok &= expect("METHOD", audit(d, h22)) if h22 != html else False
 
     # 篡改方法说明里的换算天数 / 方向阈值必须报红
-    h23 = html.replace("{:.2f}".format(ub.DAYS_PER_YEAR), "300.00", 1)
+    h23 = html.replace("/ {:.2f} 天".format(ub.DAYS_PER_YEAR), "/ 300.00 天", 1)
     ok &= expect("METHOD", audit(d, h23))
     # 阈值前带 ±，天数体 365.25 也含 0.25 子串，须带符号精确替换
-    h24 = html.replace("±{:.2f}".format(ub.DIR_THRESHOLD), "±9.99", 1)
+    h24 = html.replace("±{:.2f} 年".format(ub.DIR_THRESHOLD), "±9.99 年", 1)
     ok &= expect("METHOD", audit(d, h24))
 
     # 季报明示：改结果字段 / 卡片标记 / 徽章方向 / KPI 计数均须报红
@@ -636,6 +810,23 @@ if __name__ == "__main__":
     h28, n28 = re.subn(r'(data-ub-k="explicit"[^>]*>)[^<]*',
                        r'\g<1>99 只', html, count=1)
     ok &= expect("KPI", audit(d, h28)) if n28 else False
+
+    # 新增口径故障注入：主动环比 / 净值覆盖 / 低置信标记 / 方法说明关键常量
+    x29 = copy.deepcopy(d); x29["funds"][first]["active_delta"] += 1
+    ok &= expect("ACTIVE_DELTA", audit(x29, html))
+    h30, n30 = re.subn(r'(data-fund="%s"[^>]*?data-nav-coverage=")[^"]*"' % first,
+                       r'\g<1>1.23"', html, count=1)
+    ok &= expect("NAV_COV", audit(d, h30)) if n30 else False
+    h31, n31 = re.subn(r'(data-fund="%s"[^>]*?data-low-conf=")[01]"' % first,
+                       lambda m: m.group(1) + ("0" if m.group(0).endswith('1"') else "1") + '"',
+                       html, count=1)
+    ok &= expect("LOW_CONF", audit(d, h31)) if n31 else False
+    h32 = html.replace("基准收益率 {:.1f}%".format(ub.ASSUMED_YTM * 100), "基准收益率 99.9%", 1)
+    ok &= expect("METHOD", audit(d, h32))
+    h33 = html.replace("上限 {:.2f} 年".format(ub.FRN_DURATION), "上限 9.99 年", 1)
+    ok &= expect("METHOD", audit(d, h33))
+    h34 = html.replace("&lt; {:.1f}%".format(ub.LOW_NAV_COVERAGE), "&lt; 99.9%", 1)
+    ok &= expect("METHOD", audit(d, h34))
 
     print("=== 验证器自证 ===", "PASS" if ok and not F else "FAIL")
     sys.exit(0 if ok and not F else 1)

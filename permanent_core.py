@@ -58,9 +58,8 @@ def _fetch_page(code, p, s, e, retries=3):
         return None
 
 
-def _fetch_seg(code, year):
-    """抓某一自然年累计净值。返回 {date: nav}；None 表示该段不完整。"""
-    s, e = "{}-01-01".format(year), "{}-12-31".format(year)
+def _fetch_range(code, s, e):
+    """抓指定日期区间累计净值 [s, e]。返回 {date: nav}；None 表示该段不完整。"""
     first = _fetch_page(code, 1, s, e)
     if first is None:
         return None
@@ -90,6 +89,11 @@ def _fetch_seg(code, year):
     return seg
 
 
+def _fetch_seg(code, year):
+    """抓某一自然年累计净值。返回 {date: nav}；None 表示该段不完整。"""
+    return _fetch_range(code, "{}-01-01".format(year), "{}-12-31".format(year))
+
+
 def _fetch_one(code):
     """抓单只全部历史累计净值 -> {date: nav}。"""
     out = {}
@@ -107,24 +111,13 @@ def _fetch_one(code):
 
 
 def fetch_incremental_codes(codes, cached):
-    """增量抓取指定基金列表（支持跨年回看 30 天，修复每年 1 月缺口）。"""
+    """增量抓取指定基金列表（精确区间回看 30 天，天然支持跨年且仅 1-2 页）。"""
     last = min(max(cached[c]) for c in codes)
-    start_dt = datetime.date.fromisoformat(last) - datetime.timedelta(days=30)
-    start = start_dt.isoformat()
-    this_year = time.localtime().tm_year
-    years = list(range(start_dt.year, this_year + 1))
-
-    def _fetch_recent(code):
-        merged = {}
-        for yr in years:
-            seg = _fetch_seg(code, yr)
-            if seg is None:
-                return None
-            merged.update(seg)
-        return merged
+    start = (datetime.date.fromisoformat(last) - datetime.timedelta(days=30)).isoformat()
+    end = datetime.date.today().isoformat()
 
     with ThreadPoolExecutor(max_workers=min(len(codes), 8)) as ex:
-        segs = list(ex.map(_fetch_recent, codes))
+        segs = list(ex.map(lambda code: _fetch_range(code, start, end), codes))
     if any(s is None for s in segs):
         raise RuntimeError("增量抓取失败")
     navs = {c: dict(cached[c]) for c in codes}
@@ -246,7 +239,7 @@ def compute(force=False):
     return _CACHE.get_or_compute(_compute_uncached, force=force)
 
 
-def _chart_payload(series):
+def _chart_payload(series, iv_series=None):
     idx = {d: i for i, d in enumerate(series["dates"])}
     style = {
         "bh": ("买入持有", "--faint2", [4, 3], 1.2),
@@ -274,6 +267,18 @@ def _chart_payload(series):
                        "s": [[round(x["w"], 2), round(x["r"], 2)] for x in e["snap"]]})
         lines.append({"key": key, "label": label, "color": color, "dash": dash,
                       "width": width, "v": vals, "ev": ev})
+    if iv_series:
+        # IV+动量双因子曲线对齐到主序列日期；缺失点用 None（图表跳过）
+        imap = dict(zip(iv_series["dates"], iv_series["values"]))
+        ivals = [round(imap[d], 4) if d in imap else None for d in series["dates"]]
+        ievents = []
+        for e in iv_series.get("events", []):
+            if e["date"] in idx:
+                ievents.append({"i": idx[e["date"]], "d": e["date"],
+                                "dev": 0, "unit": "", "s": [], "act": e["action"],
+                                "leg": e["leg"], "iv": e["iv"], "mom": e["mom"]})
+        lines.append({"key": "ivmom", "label": "IV+动量双因子", "color": "--violet",
+                      "dash": [], "width": 2.2, "v": ivals, "ev": ievents})
     return json.dumps({"d": series["dates"], "legs": legs, "lines": lines},
                       separators=(",", ":"), ensure_ascii=False)
 
@@ -361,9 +366,11 @@ CHART_JS = r"""
       });
       var rows = ['<div class="pf-tip-d">' + dates[hoverIdx] + '</div>'];
       lines.forEach(function (L) {
-        var evTag = L.ev.some(function (e) { return e.i === hoverIdx; }) ? ' <b>再平衡</b>' : '';
+        var hitEv = L.ev.filter(function (e) { return e.i === hoverIdx; })[0];
+        var evTag = '';
+        if (hitEv) evTag = hitEv.act ? ' <b>' + hitEv.act + '</b>' : ' <b>再平衡</b>';
         rows.push('<div><i style="background:' + C.cv(host, L.color) + '"></i><span>' + L.label + evTag + '</span>' +
-                  '<em>' + C.fmt(L.v[hoverIdx] - 100, 1) + '%</em></div>');
+                  '<em>' + (L.v[hoverIdx] == null ? '—' : C.fmt(L.v[hoverIdx] - 100, 1) + '%') + '</em></div>');
       });
       C.placeTip(tipEl, rows.join(''), hx, w, padT);
     } else if (tipEl) { tipEl.style.display = 'none'; }
@@ -391,10 +398,20 @@ CHART_JS = r"""
   function showSnap(hit, snapEl, canvas) {
     if (!snapEl || !hit) return;
     var e = hit.ev, L = hit.line;
-    var html = ['<div class="pf-snap-h">' + e.d + ' · ' + L.label + ' 触发</div>',
-                '<div class="pf-snap-sub">触发偏离 ' + C.fmt(e.dev, 2) + e.unit +
-                ' · 组合收益 ' + C.fmt(L.v[e.i] - 100, 1) + '%</div>',
-                '<div class="pf-snap-hd"><span>基金</span><span>当时占比</span><span>累计收益</span></div>'];
+    var html = ['<div class="pf-snap-h">' + e.d + ' · ' + L.label + ' 触发</div>'];
+    if (e.act) {
+      var nm = '';
+      legs.forEach(function (lg) { if (lg.code === e.leg) nm = lg.name; });
+      html.push('<div class="pf-snap-sub">' + nm + ' ' + e.act +
+                ' · IV ' + C.fmt(e.iv, 1) + ' · 月动量 ' + C.fmt(e.mom, 2) + '%</div>');
+      html.push('<div class="pf-snap-x">点击空白处收起</div>');
+      snapEl.innerHTML = html.join('');
+      snapEl.hidden = false;
+      return;
+    }
+    html.push('<div class="pf-snap-sub">触发偏离 ' + C.fmt(e.dev, 2) + e.unit +
+              ' · 组合收益 ' + C.fmt(L.v[e.i] - 100, 1) + '%</div>',
+              '<div class="pf-snap-hd"><span>基金</span><span>当时占比</span><span>累计收益</span></div>');
     legs.forEach(function (lg, k) {
       var s = e.s[k] || [0, 0];
       html.push('<div class="pf-snap-row"><span>' + lg.name + '</span>' +
@@ -461,9 +478,11 @@ def _cmp_row(label, color, ret, ann, mdd, sharpe, vol, nev):
                              "+" if ann >= 0 else "", ann, mdd, vol, sharpe, nev)
 
 
-def render_block(series):
+def render_block(series, iv_series=None):
     if not series:
         return ""
+    iv_legend = ('<span><i style="background:var(--violet)"></i>IV+动量双因子</span>'
+                 if iv_series else '')
     legend_html = (
         '<div class="pf-ctrl">'
         '<div class="pf-legend">'
@@ -471,6 +490,7 @@ def render_block(series):
         '<span><i style="background:var(--brand)"></i>原生 ±40%</span>'
         '<span><i style="background:var(--accent)"></i>10% 偏离</span>'
         '<span><i style="background:var(--over)"></i>8% 偏离</span>'
+        + iv_legend +
         '</div>'
         '<div class="pm-range" id="pfRange" role="group" aria-label="时间区间">'
         '<button type="button" data-span="1y">近1年</button>'
@@ -495,7 +515,7 @@ def render_block(series):
         '</div></div>'
         '<div class="pf-snap" id="pfSnap" hidden></div>'
         '<div class="pf-snap" id="pfFsSnap" hidden></div>'
-        '<script type="application/json" id="pfData">' + _chart_payload(series) + '</script>'
+        '<script type="application/json" id="pfData">' + _chart_payload(series, iv_series) + '</script>'
         '<script>' + CHART_JS + '</script>'
     )
     tone_ret = "var(--over)" if series["total_ret"] >= 0 else "var(--under)"
@@ -535,10 +555,48 @@ def render_block(series):
         r = series["runs"][cfg["key"]]
         cmp_html += _cmp_row(cfg["label"], cfg["color"], r["ret"], r["ann"],
                              r["mdd"], r["sharpe"], r["vol"], len(r["events"]))
+    if iv_series:
+        s = iv_series["stats"]
+        cmp_html += _cmp_row("IV+动量双因子", "var(--violet)", s["ret"], s["ann"],
+                             s["mdd"], s["sharpe"], s["vol"], len(iv_series.get("events", [])))
+
+    scheme_label = "五方案对照" if iv_series else "四方案对照"
+    iv_rule_html = ''
+    if iv_series:
+        hi = iv_series["high"]
+        rc = iv_series["recover"]
+        cls_txt = '、'.join('{nm} {lo:.0f}%–{hi:.0f}%'.format(
+            nm=c["name"], lo=c["lo"] * 100, hi=c["hi"] * 100)
+            for c in iv_series["classes"])
+        iv_rule_html = (
+            '<div class="pf-rule">'
+            '<b>IV + 月动量双因子调仓（新增曲线）</b>'
+            '<div>依据思哲与创富《重磅，全天候要进化了....》（2026-07-02）的改进方案：'
+            '以隐含波动率（美股 VIX / 黄金 GVZ / 长债 MOVE）叠加月动量做动态调仓，'
+            '不用主观判断。按原文四类资产判定：美股（标普+纳指合并）、黄金、20年美债、短债现金；'
+            '短债现金无对应波动率信号，保持基准权重。</div>'
+            '<div><b>月末检视</b>：每月最后一个交易日判定，次日执行（波动率虽实时监测，'
+            '但原文以「月动量」为调仓信号，不逐日追踪）。<b>降权</b>：IV &gt; 90 分位'
+            '（VIX&gt;{vh:.1f} / GVZ&gt;{gh:.1f} / MOVE&gt;{mh:.1f}）且近 {md} 交易日收益为负 '
+            '→ 该资产压向基准一半；<b>恢复</b>：IV &lt; 70 分位'
+            '（VIX&lt;{vl:.1f} / GVZ&lt;{gl:.1f} / MOVE&lt;{ml:.1f}）且月动量为正 → 回到基准。'
+            '权重受原文四档上下限约束：{cls_txt}。</div>'
+            '<div><b>冷静期</b>：同一类资产相邻两次「降权」至少间隔 {cd} 天；'
+            '一次完整调仓 = 降权（应对）+ 其后恢复（复位）两次动作，'
+            '恢复不受冷静期限制，作为同一对的收尾。四类资产各自计算，互不占用额度。</div>'
+            '<div>IV 数据源：CBOE 官方 VIX/GVZ、ICE BofA MOVE（thetrading.tools 全量日线）；'
+            '70 分位阈值由全量序列派生，非写死。原文四类资产各 25% 的基准未套用，'
+            '本曲线沿用本页五腿现有权重，故为「原文调仓规则 + 本页资产口径」的复刻。'
+            '月内不因日度噪音反复调仓，累计调仓次数见对照表「触发」列。</div>'
+            '</div>'
+        ).format(vh=hi["vix"], gh=hi["gvz"], mh=hi["move"],
+                 vl=rc["vix"], gl=rc["gvz"], ml=rc["move"],
+                 md=iv_series["mom_days"], cls_txt=cls_txt,
+                 cd=iv_series.get("cooldown_days", 200))
 
     return (
         '<section class="perm-panel">'
-        '<div class="pf-head"><b>永久投资组合走势</b><span>境内 ETF 复刻 · 四方案对照 · {start} → {end}</span></div>'
+        '<div class="pf-head"><b>永久投资组合走势</b><span>境内 ETF 复刻 · {scheme} · {start} → {end}</span></div>'
         '<div class="pf-stats">'
         '<div class="pf-kpi"><span>累计收益·原生±40%</span><b style="color:{tone}">{sign}{ret:.1f}%</b><small>买入持有 {bhret:+.1f}%</small></div>'
         '<div class="pf-kpi"><span>较买入持有超额</span><b style="color:{extone}">{ex:+.1f}pp</b><small>回撤降 {mddi:.1f}pp · 夏普 {shd:+.3f}</small></div>'
@@ -556,6 +614,7 @@ def render_block(series):
         '<div><b>10% / 8% 偏离</b>（橙/红）：用户自设阈值，偏离率口径与「组合列表」一致：Σ|目标权重 − 实际权重| / 2，单位 pp（单边换手比例）。方案名沿用习惯写法 10% / 8%，其偏离率数值单位为 pp，与组合列表一致。</div>'
         '</div>'
         '<div class="pf-rule pf-ev-box">{ev}</div>'
+        + iv_rule_html +
         '</div>'
         '<div class="pf-note">起点 {start}（{nlegs} 只标的共同净值首日）· 本板块数据截至 {end} · '
         '归一化 100 · 采用东财累计净值（LJJZ，自动处理拆分、未含分红再投资）· 未计交易成本与税费。'
@@ -569,100 +628,106 @@ def render_block(series):
              asign="+" if series["ann"] >= 0 else "", ann=series["ann"],
              mdd=series["mdd"], bhmdd=series["bh_mdd"], sharpe=series["sharpe"], vol=series["vol"],
              chart=chart_html, cmp=cmp_html, legs=legs_html, start=series["start"], end=series["end"],
-             nev=len(ev), ev=ev_html, nlegs=series["n_legs"], rf=series["rf"] * 100.0)
+             scheme=scheme_label, nev=len(ev), ev=ev_html, nlegs=series["n_legs"], rf=series["rf"] * 100.0)
 
 
 CSS = """
 <style>
 .perm-panel{background:var(--card);border:1px solid var(--line);border-radius:8px;
-padding:16px 18px;margin-bottom:14px;box-shadow:var(--shadow)}
-.pf-head{margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;
-padding-bottom:11px;border-bottom:1px solid var(--line)}
-.pf-head b{font-size:15px;font-weight:700;color:var(--ink);display:inline-flex;align-items:center;gap:8px}
-.pf-head b::before{content:"";width:3.5px;height:15px;border-radius:2px;background:var(--futu);display:inline-block}
-.pf-head span{font-weight:400;color:var(--muted);font:400 11.5px/1.3 var(--num);font-variant-numeric:tabular-nums}
-.pf-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:0;margin-bottom:14px;
-background:var(--surface);border:1px solid var(--line);border-top:2px solid var(--futu);border-radius:6px;overflow:hidden}
-.pf-kpi{background:transparent;border:0;border-right:1px solid var(--line);padding:11px 14px;display:flex;flex-direction:column;gap:3px}
+padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}
+.pf-head{margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;
+padding-bottom:12px;border-bottom:1px solid var(--line)}
+.pf-head b{font-size:var(--text-heading);font-weight:680;letter-spacing:-.015em;color:var(--ink);display:inline-flex;align-items:center;gap:9px}
+.pf-head b::before{content:"";width:3.5px;height:16px;border-radius:2px;background:var(--futu);display:inline-block}
+.pf-head span{font-weight:400;color:var(--muted);font:400 var(--text-sm)/1.3 var(--num);font-variant-numeric:tabular-nums}
+.pf-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:0;margin-bottom:16px;
+background:var(--surface);border:1px solid var(--line);border-top:2.5px solid var(--futu);border-radius:7px;overflow:hidden}
+.pf-kpi{background:transparent;border:0;border-right:1px solid var(--line);padding:13px 16px;display:flex;flex-direction:column;gap:4px}
 .pf-kpi:last-child{border-right:0}
-.pf-kpi span{font-size:11px;font-weight:500;color:var(--muted)}
-.pf-kpi b{font:700 21px/1.18 var(--num);font-variant-numeric:tabular-nums;color:var(--ink)}
-.pf-kpi small{font-size:10.5px;color:var(--faint2);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pf-ctrl{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:2px 0 8px}
-.pf-legend{display:flex;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--strong);font-weight:550}
-.pf-legend span{display:inline-flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--line);padding:3.5px 9px;border-radius:4px}
+.pf-kpi span{font-size:var(--text-sm);font-weight:500;color:var(--muted)}
+.pf-kpi b{font:700 22px/1.18 var(--num);font-variant-numeric:tabular-nums;color:var(--ink);letter-spacing:-.02em}
+.pf-kpi small{font-size:var(--text-sm);color:var(--faint2);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pf-ctrl{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:4px 0 10px}
+.pf-legend{display:flex;gap:8px;flex-wrap:wrap;font-size:var(--text-sm);color:var(--strong);font-weight:550}
+.pf-legend span{display:inline-flex;align-items:center;gap:7px;background:var(--surface);border:1px solid var(--line);padding:4px 10px;border-radius:5px}
 .pf-legend i{display:inline-block;width:12px;height:3px;border-radius:1px}
 .pf-legend i.dash{height:0;border-top:2px dashed;background:none}
 .pf-chart{margin:4px 0 2px;position:relative}
-.pf-chart canvas{display:block;width:100%;height:295px;touch-action:none}
-.pf-hint{color:var(--faint2);font-size:11px;margin:5px 0 12px}
+.pf-chart canvas{display:block;width:100%;height:300px;touch-action:none}
+.pf-hint{color:var(--faint2);font-size:var(--text-sm);margin:6px 0 12px}
 .pf-fs{position:fixed;inset:0;z-index:9999;background:var(--bg);
-display:flex;flex-direction:column;padding:14px 18px 18px}
+display:flex;flex-direction:column;padding:16px 20px 20px}
 .pf-fs[hidden]{display:none}
 .pf-fs-bar{display:flex;align-items:center;justify-content:space-between;
-font-size:13.5px;font-weight:660;color:var(--ink);padding-bottom:10px}
+font-size:var(--text-body);font-weight:660;color:var(--ink);padding-bottom:12px}
 .pf-fs-bar>span{margin-right:auto}
 .pf-fs-bar button{background:var(--surface);color:var(--strong);
-border:1px solid var(--line-strong);border-radius:4px;padding:4px 11px;
-font-size:12px;font-weight:580;cursor:pointer;margin-left:8px}
+border:1px solid var(--line-strong);border-radius:6px;padding:5px 12px;
+font-size:var(--text-sm);font-weight:580;cursor:pointer;margin-left:8px;
+transition:color .16s var(--ease),border-color .16s var(--ease),background-color .16s var(--ease)}
+.pf-fs-bar button:hover{color:var(--futu);border-color:var(--futu);background:var(--futu-soft)}
 .pf-fs-body{flex:1;position:relative;min-height:0}
 .pf-fs-body canvas{display:block;width:100%;height:100%}
-.pf-snap{position:fixed;z-index:10000;width:248px;background:var(--glass);
-border:1px solid var(--line-strong);border-top:2px solid var(--futu);border-radius:6px;padding:10px 12px;
-box-shadow:var(--shadow-lg);font-size:11px;color:var(--strong);
+.pf-snap{position:fixed;z-index:10000;width:256px;background:var(--glass);
+border:1px solid var(--line-strong);border-top:2px solid var(--futu);border-radius:8px;padding:11px 13px;
+box-shadow:var(--shadow-lg);font-size:var(--text-sm);color:var(--strong);
 font-variant-numeric:tabular-nums;line-height:1.58}
 .pf-snap[hidden]{display:none}
-.pf-snap-h{font-size:12px;font-weight:700;color:var(--ink);margin-bottom:2px}
-.pf-snap-sub{color:var(--muted);font-size:10.5px;margin-bottom:6px}
+.pf-snap-h{font-size:var(--text-body);font-weight:700;color:var(--ink);margin-bottom:2px}
+.pf-snap-sub{color:var(--muted);font-size:var(--text-sm);margin-bottom:6px}
 .pf-snap-hd,.pf-snap-row{display:flex;justify-content:space-between;gap:6px}
-.pf-snap-hd{color:var(--faint2);font-size:10px;border-bottom:1px solid var(--line);padding-bottom:4px;margin-bottom:4px}
+.pf-snap-hd{color:var(--faint2);font-size:12px;border-bottom:1px solid var(--line);padding-bottom:4px;margin-bottom:4px}
 .pf-snap-hd span:nth-child(2),.pf-snap-row span:nth-child(2){width:58px;text-align:right;font-family:var(--num)}
 .pf-snap-hd span:nth-child(3),.pf-snap-row span:nth-child(3){width:58px;text-align:right;font-weight:700;font-family:var(--num)}
 .pf-snap-row>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pf-snap-x{color:var(--faint2);font-size:9.5px;margin-top:6px;text-align:center}
-.pf-legs{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
-.pf-leg{background:var(--surface);border:1px solid var(--line);border-radius:4px;padding:4.5px 9px;font-size:11.5px;color:var(--strong)}
-.pf-leg b{color:var(--ink);font-weight:620;margin-right:3px}
-.pf-leg i{color:var(--muted);font:600 11px/1 var(--num);background:var(--surface-2);padding:1.5px 4px;border-radius:3px;margin-left:4px}
-.pf-cmp-list{margin-top:10px;border:1px solid var(--line);border-radius:6px;overflow:hidden}
-.pf-cmp-head{display:flex;align-items:center;gap:10px;padding:8px 14px;font-size:11px;font-weight:600;
+.pf-snap-x{color:var(--faint2);font-size:12px;margin-top:6px;text-align:center}
+.pf-legs{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.pf-leg{background:var(--surface);border:1px solid var(--line);border-radius:5px;padding:5px 10px;font-size:var(--text-sm);color:var(--strong)}
+.pf-leg b{color:var(--ink);font-weight:620;margin-right:4px}
+.pf-leg i{color:var(--muted);font:600 12px/1 var(--num);font-style:normal;background:var(--surface-2);padding:2px 5px;border-radius:3px;margin-left:5px}
+.pf-cmp-list{margin-top:12px;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+.pf-cmp-head{display:flex;align-items:center;gap:10px;padding:9px 14px;
+font-family:var(--num);font-size:var(--text-sm);font-weight:600;
 color:var(--muted);background:var(--surface);border-bottom:1px solid var(--line)}
-.pf-cmp-head .pf-cmp-name{padding-left:22px}
-.pf-cmp-row{display:flex;align-items:center;gap:10px;padding:9.5px 14px;font-size:12.5px;
-color:var(--strong);font-variant-numeric:tabular-nums;border-bottom:1px solid var(--line);transition:background .12s ease}
+.pf-cmp-head .pf-cmp-name{padding-left:22px;flex:1;min-width:0}
+.pf-cmp-row{display:flex;align-items:center;gap:10px;padding:10px 14px;
+font-family:var(--num);font-size:var(--text-sm);font-weight:600;font-variant-numeric:tabular-nums;
+color:var(--strong);border-bottom:1px solid var(--line);transition:background-color .16s var(--ease)}
 .pf-cmp-row:hover{background:var(--row-hover)}
 .pf-cmp-row:last-child{border-bottom:0}
 .pf-swatch{width:12px;height:3px;border-radius:1px;flex:none}
-.pf-cmp-name{flex:1;min-width:0;color:var(--ink);font-weight:600}
-.pf-cmp-ret{width:78px;text-align:right;font:700 13.5px/1.2 var(--num)}
-.pf-cmp-ann{width:70px;text-align:right;color:var(--strong);font:650 13px/1.2 var(--num)}
-.pf-cmp-mdd{width:74px;text-align:right;color:var(--under);font:650 13px/1.2 var(--num)}
-.pf-cmp-vol{width:70px;text-align:right;color:var(--muted);font:550 12.5px/1.2 var(--num)}
-.pf-cmp-sh{width:66px;text-align:right;font:700 13px/1.2 var(--num);color:var(--ink)}
-.pf-cmp-ev{width:56px;text-align:right;color:var(--muted);font:600 12px/1.2 var(--num)}
-.pf-info-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
-.pf-rule{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:12px 14px;
-font-size:11.5px;color:var(--strong);line-height:1.68}
-.pf-rule>b{display:block;color:var(--ink);font-size:12.5px;font-weight:700;margin-bottom:6px}
+.pf-cmp-name{flex:1;min-width:0;color:var(--ink)}
+.pf-cmp-ret{width:82px;text-align:right}
+.pf-cmp-ann{width:74px;text-align:right;color:var(--strong)}
+.pf-cmp-mdd{width:78px;text-align:right;color:var(--under)}
+.pf-cmp-vol{width:74px;text-align:right;color:var(--muted)}
+.pf-cmp-sh{width:68px;text-align:right;color:var(--ink)}
+.pf-cmp-ev{width:60px;text-align:right;color:var(--muted)}
+.pf-info-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+.pf-rule{background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:14px 16px;
+font-size:var(--text-sm);color:var(--strong);line-height:1.68}
+.pf-rule>b{display:block;color:var(--ink);font-size:var(--text-body);font-weight:680;margin-bottom:8px}
 .pf-rule>div+div{margin-top:6px}
-.pf-ev-title{font-size:12.5px;font-weight:700;color:var(--ink);margin-bottom:6px}
-.pf-ev{color:var(--muted);font-size:11.5px;font-variant-numeric:tabular-nums;line-height:1.68;padding:3.5px 0;border-bottom:1px solid var(--line)}
+.pf-ev-title{font-size:var(--text-body);font-weight:680;color:var(--ink);margin-bottom:8px}
+.pf-ev{color:var(--muted);font-size:var(--text-sm);font-variant-numeric:tabular-nums;line-height:1.68;padding:4px 0;border-bottom:1px solid var(--line)}
 .pf-ev:last-child{border-bottom:0}
-.pf-ev span{color:var(--futu);font:650 11.5px/1.2 var(--num);background:var(--futu-soft);padding:1px 5px;border-radius:3px;margin-right:6px}
-.pf-note{color:var(--muted);font-size:11px;margin-top:12px;padding-top:10px;border-top:1px solid var(--line);
+.pf-ev span{color:var(--futu);font:650 var(--text-sm)/1.2 var(--num);background:var(--futu-soft);padding:1px 6px;border-radius:4px;margin-right:7px}
+.pf-note{color:var(--muted);font-size:var(--text-sm);margin-top:14px;padding-top:12px;border-top:1px solid var(--line);
 font-variant-numeric:tabular-nums;line-height:1.68}
 @media(max-width:760px){
 .perm-panel{padding:14px 12px}
 .pf-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
 .pf-kpi{border-bottom:1px solid var(--line)}
-.pf-kpi b{font-size:17px}
-.pf-chart canvas{height:230px}
+.pf-kpi b{font-size:18px}
+.pf-chart canvas{height:240px}
 .pm-range{margin-left:0}
 .pf-info-grid{grid-template-columns:1fr}
-.pf-cmp-head{display:none}
-.pf-cmp-row{flex-wrap:wrap;gap:4px 8px;padding:9px 10px;font-size:11.5px}
-.pf-cmp-name{flex:0 0 calc(100% - 24px)}
-.pf-cmp-ret,.pf-cmp-ann,.pf-cmp-mdd,.pf-cmp-vol,.pf-cmp-sh,.pf-cmp-ev{width:auto;flex:1;text-align:left}
+.pf-cmp-head{display:flex;flex-wrap:wrap;gap:4px 4px;padding:8px 12px;font-size:var(--text-sm)}
+.pf-cmp-head .pf-cmp-name{padding-left:16px;flex:0 0 calc(100% - 16px)}
+.pf-cmp-head .pf-cmp-ret,.pf-cmp-head .pf-cmp-ann,.pf-cmp-head .pf-cmp-mdd,.pf-cmp-head .pf-cmp-vol,.pf-cmp-head .pf-cmp-sh,.pf-cmp-head .pf-cmp-ev{width:auto;flex:1;text-align:left;white-space:nowrap}
+.pf-cmp-row{flex-wrap:wrap;gap:4px 4px;padding:10px 12px;font-size:var(--text-sm)}
+.pf-cmp-name{flex:0 0 calc(100% - 16px)}
+.pf-cmp-ret,.pf-cmp-ann,.pf-cmp-mdd,.pf-cmp-vol,.pf-cmp-sh,.pf-cmp-ev{width:auto;flex:1;text-align:left;white-space:nowrap}
 }
 </style>
 """

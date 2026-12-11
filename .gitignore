@@ -7,6 +7,9 @@ snapshot*.json
 *.log
 *.tmp
 
+# 股息率联网重建的 raw 抓取缓存（体积大、可重建，不入库；股票池与 IV 事实源保留）
+.dividend_*_raw.json
+
 # 备份与历史快照
 *.bak*
 .bak-*/
