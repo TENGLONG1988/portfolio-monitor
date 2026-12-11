@@ -20,6 +20,7 @@ import json
 import os
 import re
 import statistics
+import threading
 
 from cache_io import TTLCache
 
@@ -353,6 +354,7 @@ def _is_consecutive_quarter(prev_p, cur_p):
 
 
 _CACHE = TTLCache(ttl=1800)
+_SNAP_LOCK = threading.Lock()
 _SNAP_SIG = None
 
 
@@ -363,9 +365,10 @@ def _snap_sig():
 def compute(force=False):
     global _SNAP_SIG
     sig = _snap_sig()
-    if sig != _SNAP_SIG:
-        _CACHE.clear()
-        _SNAP_SIG = sig
+    with _SNAP_LOCK:
+        if sig != _SNAP_SIG:
+            _CACHE.clear()
+            _SNAP_SIG = sig
     return _CACHE.get_or_compute(_compute_uncached, force=force)
 
 
