@@ -275,6 +275,8 @@ def _chart_payload(series, iv_series=None):
         for e in iv_series.get("events", []):
             if e["date"] in idx:
                 ievents.append({"i": idx[e["date"]], "d": e["date"],
+                                "exec_d": e.get("exec_date") or "",
+                                "cat": e.get("cat") or "",
                                 "dev": 0, "unit": "", "s": [], "act": e["action"],
                                 "leg": e["leg"], "iv": e["iv"], "mom": e["mom"]})
         lines.append({"key": "ivmom", "label": "IV+动量双因子", "color": "--violet",
@@ -366,9 +368,13 @@ CHART_JS = r"""
       });
       var rows = ['<div class="pf-tip-d">' + dates[hoverIdx] + '</div>'];
       lines.forEach(function (L) {
-        var hitEv = L.ev.filter(function (e) { return e.i === hoverIdx; })[0];
+        var hitEvs = L.ev.filter(function (e) { return e.i === hoverIdx; });
         var evTag = '';
-        if (hitEv) evTag = hitEv.act ? ' <b>' + hitEv.act + '</b>' : ' <b>再平衡</b>';
+        if (hitEvs.length) {
+          evTag = ' <b>' + hitEvs.map(function (e) {
+            return e.act ? ((e.cat ? e.cat + '·' : '') + e.act) : '再平衡';
+          }).join(' / ') + '</b>';
+        }
         rows.push('<div><i style="background:' + C.cv(host, L.color) + '"></i><span>' + L.label + evTag + '</span>' +
                   '<em>' + (L.v[hoverIdx] == null ? '—' : C.fmt(L.v[hoverIdx] - 100, 1) + '%') + '</em></div>');
       });
@@ -400,16 +406,16 @@ CHART_JS = r"""
     var e = hit.ev, L = hit.line;
     var html = ['<div class="pf-snap-h">' + e.d + ' · ' + L.label + ' 触发</div>'];
     if (e.act) {
-      var nm = '';
-      legs.forEach(function (lg) { if (lg.code === e.leg) nm = lg.name; });
-      html.push('<div class="pf-snap-sub">' + nm + ' ' + e.act +
-                ' · IV ' + C.fmt(e.iv, 1) + ' · 月动量 ' + C.fmt(e.mom, 2) + '%</div>');
-      html.push('<div class="pf-snap-x">点击空白处收起</div>');
-      snapEl.innerHTML = html.join('');
-      snapEl.hidden = false;
-      return;
-    }
-    html.push('<div class="pf-snap-sub">触发偏离 ' + C.fmt(e.dev, 2) + e.unit +
+      var sameDay = L.ev.filter(function (x) { return x.i === e.i && x.act; });
+      sameDay.forEach(function (ev) {
+        var nm = ev.cat || '';
+        if (!nm) legs.forEach(function (lg) { if (lg.code === ev.leg) nm = lg.name; });
+        var exTxt = ev.exec_d ? (' · 次日 ' + ev.exec_d + ' 执行') : '';
+        html.push('<div class="pf-snap-sub">' + nm + ' ' + ev.act +
+                  ' · 前日美盘IV ' + C.fmt(ev.iv, 1) + ' · 月动量 ' + C.fmt(ev.mom, 2) + '%' + exTxt + '</div>');
+      });
+    } else {
+      html.push('<div class="pf-snap-sub">触发偏离 ' + C.fmt(e.dev, 2) + e.unit +
               ' · 组合收益 ' + C.fmt(L.v[e.i] - 100, 1) + '%</div>',
               '<div class="pf-snap-hd"><span>基金</span><span>当时占比</span><span>累计收益</span></div>');
     legs.forEach(function (lg, k) {
@@ -419,6 +425,7 @@ CHART_JS = r"""
                 '<span style="color:' + (s[1] >= 0 ? 'var(--over)' : 'var(--under)') + '">' +
                 C.fmt(s[1], 1) + '%</span></div>');
     });
+    }
     html.push('<div class="pf-snap-x">点击空白处收起</div>');
     snapEl.innerHTML = html.join('');
     snapEl.hidden = false;
@@ -584,15 +591,17 @@ def render_block(series, iv_series=None):
             '<div><b>冷静期</b>：同一类资产相邻两次「降权」至少间隔 {cd} 天；'
             '一次完整调仓 = 降权（应对）+ 其后恢复（复位）两次动作，'
             '恢复不受冷静期限制，作为同一对的收尾。四类资产各自计算，互不占用额度。</div>'
-            '<div>IV 数据源：CBOE 官方 VIX/GVZ、ICE BofA MOVE（thetrading.tools 全量日线）；'
-            '70 分位阈值由全量序列派生，非写死。原文四类资产各 25% 的基准未套用，'
-            '本曲线沿用本页五腿现有权重，故为「原文调仓规则 + 本页资产口径」的复刻。'
-            '月内不因日度噪音反复调仓，累计调仓次数见对照表「触发」列。</div>'
+            '<div>IV 数据源：CBOE 官方 VIX/GVZ、ICE BofA MOVE（thetrading.tools 全量日线，'
+            '截至 {iv_end}{stale_note}）；严格取早于判定日的前一交易日美盘收盘 IV（跨时区无前视），'
+            '70 分位恢复阈值由截至当期的扩展窗口历史序列实时派生，月末收盘定目标、次日净值执行换仓。'
+            '美股合成动量先按首日净值归一化再等权加总。本曲线沿用本页五腿现有权重，累计调仓次数见对照表「触发」列。</div>'
             '</div>'
         ).format(vh=hi["vix"], gh=hi["gvz"], mh=hi["move"],
                  vl=rc["vix"], gl=rc["gvz"], ml=rc["move"],
                  md=iv_series["mom_days"], cls_txt=cls_txt,
-                 cd=iv_series.get("cooldown_days", 200))
+                 cd=iv_series.get("cooldown_days", 200),
+                 iv_end=iv_series.get("iv_end", ""),
+                 stale_note=" · 快照已滞后，请更新" if iv_series.get("iv_stale") else "")
 
     return (
         '<section class="perm-panel">'
