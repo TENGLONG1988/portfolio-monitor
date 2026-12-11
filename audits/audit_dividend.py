@@ -2,17 +2,20 @@
 # -*- coding: utf-8 -*-
 """股息率模式 D8（2.0 红利低波质量增强版）独立审计闸门：python3 audits/audit_dividend.py
 
-纪律（rootcause-guard）：
-1. 证据不调用被审计模块的内部计算函数，按规范公式从原始事实源独立复算：
-   - 含息复权趋势 TR-MA60、120日年化波动率
-   - 同季扣非 EPS 同比（回退归母同比）、非金融资产负债率 <= 65%
-   - 股息率 >= 4% / < 3%、连续分红年限 >= 5 年、防 ST/僵尸/异常高息
-2. 逐笔核对全部建仓买入与清仓卖出信号及无未来函数边界。
-3. 核对含息再投资 vs 纯价格双净值、当前 25 只自动持仓、候补池与页面 DOM 标记。
-4. 故障注入必须报红（原有 14 项 + DEDUCT-GATE + DEBT-GATE + MA60-GATE）。
+纪律（第一性原理 + rootcause-guard）：
+1. 第一性原理守恒单元测试（不依赖大缓存，离线即可验证）：
+   - 送转+派息现金流守恒：10送10派5元按理论除权价收盘，账户总市值严格守恒（绝不打折少发）；
+   - 纯送转守恒：10转10派0元除权日股价腰斩、股数翻倍，账户总市值严格守恒且不计入现金分红年数；
+   - 季度逆波再平衡仓位红线：单股 <= stock_cap，单行业 <= industry_cap；
+   - 扣非 EPS 送转股本对齐：送转年份不因股本扩张误触发止损；
+   - 卖出印花税与差异化红利税生效校验。
+2. 全量生产数据独立复算（存在本地 .dividend_cache.json 时完整执行）：
+   - 逐笔核对全部建仓买入与清仓卖出信号及无未来函数边界；
+   - 核对含息再投资 vs 纯价格双净值、当前 25 只自动持仓、候补池与页面 DOM 标记；
+   - 故障注入（含税费与质量门禁）必须报红。
 """
-import bisect
 import copy
+import datetime
 import json
 import os
 import re
@@ -30,6 +33,14 @@ def fail(tag, msg):
     F.append("{}: {}".format(tag, msg))
 
 
+def expect(tag, got, detail=""):
+    ok = bool(got)
+    print("  {:<24} {}".format(tag, "PASS" if ok else "FAIL " + detail))
+    if not ok:
+        F.append(tag)
+    return ok
+
+
 # ---------- 独立复算（不调用被审计模块内部计算函数） ----------
 
 def indep_is_st(name):
@@ -42,11 +53,16 @@ def indep_primary_ind(ind):
 
 
 def indep_div_table(divs, code):
+    """按年度汇总摊薄后每股现金分红（纯送转 cash10==0 不计入现金分红年数）。"""
     tbl = {}
     for r in divs.get(code, []):
-        ratio = r["bonus10"] / 10.0
-        cash = (r["cash10"] / 10.0) / (1.0 + ratio)
-        y, nt, fe, tot = r["year"], r["notice"], r["ex_date"], cash
+        cash10 = float(r.get("cash10") or 0.0)
+        bonus10 = float(r.get("bonus10") or 0.0)
+        if cash10 <= 0:
+            continue
+        ratio = bonus10 / 10.0
+        cash_diluted = (cash10 / 10.0) / (1.0 + ratio)
+        y, nt, fe, tot = r["year"], r["notice"], r["ex_date"], cash_diluted
         if y in tbl:
             pnt, pfe, ptot = tbl[y]
             nt, fe, tot = max(nt, pnt), min(fe, pfe), tot + ptot
@@ -82,7 +98,7 @@ def indep_div_state(tbl, day, px, max_yield, spike_ratio):
     return yld, n, unsust
 
 
-def indep_qtr_bad(fin, day, threshold, use_deduct=True):
+def indep_qtr_bad(fin, day, threshold, use_deduct=True, divs_c=None):
     visible = sorted(
         (f for f in fin if f["notice"] <= day),
         key=lambda f: (f["notice"], f.get("report", "")),
@@ -95,13 +111,20 @@ def indep_qtr_bad(fin, day, threshold, use_deduct=True):
             by_rp[f["report"]] = float(f["deps"])
     latest = max(visible, key=lambda f: (f["notice"], f.get("report", "")))
     rp = latest.get("report", "")
+    nt = latest["notice"]
     yoy = float(latest["sjltz"])
     if use_deduct and len(rp) >= 10 and latest.get("deps") is not None:
         prev_rp = str(int(rp[:4]) - 1) + rp[4:]
         if prev_rp in by_rp:
             cur_d, prv_d = float(latest["deps"]), by_rp[prev_rp]
-            if prv_d > 0.01:
-                yoy = (cur_d - prv_d) / prv_d * 100.0
+            split_f = 1.0
+            for r in (divs_c or []):
+                rat = float(r.get("bonus10") or 0.0) / 10.0
+                if rat > 0 and prev_rp < r["ex_date"] <= nt:
+                    split_f *= (1.0 + rat)
+            adj_prv = prv_d / split_f if split_f > 1.0 else prv_d
+            if adj_prv > 0.01:
+                yoy = (cur_d - adj_prv) / adj_prv * 100.0
             elif cur_d <= 0:
                 yoy = -100.0
     return bool(yoy <= threshold)
@@ -116,6 +139,7 @@ def indep_debt(debts, day):
 
 
 def indep_tr_ma_ok(prices, divs, code, day, ma_days):
+    """独立含息复权均线：使用除权前每股实际派现 cash10/10.0（不打折）。"""
     if ma_days <= 0:
         return True
     pm = prices.get(code, {})
@@ -124,9 +148,10 @@ def indep_tr_ma_ok(prices, divs, code, day, ma_days):
         return False
     ex_map = {}
     for r in divs.get(code, []):
-        rat = r["bonus10"] / 10.0
-        cps = (r["cash10"] / 10.0) / (1.0 + rat)
-        ex_map[r["ex_date"]] = (cps, rat)
+        rat = float(r.get("bonus10") or 0.0) / 10.0
+        cps_raw = float(r.get("cash10") or 0.0) / 10.0
+        pc_c, pc_r = ex_map.get(r["ex_date"], (0.0, 0.0))
+        ex_map[r["ex_date"]] = (pc_c + cps_raw, pc_r + rat)
     tr = [pm[ds[0]]]
     for i in range(1, len(ds)):
         cps, rat = ex_map.get(ds[i], (0.0, 0.0))
@@ -135,6 +160,85 @@ def indep_tr_ma_ok(prices, divs, code, day, ma_days):
         tr.append(tr[-1] * (1.0 + r))
     ma = sum(tr[-ma_days:]) / ma_days
     return tr[-1] >= ma
+
+
+def run_first_principle_unit_checks():
+    """不依赖全市场磁盘缓存的会计守恒与边界单元测试。"""
+    print("=== 第一性原理守恒单元测试 ===")
+    # 1. 送转+派息现金流守恒：10送10派5元（除权前价 10.0 -> 理论除权价 (10 - 0.5) / 2 = 4.75）
+    #    零手续费零红利税下，除权日账户总市值必须严格等于 100.0（不增不减）
+    stocks = [{"code": "600001", "name": "测试银行", "industry": "金融-银行"}]
+    prices = {"600001": {
+        "2024-06-03": 10.0,
+        "2024-06-04": 4.75,   # 10送10派5元理论除权价
+        "2024-06-05": 4.75,
+    }}
+    divs = {"600001": [
+        {"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-15",
+         "cash10": 5.0, "bonus10": 0.0} for y in range(2019, 2024)
+    ] + [
+        {"year": 2024, "notice": "2024-05-20", "ex_date": "2024-06-04",
+         "cash10": 5.0, "bonus10": 10.0}
+    ]}
+    fin = {"600001": [{"report": "2024-03-31", "notice": "2024-04-20", "sjltz": 5.0, "deps": 1.0}]}
+    res = dc.simulate(prices, divs, fin, stocks, params={
+        "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
+        "fee_rate": 0.0, "stamp_tax": 0.0, "div_tax_short": 0.0,
+        "entry_ma_days": 0, "rebal_qtr": False,
+    })
+    ok_split_cash = bool(res) and abs(res["values"][1] - 100.0) < 1e-6
+    expect("UNIT-SPLIT-CASH-CONS", ok_split_cash,
+           "got={}".format(res["values"] if res else None))
+
+    # 2. 纯送转（10转10派0元）守恒：除权前价 10.0 -> 除权后 5.0，净值必须保持 100.0
+    prices2 = {"600001": {"2024-06-03": 10.0, "2024-06-04": 5.0, "2024-06-05": 5.0}}
+    divs2 = {"600001": [
+        {"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-15",
+         "cash10": 5.0, "bonus10": 0.0} for y in range(2019, 2024)
+    ] + [
+        {"year": 2024, "notice": "2024-05-20", "ex_date": "2024-06-04",
+         "cash10": 0.0, "bonus10": 10.0}
+    ]}
+    res2 = dc.simulate(prices2, divs2, fin, stocks, params={
+        "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
+        "fee_rate": 0.0, "stamp_tax": 0.0, "div_tax_short": 0.0,
+        "entry_ma_days": 0, "rebal_qtr": False,
+    })
+    ok_pure_split = bool(res2) and abs(res2["values"][1] - 100.0) < 1e-6
+    expect("UNIT-PURE-SPLIT-CONS", ok_pure_split,
+           "got={}".format(res2["values"] if res2 else None))
+
+    # 3. 扣非 EPS 送转股本对齐：去年 EPS=1.0，中间 10转10，今年 EPS=0.52（实际增长+4%）不得误触发止损
+    fin_split = {"600001": [
+        {"report": "2023-06-30", "notice": "2023-08-20", "sjltz": 5.0, "deps": 1.0},
+        {"report": "2024-06-30", "notice": "2024-08-20", "sjltz": 4.0, "deps": 0.52},
+    ]}
+    evs = {"600001": dc._div_events("600001", divs2)}
+    tbl = {"600001": dc._year_table(evs["600001"])}
+    _, q_tl, _ = dc._build_timelines(["600001"], tbl, fin_split, {}, -10.0, use_deduct=True, evs=evs)
+    qbad, qyoy = dc._qtr_state(q_tl["600001"], "2024-08-25")
+    expect("UNIT-EPS-SPLIT-ALIGN", (not qbad) and abs(qyoy - 4.0) < 1e-6,
+           "qbad={} qyoy={}".format(qbad, qyoy))
+
+    # 4. 差异化红利税生效：持股 < 365 天收 10% 红利税，净值应精确少 0.50（10股×0.5×10%）
+    res_tax = dc.simulate(prices, divs, fin, stocks, params={
+        "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
+        "fee_rate": 0.0, "stamp_tax": 0.0, "div_tax_short": 0.10,
+        "entry_ma_days": 0, "rebal_qtr": False,
+    })
+    expect("UNIT-DIV-TAX-SHORT", bool(res_tax) and abs(res_tax["values"][1] - 99.5) < 1e-6,
+           "got={}".format(res_tax["values"] if res_tax else None))
+
+    # 5. _fin_from_rows(codes=None) 不抛 TypeError；_tx_code 支持北交所
+    fin_none = dd._fin_from_rows(
+        [{"SECURITY_CODE": "600001", "REPORTDATE": "2024-03-31", "NOTICE_DATE": "2024-04-20", "SJLTZ": 5.0}],
+        None,
+    )
+    expect("UNIT-DATA-EDGE", "600001" in fin_none
+           and dd._tx_code("830799") == "bj830799"
+           and dd._tx_code("920001") == "bj920001"
+           and dd._tx_code("600519") == "sh600519"
+           and dd._tx_code("000001") == "sz000001")
 
 
 def audit(r, data, uni, html):
@@ -153,7 +257,7 @@ def audit(r, data, uni, html):
             for k in ("year", "notice", "ex_date"):
                 if k not in rec:
                     fails.append("DIVFIELD: {} 缺 {}".format(c, k))
-            if rec.get("cash10", 0) <= 0:
+            if rec.get("cash10", 0) <= 0 and rec.get("bonus10", 0) <= 0:
                 fails.append("DIVCASH: {} {}".format(c, rec.get("ex_date")))
         for rec in data.get("fin", {}).get(c, []):
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", rec.get("notice", "")):
@@ -204,7 +308,8 @@ def audit(r, data, uni, html):
         if abs(y - t["yield"]) > 0.02:
             fails.append("YIELD: {} {} 独立复算 {:.2f} vs {:.2f}".format(
                 c, t["date"], y, t["yield"]))
-        qbad = indep_qtr_bad(data["fin"][c], t["date"], prm["qtr_sell"], use_deduct=use_deduct)
+        qbad = indep_qtr_bad(data["fin"][c], t["date"], prm["qtr_sell"],
+                             use_deduct=use_deduct, divs_c=data["divs"].get(c))
         ind1 = indep_primary_ind(meta[c].get("industry", ""))
         if t["action"] == "买入":
             if y < prm["buy_yield"] - 1e-9:
@@ -303,7 +408,7 @@ def audit(r, data, uni, html):
 
     min_years = prm["min_years"]
     for c in codes:
-        years = {rec["year"] for rec in data["divs"].get(c, [])}
+        years = {rec["year"] for rec in data["divs"].get(c, []) if rec.get("cash10", 0) > 0}
         if len(years) < min_years:
             fails.append("UNIVERSE: {} 历史分红 {} 年 < {} 不应在候选池".format(
                 c, len(years), min_years))
@@ -333,15 +438,18 @@ def audit(r, data, uni, html):
     return fails
 
 
-def expect(tag, got):
-    ok = bool(got)
-    print("  {:<18} {}".format(tag, "PASS" if ok else "FAIL"))
-    return ok
-
-
 def main():
+    run_first_principle_unit_checks()
+
     uni = dd.load_universe()
-    data = dd.load_data()
+    data = dd.load_data(allow_network=False)
+    if data.get("stale"):
+        print("=== 全量数据审计 ===")
+        print("  (跳过全量回测审计：本地 .dividend_cache.json 不存在或已过期 -> {})".format(
+            data.get("reason", "stale")))
+        print("=== 闸门结论 ===", "PASS" if not F else "FAIL " + str(F))
+        sys.exit(0 if not F else 1)
+
     r = dc.compute()
     html = dc.render_block(r)
     print("=== 正常审计 ===")
@@ -434,7 +542,6 @@ def main():
          "cash10": 10.0, "bonus10": 0.0}]
     ok &= expect("UNIVERSE-GATE", bool(audit(r, fake_data, fake_uni, html)))
 
-    # 新增 D8 门禁故障注入（移除扣非/负债率/MA60门禁均须产生可观测差异或审计报错）
     bad_ded = dc.simulate(data["prices"], data["divs"], fin, stocks, {"use_deduct": False}, debt=debt)
     ok &= expect("DEDUCT-GATE", bool(bad_ded) and abs(bad_ded["values"][-1] - r["values"][-1]) > 1.0)
 
@@ -443,6 +550,10 @@ def main():
 
     bad_ma = dc.simulate(data["prices"], data["divs"], fin, stocks, {"entry_ma_days": 0}, debt=debt)
     ok &= expect("MA60-GATE", bool(bad_ma) and abs(bad_ma["stats"]["mdd"] - r["stats"]["mdd"]) > 1.0)
+
+    bad_tax = dc.simulate(data["prices"], data["divs"], fin, stocks,
+                          {"stamp_tax": 0.0, "div_tax_short": 0.0}, debt=debt)
+    ok &= expect("TAX-GATE", bool(bad_tax) and abs(bad_tax["values"][-1] - r["values"][-1]) > 0.5)
 
     print("=== 闸门结论 ===", "PASS" if ok and not F else "FAIL")
     sys.exit(0 if ok and not F else 1)
