@@ -305,6 +305,11 @@ def _compute_uncached():
         "base": base, "high": HIGH, "recover": latest_recover,
         "recover_mode": "expanding_p70", "exec_mode": "next_day_close",
         "iv_end": iv_end, "iv_stale": iv_stale,
+        "latest_state": {
+            "state": dict(state),
+            "pending_target": [round(x * 100.0, 2) for x in pending_target] if pending_target else None,
+            "is_month_end": (len(dates) - 1) in month_ends,
+        },
         "mom_days": MOM_DAYS, "review": "month_end",
         "cooldown_days": COOLDOWN_DAYS, "cooldown_scope": "class",
         "classes": [{"name": c, "codes": CLASS_LEGS[c], "sig": CLASS_SIG[c],
