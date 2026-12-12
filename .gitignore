@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .*_cache.json
+.page_cache/
 .mem_report.html
 snapshot*.json
 *.log

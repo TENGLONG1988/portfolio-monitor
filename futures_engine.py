@@ -169,8 +169,16 @@ def close_map(fut_or_bars):
     return out
 
 
-def fetch_product(prefix, cached_fut=None, cached_spot=None, full=False, today=None, max_workers=6):
-    """抓取并增量刷新单品种全部真实月合约与现货指数。
+def _is_plausible_future_contract(y, m, today):
+    """中金所股指期货仅挂牌当月、下月及随后两个季月（3/6/9/12），跳过不可能挂牌的未来非季月以省去无效请求。"""
+    ym_diff = (y - today.year) * 12 + (m - today.month)
+    if ym_diff <= 2:
+        return True
+    return m in (3, 6, 9, 12)
+
+
+def fetch_product(prefix, cached_fut=None, cached_spot=None, full=False, today=None, max_workers=10):
+    """抓取并增量刷新单品种全部真实月合约与现货指数（合约与现货并发抓取）。
 
     保鲜规则：
     - 已过期且到期日早于 today - ACTIVE_GRACE_DAYS 的合约沿用缓存，不重复抓；
@@ -189,19 +197,22 @@ def fetch_product(prefix, cached_fut=None, cached_spot=None, full=False, today=N
     to_fetch = []
     for code, y, m in all_contracts:
         exp = third_friday(y, m)
+        if exp > today and not _is_plausible_future_contract(y, m, today):
+            continue
         if code not in fut or exp >= grace_cutoff:
             to_fetch.append(code)
 
-    if to_fetch:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(to_fetch))) as ex:
-            fetched = list(ex.map(lambda c: fetch_contract(c, full=full), to_fetch))
-        for code, val in zip(to_fetch, fetched):
+    workers = min(max(max_workers, 2), len(to_fetch) + 1)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        spot_f = ex.submit(fetch_index, spec["index"])
+        fut_fs = [(c, ex.submit(fetch_contract, c, full)) for c in to_fetch]
+        for code, f_obj in fut_fs:
+            val = f_obj.result()
             if val:
                 fut[code] = val
-
-    got_spot = fetch_index(spec["index"])
-    if got_spot:
-        spot.update(got_spot)
+        got_spot = spot_f.result()
+        if got_spot:
+            spot.update(got_spot)
 
     if not fut or not spot:
         return None

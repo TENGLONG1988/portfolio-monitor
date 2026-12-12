@@ -14,6 +14,7 @@
 - 严格 HTTP 语义：仅 200 HTML 带 60s 缓存，503 错误页与 JSON 探针一律 Cache-Control: no-store。
 """
 import gzip
+import hashlib
 import html as _html
 import json
 import os
@@ -32,7 +33,7 @@ import newgen_core
 import ops_center
 import permanent_core
 import roll_futures_core
-from cache_io import TTLCache
+from cache_io import TTLCache, atomic_write_bytes, atomic_write_json, read_json
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 _SNAP_PATH = os.path.join(BASE, "snapshot.json")
@@ -410,6 +411,7 @@ text-decoration:none;padding:15px 13px;transition:color .18s var(--ease);font-we
 @media(max-width:960px){.pnav{display:flex;width:100%;order:3;border-top:1px solid var(--line);overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
 .pnav::-webkit-scrollbar{display:none}.pnav a{flex:0 0 auto;padding:11px 12px;font-size:var(--text-sm)}.pnav a.on::after{left:10px;right:10px}}
 </style>
+<script>(function(){if(!window.fetch)return;var seen={},cur=location.pathname||'/';function pre(u){if(!u||u===cur||seen[u])return;seen[u]=1;try{fetch(u,{credentials:'same-origin',priority:'low'}).catch(function(){});}catch(e){}}var links=document.querySelectorAll('.pnav a[href]');Array.prototype.forEach.call(links,function(a){var u=a.getAttribute('href');a.addEventListener('pointerenter',function(){pre(u);},{once:true,passive:true});a.addEventListener('touchstart',function(){pre(u);},{once:true,passive:true});});var idle=window.requestIdleCallback||function(cb){return setTimeout(cb,900);};idle(function(){var i=0;(function step(){if(i>=links.length)return;pre(links[i++].getAttribute('href'));setTimeout(step,260);})();});})();</script>
 """
 
 
@@ -454,28 +456,37 @@ def _safe_call(fn):
         return None
 
 
-def _collect_ops(results, mgr):
-    """并发汇总全站各监控模块的操作指令（单模块异常降级，绝不阻塞首页）。"""
+def _collect_ops(results, mgr, cached_only=False):
+    """并发汇总全站各监控模块的操作指令（单模块异常降级；cached_only 供冷启动极速首屏）。"""
     def _load_div():
         import dividend_core as dv
-        return dv.compute()
+        return dv._CACHE.peek() if cached_only else dv.compute()
 
     def _load_ubd():
         import usd_bond_duration_core as ubd
         return ubd.compute()
 
-    tasks = {
-        "rf": roll_futures_core.compute,
-        "perm": permanent_core.compute,
-        "iv": iv_momentum_core.compute,
-        "div": _load_div,
-        "ubd": _load_ubd,
-    }
-    res = {}
-    with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
-        futs = {k: ex.submit(_safe_call, fn) for k, fn in tasks.items()}
-        for k, fut in futs.items():
-            res[k] = fut.result()
+    if cached_only:
+        res = {
+            "rf": roll_futures_core._CACHE.peek(),
+            "perm": permanent_core._CACHE.peek(),
+            "iv": iv_momentum_core._CACHE.peek() if hasattr(iv_momentum_core, "_CACHE") else None,
+            "div": _safe_call(_load_div),
+            "ubd": _safe_call(_load_ubd),
+        }
+    else:
+        tasks = {
+            "rf": roll_futures_core.compute,
+            "perm": permanent_core.compute,
+            "iv": iv_momentum_core.compute,
+            "div": _load_div,
+            "ubd": _load_ubd,
+        }
+        res = {}
+        with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+            futs = {k: ex.submit(_safe_call, fn) for k, fn in tasks.items()}
+            for k, fut in futs.items():
+                res[k] = fut.result()
     return ops_center.build_ops(
         results=results, threshold=THRESHOLD, mgr=mgr,
         rf=res["rf"], perm=res["perm"], iv_series=res["iv"],
@@ -525,22 +536,99 @@ def render_html(results, store, mgr=None, active="/", stale=None, ng=None, ops=N
 
 _PAGE_TTL = 300
 _PAGE_CACHES = {p: TTLCache(ttl=_PAGE_TTL) for p in _PAGE_NAMES}
+_PAGE_CACHE_DIR = os.path.join(BASE, ".page_cache")
+_PAGE_SLUGS = {
+    "/": "index",
+    "/permanent": "permanent",
+    "/usd-bond": "usd-bond",
+    "/basis": "basis",
+    "/dual": "dual",
+    "/dividend": "dividend",
+}
 
 
-def _render_page_bytes(path):
-    """现算指定页面并返回 (raw_utf8_bytes, pre_gz_bytes)；失败直接抛异常，不缓存。"""
-    if path == "/":
-        results, store, stale = compute_once()
+def _make_etag(raw):
+    return 'W/"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+
+
+def _persist_page(path, raw, gz, etag):
+    """原子持久化预压缩页面快照到磁盘，让容器重启冷启动首字节 < 5ms。"""
+    slug = _PAGE_SLUGS.get(path)
+    if not slug:
+        return
+    base = os.path.join(_PAGE_CACHE_DIR, slug)
+    atomic_write_bytes(base + ".html", raw)
+    if gz is not None:
+        atomic_write_bytes(base + ".html.gz", gz)
+    atomic_write_json(base + ".meta.json", {"etag": etag, "ts": time.time(), "size": len(raw)})
+
+
+def _preload_disk_pages():
+    """启动时预加载磁盘页面快照到内存（ts=0 以便首次访问瞬时返回并触发后台保鲜）。"""
+    loaded = 0
+    for path, slug in _PAGE_SLUGS.items():
+        base = os.path.join(_PAGE_CACHE_DIR, slug)
+        meta = read_json(base + ".meta.json")
+        if not isinstance(meta, dict):
+            continue
+        try:
+            with open(base + ".html", "rb") as f:
+                raw = f.read()
+            if not raw:
+                continue
+            gz = None
+            gz_path = base + ".html.gz"
+            if os.path.exists(gz_path):
+                with open(gz_path, "rb") as f:
+                    gz = f.read()
+            etag = meta.get("etag") or _make_etag(raw)
+            _PAGE_CACHES[path].seed((raw, gz, etag), ts=0.0)
+            loaded += 1
+        except Exception:
+            continue
+    return loaded
+
+
+def _mgr_snapshot(cached_only=False):
+    if cached_only:
+        mres = manager_watch._CACHE.get("result")
+        if mres is None:
+            return None
+    else:
         mres = manager_watch.check_all()
-        msum = manager_watch.summary(mres)
-        mgr = {
-            "total": msum["total"], "normal": msum["normal"],
-            "changed_detail": msum["changed_detail"], "failed": msum["failed"],
-            "details": mres,
-            "baseline_as_of": manager_watch._load_meta().get("as_of", ""),
-        }
-        ops = _collect_ops(results, mgr)
-        ng = newgen_core.compute()
+    msum = manager_watch.summary(mres)
+    return {
+        "total": msum["total"], "normal": msum["normal"],
+        "changed_detail": msum["changed_detail"], "failed": msum["failed"],
+        "details": mres,
+        "baseline_as_of": manager_watch._load_meta().get("as_of", ""),
+    }
+
+
+def _render_page_bytes(path, fast_boot=False):
+    """现算指定页面并返回 (raw_utf8_bytes, pre_gz_bytes, etag)；失败直接抛异常，不缓存。"""
+    if path == "/":
+        if SNAP is not None:
+            if fast_boot:
+                results, store, stale = compute_once()
+                mgr = _mgr_snapshot(cached_only=True)
+                ops = _collect_ops(results, mgr, cached_only=True)
+                ng = newgen_core._CACHE.peek() if hasattr(newgen_core, "_CACHE") else None
+            else:
+                with ThreadPoolExecutor(max_workers=3) as ex:
+                    f_combo = ex.submit(compute_once)
+                    f_mgr = ex.submit(_safe_call, _mgr_snapshot)
+                    f_ng = ex.submit(_safe_call, newgen_core.compute)
+                    results, store, stale = f_combo.result()
+                    mgr = f_mgr.result()
+                    ng = f_ng.result()
+                ops = _collect_ops(results, mgr, cached_only=False)
+        else:
+            results, store, stale = [], {"combos": {}, "updated_at": ""}, []
+            mgr = _mgr_snapshot(cached_only=fast_boot)
+            ops = _collect_ops(results, mgr, cached_only=fast_boot)
+            ng = (newgen_core._CACHE.peek() if (fast_boot and hasattr(newgen_core, "_CACHE"))
+                  else _safe_call(newgen_core.compute))
         html = render_html(results, store, mgr=mgr, active="/", stale=stale, ng=ng, ops=ops)
     elif path == "/permanent":
         perm = permanent_core.compute()
@@ -597,17 +685,30 @@ def _render_page_bytes(path):
         raise RuntimeError("未知页面: " + path)
     raw = html.encode("utf-8")
     gz = gzip.compress(raw, compresslevel=6) if len(raw) > 1024 else None
-    return raw, gz
+    etag = _make_etag(raw)
+    if not fast_boot:
+        _persist_page(path, raw, gz, etag)
+    return raw, gz, etag
 
 
 def get_page_cached(path, force=False):
-    """Singleflight 页面缓存（含预压缩 gzip 字节），异常不写入缓存。"""
-    return _PAGE_CACHES[path].get_or_compute(lambda: _render_page_bytes(path), force=force)
+    """无锁阻塞 SWR 页面缓存（含预压缩 gzip 字节与 ETag），异常保留旧值不中断服务。"""
+    cache = _PAGE_CACHES[path]
+    if force:
+        return cache.refresh(lambda: _render_page_bytes(path, fast_boot=False))
+    if path == "/" and cache.peek() is None:
+        # 纯空冷启动首屏：先在秒级返回组合监控首屏，同时异步补全全站操作指令与新生代回测
+        res = cache.get_or_compute(lambda: _render_page_bytes("/", fast_boot=True), force=False)
+        cache.trigger_refresh(lambda: _render_page_bytes("/", fast_boot=False))
+        return res
+    return cache.get_swr(lambda: _render_page_bytes(path, fast_boot=False))
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        path = self.path.split("?", 1)[0] or "/"
         if path == "/healthz":
             self._send(200, "application/json; charset=utf-8",
                        json.dumps({"ok": True, "as_of": SNAP["as_of"] if SNAP else None,
@@ -692,7 +793,7 @@ class Handler(BaseHTTPRequestHandler):
                            "holdings": len(d["holdings"]),
                        }, ensure_ascii=False).encode("utf-8"))
             return
-        if path == "/index.html":
+        if path in ("/index.html", "/home"):
             path = "/"
         if path == "/newgen":
             self.send_response(302)
@@ -705,15 +806,28 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "text/plain; charset=utf-8", b"not found")
             return
         try:
-            raw, gz = get_page_cached(path)
-            self._send(200, "text/html; charset=utf-8", raw, pre_gz=gz)
+            item = get_page_cached(path)
+            raw, gz = item[0], item[1]
+            etag = item[2] if len(item) > 2 else None
+            self._send(200, "text/html; charset=utf-8", raw, pre_gz=gz, etag=etag)
         except Exception as e:
             body = ("<!DOCTYPE html><meta charset='utf-8'><title>大龙的基金组合监控</title>"
                     "<h2>数据暂时不可用</h2><p>现算失败，未展示可能过期或错误的数据。</p>"
                     "<pre>{}</pre>").format(_esc(e))
             self._send(503, "text/html; charset=utf-8", body.encode("utf-8"))
 
-    def _send(self, code, ctype, body, pre_gz=None):
+    def _send(self, code, ctype, body, pre_gz=None, etag=None):
+        is_html_ok = (code == 200 and ctype.startswith("text/html"))
+        cc = "public, max-age=60" if is_html_ok else "no-store"
+        if is_html_ok and etag:
+            inm = self.headers.get("If-None-Match", "").strip()
+            if inm == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cc)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         accepts_gzip = ("gzip" in self.headers.get("Accept-Encoding", "").lower()
                         and ctype.startswith(("text/", "application/json")))
         gzipped = accepts_gzip and (pre_gz is not None or len(body) > 1024)
@@ -722,11 +836,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if is_html_ok and etag:
+            self.send_header("ETag", etag)
         if gzipped:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         # 仅 200 HTML 允许浏览器短缓存；503 错误页、404 与 JSON 探针一律 no-store
-        cc = "public, max-age=60" if (code == 200 and ctype.startswith("text/html")) else "no-store"
         self.send_header("Cache-Control", cc)
         self.end_headers()
         self.wfile.write(body)
@@ -736,32 +851,52 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _warmup_all():
-    """后台预热与定时保鲜全部 6 个页面，让切页与首屏命中内存预压缩缓存。"""
-    time.sleep(0.5)
-    order = ("/usd-bond", "/dividend", "/permanent", "/dual", "/basis", "/")
+    """后台无阻塞预热与定时保鲜全部 6 个页面：首页组合监控优先，慢模块不阻塞快页。"""
+    fast_pages = ("/usd-bond", "/basis", "/dual", "/permanent")
 
-    def warm_one(p, force=False):
+    def warm_one(p):
         try:
-            get_page_cached(p, force=force)
+            get_page_cached(p, force=True)
+            return True
         except Exception as exc:
             print("warmup {} failed: {}".format(p, exc), flush=True)
+            return False
 
     first_round = True
     while True:
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            list(ex.map(lambda p: warm_one(p, force=not first_round), order))
+        # 1. 独立后台线程预热 /dividend（若无磁盘缓存耗时较长，绝不阻塞其余 5 页）
+        div_f = None
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            div_f = ex.submit(warm_one, "/dividend")
+            list(ex.map(warm_one, fast_pages))
+            # 2. 4 个快页就绪后立即刷新首页 `/`（组合监控优先就绪）
+            if _PAGE_CACHES["/"].peek() is None:
+                try:
+                    get_page_cached("/", force=False)
+                except Exception:
+                    pass
+            # 3. 待 /dividend 完成后再做一次全量首页保鲜，纳入股息率操作指令
+            div_f.result()
+        warm_one("/")
         print("warmup pages done (round={})".format("init" if first_round else "refresh"),
               flush=True)
         first_round = False
         time.sleep(240)
 
 
+class _FastHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+    allow_reuse_address = True
+
+
 def main():
     port = int(os.environ.get("PORT", "3000"))
-    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    loaded = _preload_disk_pages()
+    srv = _FastHTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=_warmup_all, name="warmup-pages", daemon=True).start()
-    print("serving on 0.0.0.0:{} as_of={} combos={}".format(
-        port, SNAP["as_of"] if SNAP else "none", len(COMBO_NAMES)), flush=True)
+    print("serving on 0.0.0.0:{} as_of={} combos={} disk_pages={}".format(
+        port, SNAP["as_of"] if SNAP else "none", len(COMBO_NAMES), loaded), flush=True)
     srv.serve_forever()
 
 

@@ -58,32 +58,47 @@ def _fetch_page(code, p, s, e, retries=3):
         return None
 
 
+def _extract_rows(data, seg):
+    rows = (data.get("Data") or {}).get("LSJZList") or []
+    for x in rows:
+        raw_v = x.get("LJJZ") or x.get("DWJZ")
+        if x.get("FSRQ") and raw_v:
+            try:
+                seg[x["FSRQ"]] = float(raw_v)
+            except (TypeError, ValueError):
+                continue
+    return len(rows)
+
+
 def _fetch_range(code, s, e):
-    """抓指定日期区间累计净值 [s, e]。返回 {date: nav}；None 表示该段不完整。"""
+    """抓指定日期区间累计净值 [s, e]（首页获总条数后并发翻页）。返回 {date: nav}；None 表示该段不完整。"""
     first = _fetch_page(code, 1, s, e)
     if first is None:
         return None
     total = int(first.get("TotalCount") or 0)
     seg = {}
-    p = 1
-    while True:
-        data = first if p == 1 else _fetch_page(code, p, s, e)
-        if data is None:
+    n1 = _extract_rows(first, seg)
+    if not n1 or (total and len(seg) >= total):
+        if total and len(seg) < total * 0.99:
             return None
-        rows = (data.get("Data") or {}).get("LSJZList") or []
-        if not rows:
-            break
-        for x in rows:
-            raw_v = x.get("LJJZ") or x.get("DWJZ")
-            if x.get("FSRQ") and raw_v:
-                try:
-                    seg[x["FSRQ"]] = float(raw_v)
-                except (TypeError, ValueError):
-                    continue
-        if total and len(seg) >= total:
-            break
-        p += 1
-        time.sleep(0.02)
+        return seg
+    if total > n1:
+        pages = list(range(2, (total + n1 - 1) // n1 + 1))
+        with ThreadPoolExecutor(max_workers=min(4, len(pages))) as ex:
+            results = list(ex.map(lambda pg: _fetch_page(code, pg, s, e), pages))
+        for data in results:
+            if data is None:
+                return None
+            _extract_rows(data, seg)
+    else:
+        p = 2
+        while True:
+            data = _fetch_page(code, p, s, e)
+            if data is None:
+                return None
+            if not _extract_rows(data, seg):
+                break
+            p += 1
     if total and len(seg) < total * 0.99:
         return None
     return seg
@@ -95,18 +110,21 @@ def _fetch_seg(code, year):
 
 
 def _fetch_one(code):
-    """抓单只全部历史累计净值 -> {date: nav}。"""
-    out = {}
+    """抓单只全部历史累计净值 -> {date: nav}（按自然年并发加速冷启动）。"""
     this_year = time.localtime().tm_year
-    for year in range(2010, this_year + 1):
-        seg = None
+    years = list(range(2010, this_year + 1))
+
+    def _one_year(year):
         for _ in range(3):
             seg = _fetch_seg(code, year)
             if seg is not None:
-                break
-        if seg is None:
-            raise RuntimeError("{} {} 年数据抓取失败".format(code, year))
-        out.update(seg)
+                return seg
+        raise RuntimeError("{} {} 年数据抓取失败".format(code, year))
+
+    out = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(years))) as ex:
+        for seg in ex.map(_one_year, years):
+            out.update(seg)
     return out
 
 
