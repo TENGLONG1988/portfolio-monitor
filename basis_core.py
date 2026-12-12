@@ -1025,9 +1025,9 @@ def render_structure_block(st):
         '<div class="st-kpi"><span>当月−下季年化均值</span><b>{aq:+.2f}%</b><small>剔除换月窗口 {rd} 天</small></div>'
         '</div>'
         '{chart}'
-        '<div class="st-note"><b>口径说明：</b>原始贴水取同一季月合约基差除以该季月剩余天数（无季月时同合约退回近月，杜绝跨合约错配）；'
-        '风险中性贴水 = 原始年化贴水 − (q−r)，q={q:.1f}%（中证500 股息率<b>假设值</b>）、r={r:.1f}%（无风险利率假设）。'
-        '跨期年化按<b>两合约期限差（远月到期 − 近月到期）</b>折算；换月窗口 = 当月到期前 {rw} 天（共 {rd} 天），已从均值样本剔除；黄底为 5–7 月分红集中期。</div>'
+        '<div class="st-note"><b>口径说明：</b>原始贴水取同一季月合约基差年化（无季月时退回近月，不跨合约混算）；'
+        '风险中性贴水 = 原始年化贴水 − (q−r)，其中股息率假设 q={q:.1f}%、无风险利率假设 r={r:.1f}%。'
+        '跨期年化按远近月到期天数差折算；均值已剔除到期前 {rw} 天换月窗口（共 {rd} 天）；黄底为 5–7 月分红季。</div>'
         '</section>'
     ).format(
         rw_badge=rw_badge, far_cls=" is-far" if is_far else "",
@@ -1094,8 +1094,8 @@ def render_basis_block(st):
         '<div class="bs-kpi"><span>当月展期次数</span><b>{nr} 次</b><small>点击圆点看跨期价差</small></div>'
         '</div>'
         '{chart}'
-        '<div class="bs-note"><b>口径说明：</b>基差 = 现货 − 当月期货（正值为贴水、负值为升水）；年化贴水 = 基差 / 现货 × 365 / 剩余到期天数，'
-        '交割日当天（剩余 0 天）不强行折算伪年化。圆点标记当月合约到期换月，期货全部使用真实月合约，不用连续主力壳。</div>'
+        '<div class="bs-note"><b>口径说明：</b>基差 = 现货 − 当月期货（正为贴水、负为升水）；年化贴水 = 基差 / 现货 × 365 / 剩余天数（交割日不折算）。'
+        '圆点为真实月合约到期换月，不使用连续主力合约。</div>'
         '</section>'
     ).format(
         code=last_r["code"], sp=last_r["spot"], fp=last_r["fut"],
