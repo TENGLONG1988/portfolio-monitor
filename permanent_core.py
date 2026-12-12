@@ -587,26 +587,26 @@ def render_block(series, iv_series=None):
             for c in iv_series["classes"])
         iv_rule_html = (
             '<div class="pf-rule">'
-            '<b>IV + 月动量双因子调仓（原文对齐 + 境内久期适配）</b>'
+            '<b>IV + 月动量双因子调仓（极值一步降权 + 境内久期适配）</b>'
             '<div>依据思哲与创富《重磅，全天候要进化了....》（2026-07-02）方案：'
-            '日频实时监测隐含波动率（美股 VIX / 黄金 GVZ / 长债 MOVE）叠加 {md} 交易日月动量。'
-            '考虑境内缺乏 20 年美长债指数基金，实际长债腿采用 501300（有效久期代理约 {bd:.0f} 年），'
-            '基准权重已补偿提至 30%（美股 25% / 黄金 25% / 短债现金 20%）。</div>'
-            '<div><b>日频判定 · 次日执行</b>：严格取 &lt; d 的前一日美盘收盘 IV（跨时区无前视）。'
-            '<b>降权</b>：IV &gt; 扩展窗口 90 分位（当前 VIX&gt;{vh:.1f} / GVZ&gt;{gh:.1f} / MOVE&gt;{mh:.1f}）'
-            '且月动量 &lt; 0 → 启动<b>基准锚定波动率反比加权</b>（MOVE 按有效久期折算年化价格波动率，'
-            '波动越高降权越深，释放权重按美股最高优先级倾斜分配给健康资产）；'
+            '日频监测隐含波动率（美股 VIX / 黄金 GVZ / 长债 MOVE）叠加 {md} 交易日月动量。'
+            '考虑境内缺乏 20 年美长债指数基金，长债腿采用 501300（有效久期代理约 {bd:.0f} 年），'
+            '基准权重补偿提至 30%（美股 25% / 黄金 25% / 短债现金 20%）。</div>'
+            '<div><b>极值一步降权 · 绝不分档折腾</b>：严格取 &lt; d 的前一日美盘收盘 IV（跨时区无前视）。'
+            '<b>降权</b>：仅当 IV &gt; 扩展窗口 90 分位（当前 VIX&gt;{vh:.1f} / GVZ&gt;{gh:.1f} / MOVE&gt;{mh:.1f}）'
+            '且月动量 &lt; 0 时，一次性降至固定极值目标（美股 20% / 黄金 12.5% / 长债 18%），'
+            '释放权重按美股最高优先级分配给健康资产，之后锁仓不再随波动率起伏二次调仓；'
             '<b>恢复</b>：IV &lt; 扩展窗口 70 分位（当前 VIX&lt;{vl:.1f} / GVZ&lt;{gl:.1f} / MOVE&lt;{ml:.1f}）'
-            '且月动量 &gt; 0 → 回归基准。四档上下限：{cls_txt}。</div>'
-            '<div><b>防抖与执行</b>：仅在状态切换日（降权/恢复）次日收盘换仓，取消 200 天硬冷静期，'
-            '依托 90/70 分位 20pp 迟滞带与动量变号自然过滤噪音。</div>'
+            '且月动量 &gt; 0 → 一次性回归基准。四档上下限：{cls_txt}。</div>'
+            '<div><b>低频防抖与执行</b>：仅状态切换日次日收盘换仓，单类资产叠加 {cd} 交易日短防抖冷却期与'
+            ' 90/70 分位 20pp 迟滞带，避免极端震荡市反复打脸。</div>'
             '<div>IV 数据源：CBOE 官方 VIX/GVZ、ICE BofA MOVE（截至 {iv_end}{stale_note}）；'
-            '90 / 70 / 50 分位均由截至当期的扩展窗口历史实时派生（零前视），美股双 ETF 先按首日归一化合成动量。</div>'
+            '90 / 70 分位均由截至当期的扩展窗口历史实时派生（零前视），美股双 ETF 先按首日归一化合成动量。</div>'
             '</div>'
         ).format(vh=hi["vix"], gh=hi["gvz"], mh=hi["move"],
                  vl=rc["vix"], gl=rc["gvz"], ml=rc["move"],
-                 md=iv_series["mom_days"], cls_txt=cls_txt,
-                 bd=iv_series.get("bond_eff_duration", 8.0),
+                 md=iv_series["mom_days"], cd=iv_series.get("cooldown_days", 20),
+                 cls_txt=cls_txt, bd=iv_series.get("bond_eff_duration", 8.0),
                  iv_end=iv_series.get("iv_end", ""),
                  stale_note=" · 快照已滞后，请更新" if iv_series.get("iv_stale") else "")
 
