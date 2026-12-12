@@ -204,14 +204,24 @@ def _compute_uncached():
                                "target": weights[worst] * 100.0, "snap": snap})
                 sh = _shares_at(d, v)
         base = raw[0]
-        return [v / base * 100.0 for v in raw], events
+        last_state = {
+            "date": dates[-1], "dev": round(dev_disp, 2),
+            "unit": "%" if mode == "rel" else "pp",
+            "worst_leg": LEGS[worst]["name"],
+            "worst_weight": round(cur_w[worst] * 100.0, 2),
+            "worst_target": round(weights[worst] * 100.0, 2),
+            "weights": [{"code": codes[k], "name": LEGS[k]["name"],
+                         "w": round(cur_w[k] * 100.0, 2),
+                         "t": round(weights[k] * 100.0, 2)} for k in range(len(codes))],
+        }
+        return [v / base * 100.0 for v in raw], events, last_state
 
-    values_bh, _ = _replay("combo", float("inf"))
+    values_bh, _, _ = _replay("combo", float("inf"))
     runs = {}
     for cfg in REBAL_BANDS:
-        vals, ev = _replay(cfg["mode"], cfg["band"])
+        vals, ev, lst = _replay(cfg["mode"], cfg["band"])
         runs[cfg["key"]] = dict(nav_stats(vals, dates, rf=RF), values=vals, events=ev,
-                                band=cfg["band"], label=cfg["label"])
+                                band=cfg["band"], label=cfg["label"], latest=lst)
     st_bh = nav_stats(values_bh, dates, rf=RF)
     st_main = runs["native"]
     all_events = []
@@ -577,29 +587,26 @@ def render_block(series, iv_series=None):
             for c in iv_series["classes"])
         iv_rule_html = (
             '<div class="pf-rule">'
-            '<b>IV + 月动量双因子调仓（新增曲线）</b>'
-            '<div>依据思哲与创富《重磅，全天候要进化了....》（2026-07-02）的改进方案：'
-            '以隐含波动率（美股 VIX / 黄金 GVZ / 长债 MOVE）叠加月动量做动态调仓，'
-            '不用主观判断。按原文四类资产判定：美股（标普+纳指合并）、黄金、20年美债、短债现金；'
-            '短债现金无对应波动率信号，保持基准权重。</div>'
-            '<div><b>月末检视</b>：每月最后一个交易日判定，次日执行（波动率虽实时监测，'
-            '但原文以「月动量」为调仓信号，不逐日追踪）。<b>降权</b>：IV &gt; 90 分位'
-            '（VIX&gt;{vh:.1f} / GVZ&gt;{gh:.1f} / MOVE&gt;{mh:.1f}）且近 {md} 交易日收益为负 '
-            '→ 该资产压向基准一半；<b>恢复</b>：IV &lt; 70 分位'
-            '（VIX&lt;{vl:.1f} / GVZ&lt;{gl:.1f} / MOVE&lt;{ml:.1f}）且月动量为正 → 回到基准。'
-            '权重受原文四档上下限约束：{cls_txt}。</div>'
-            '<div><b>冷静期</b>：同一类资产相邻两次「降权」至少间隔 {cd} 天；'
-            '一次完整调仓 = 降权（应对）+ 其后恢复（复位）两次动作，'
-            '恢复不受冷静期限制，作为同一对的收尾。四类资产各自计算，互不占用额度。</div>'
-            '<div>IV 数据源：CBOE 官方 VIX/GVZ、ICE BofA MOVE（thetrading.tools 全量日线，'
-            '截至 {iv_end}{stale_note}）；严格取早于判定日的前一交易日美盘收盘 IV（跨时区无前视），'
-            '70 分位恢复阈值由截至当期的扩展窗口历史序列实时派生，月末收盘定目标、次日净值执行换仓。'
-            '美股合成动量先按首日净值归一化再等权加总。本曲线沿用本页五腿现有权重，累计调仓次数见对照表「触发」列。</div>'
+            '<b>IV + 月动量双因子调仓（原文对齐 + 境内久期适配）</b>'
+            '<div>依据思哲与创富《重磅，全天候要进化了....》（2026-07-02）方案：'
+            '日频实时监测隐含波动率（美股 VIX / 黄金 GVZ / 长债 MOVE）叠加 {md} 交易日月动量。'
+            '考虑境内缺乏 20 年美长债指数基金，实际长债腿采用 501300（有效久期代理约 {bd:.0f} 年），'
+            '基准权重已补偿提至 30%（美股 25% / 黄金 25% / 短债现金 20%）。</div>'
+            '<div><b>日频判定 · 次日执行</b>：严格取 &lt; d 的前一日美盘收盘 IV（跨时区无前视）。'
+            '<b>降权</b>：IV &gt; 扩展窗口 90 分位（当前 VIX&gt;{vh:.1f} / GVZ&gt;{gh:.1f} / MOVE&gt;{mh:.1f}）'
+            '且月动量 &lt; 0 → 启动<b>基准锚定波动率反比加权</b>（MOVE 按有效久期折算年化价格波动率，'
+            '波动越高降权越深，释放权重按美股最高优先级倾斜分配给健康资产）；'
+            '<b>恢复</b>：IV &lt; 扩展窗口 70 分位（当前 VIX&lt;{vl:.1f} / GVZ&lt;{gl:.1f} / MOVE&lt;{ml:.1f}）'
+            '且月动量 &gt; 0 → 回归基准。四档上下限：{cls_txt}。</div>'
+            '<div><b>防抖与执行</b>：仅在状态切换日（降权/恢复）次日收盘换仓，取消 200 天硬冷静期，'
+            '依托 90/70 分位 20pp 迟滞带与动量变号自然过滤噪音。</div>'
+            '<div>IV 数据源：CBOE 官方 VIX/GVZ、ICE BofA MOVE（截至 {iv_end}{stale_note}）；'
+            '90 / 70 / 50 分位均由截至当期的扩展窗口历史实时派生（零前视），美股双 ETF 先按首日归一化合成动量。</div>'
             '</div>'
         ).format(vh=hi["vix"], gh=hi["gvz"], mh=hi["move"],
                  vl=rc["vix"], gl=rc["gvz"], ml=rc["move"],
                  md=iv_series["mom_days"], cls_txt=cls_txt,
-                 cd=iv_series.get("cooldown_days", 200),
+                 bd=iv_series.get("bond_eff_duration", 8.0),
                  iv_end=iv_series.get("iv_end", ""),
                  stale_note=" · 快照已滞后，请更新" if iv_series.get("iv_stale") else "")
 

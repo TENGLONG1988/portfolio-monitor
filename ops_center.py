@@ -8,7 +8,7 @@
 3. 滚 IC / 滚期指（/dual）：依据 500 日点差分位（阈值 60%）与到期日规则，
    明确当日是否需要换月、平旧开新具体合约及分位依据。
 4. 永久投资组合（/permanent）：原生 ±40% / 10pp / 8pp 偏离检测 + IV 动量双因子
-   月末触发 / 次日执行指令。
+   日频触发 / 次日执行指令。
 5. 股息率策略 D8（/dividend）：最新交易日买卖指令、季初 1/Vol120 逆波再平衡及临近止盈观察。
 6. 美元债久期（/usd-bond）：季报低频状态与观点/持仓背离计数。
 """
@@ -312,7 +312,7 @@ def _eval_permanent(perm, iv_series=None):
         cat = e.get("cat") or e.get("leg") or ""
         ex_d = e.get("exec_date") or "次一交易日"
         t = "永久组合 IV+动量：{} {}".format(cat, e.get("action", ""))
-        det = "月末触发（前日美盘 IV {:.1f}，月动量 {:+.2f}%），于 {} 收盘执行换仓。".format(
+        det = "日频触发（前日美盘 IV {:.1f}，月动量 {:+.2f}%），于 {} 收盘执行换仓。".format(
             float(e.get("iv") or 0), float(e.get("mom") or 0), ex_d)
         hist.append({
             "id": "{}|ivmom|{}|{}".format(e["date"], cat, e.get("action", "")),
@@ -335,9 +335,9 @@ def _eval_permanent(perm, iv_series=None):
     for e in iv_today:
         cat = e.get("cat") or e.get("leg") or ""
         if e.get("exec_date") == as_of:
-            iv_msgs.append("今日收盘执行【{} {}】（{} 月末信号）".format(cat, e["action"], e["date"]))
+            iv_msgs.append("今日收盘执行【{} {}】（{} 日频信号）".format(cat, e["action"], e["date"]))
         else:
-            iv_msgs.append("月末触发【{} {}】（次一交易日执行）".format(cat, e["action"]))
+            iv_msgs.append("今日触发【{} {}】（次一交易日收盘执行）".format(cat, e["action"]))
 
     nat_lt = native.get("latest") or {}
     rb10_lt = rb10.get("latest") or {}
