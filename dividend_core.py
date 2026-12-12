@@ -33,7 +33,9 @@ MIN_DIV_YEARS = 5
 SLOTS = 25
 STOCK_CAP = 0.04
 INDUSTRY_CAP = 0.20
-FEE_RATE = 0.00025
+FEE_RATE = 0.00025           # 买卖双边券商佣金（万 2.5）
+STAMP_TAX = 0.0005           # A 股卖出印花税（万 5）
+DIV_TAX_SHORT = 0.10         # 持股不足 365 自然日红利税（10%，满 1 年免税）
 QTR_SELL = -10.0             # 季报扣非同比 <= -10% 卖出
 MAX_SUSTAINABLE_YIELD = 15.0 # 异常高息（特别分红/暴雷估值陷阱）上限
 MAX_DIV_SPIKE_RATIO = 3.0    # 单年每股现金超近 3 年中位数 3 倍判为不可持续
@@ -51,6 +53,8 @@ DEFAULTS = {
     "stock_cap": STOCK_CAP,
     "industry_cap": INDUSTRY_CAP,
     "fee_rate": FEE_RATE,
+    "stamp_tax": STAMP_TAX,
+    "div_tax_short": DIV_TAX_SHORT,
     "qtr_sell": QTR_SELL,
     "max_yield": MAX_SUSTAINABLE_YIELD,
     "spike_ratio": MAX_DIV_SPIKE_RATIO,
@@ -79,7 +83,8 @@ NOTES = [
     "2.0 质量双门槛：季报止损采用同季扣非每股收益（DEDUCT_BASIC_EPS）同比 <= -10%（缺扣非时回退归母净利润同比 SJLTZ）；非金融企业剔除最新资产负债率 > 65% 的高杠杆标的（金融行业豁免）。",
     "防飞刀与防陷阱：仅统计已完结财年现金分红且未断档连续 >= 5 年，剔除 ST/退、股息率 > 15% 与 3 倍异常特别分红；建仓须满足个股含息复权价 TR >= TR-MA60（卖出仍只看 <3% 与季报）。",
     "逆波配权与现金清扫：候选池按 股息率/120日波动率（Yield/Vol）降序选股（满仓 25 只、一级行业 <= 20%）；每季初清扫闲置分红现金并按 1/Vol120 权重再平衡（偏离 > 1.5% 执行）。",
-    "双净值核算：同步计算「含息再投资净值（Total Return）」与「纯价格净值（Price Return）」，停牌日沿用最近有效收盘价估值，单边手续费万 2.5，严格零未来函数。",
+    "双净值与摩擦核算：同步计算「含息再投资净值（Total Return）」与「纯价格净值（Price Return）」，停牌日沿用最近有效收盘价估值；计入双边万 2.5 佣金、卖出万 5 印花税及持股未满 1 年 10% 红利税；季度再平衡严格守单股 <= 4% 与一级行业 <= 20% 上限。",
+    "样本边界说明：受公开免费接口所限，ST/退市过滤基于最新简称且不含已退市无日线标的，存在静态名称与退市幸存者偏差，回测收益仅供参考，不构成实盘保证。",
 ]
 
 
@@ -97,29 +102,39 @@ def _is_st(name):
 
 
 def _div_events(code, divs):
-    """分红事件按原文口径整理：{year, notice, ex_date, cash_ps, ratio}。"""
+    """分红与送转事件整理：严格拆分除权前每股派现与除权后摊薄每股分红。
+
+    - cash_ps_raw     = cash10 / 10.0：除权前 1 股实际收到的税前现金（用于账户派息与 TR 复权收益率）
+    - cash_ps_diluted = cash_ps_raw / (1 + ratio)：除权后 1 股摊薄分红（用于除权后未复权股价的股息率分子）
+    - ratio           = bonus10 / 10.0：每 1 股送转扩股比例（纯送转 cash10==0 也保留）
+    """
     out = []
     for r in divs.get(code, []):
-        ratio = r["bonus10"] / 10.0
-        cash_ps = (r["cash10"] / 10.0) / (1.0 + ratio)
+        ratio = float(r.get("bonus10") or 0.0) / 10.0
+        cash_ps_raw = float(r.get("cash10") or 0.0) / 10.0
+        cash_ps_diluted = cash_ps_raw / (1.0 + ratio)
         out.append({"year": r["year"], "notice": r["notice"],
-                    "ex_date": r["ex_date"], "cash_ps": cash_ps,
-                    "ratio": ratio})
+                    "ex_date": r["ex_date"], "cash_ps_raw": cash_ps_raw,
+                    "cash_ps_diluted": cash_ps_diluted, "ratio": ratio})
     out.sort(key=lambda x: (x["notice"], x["ex_date"]))
     return out
 
 
 def _year_table(evs):
-    """按年度预聚合：{year: (最后公告日, 最早除权日, 总每股现金)}。"""
+    """按年度预聚合现金分红：{year: (最后公告日, 最早除权日, 摊薄后每股现金)}。
+    纯送转（cash_ps_diluted <= 0）不计入连续现金分红年数。
+    """
     tbl = {}
     for e in evs:
+        if e["cash_ps_diluted"] <= 0:
+            continue
         y = e["year"]
         last_notice, first_ex, cash = tbl.get(y, ("", "9999-99-99", 0.0))
         if e["notice"] > last_notice:
             last_notice = e["notice"]
         if e["ex_date"] < first_ex:
             first_ex = e["ex_date"]
-        cash += e["cash_ps"]
+        cash += e["cash_ps_diluted"]
         tbl[y] = (last_notice, first_ex, cash)
     return tbl
 
@@ -133,7 +148,10 @@ def _build_tr_signals(codes, prices, evs, ma_days, vol_window):
         if len(ds) < 2:
             continue
         vs = [pm[d] for d in ds]
-        ex_map = {e["ex_date"]: (e["cash_ps"], e["ratio"]) for e in evs[c]}
+        ex_map = {}
+        for e in evs[c]:
+            pc_c, pc_r = ex_map.get(e["ex_date"], (0.0, 0.0))
+            ex_map[e["ex_date"]] = (pc_c + e["cash_ps_raw"], pc_r + e["ratio"])
         tr, rets = [vs[0]], [0.0]
         for i in range(1, len(vs)):
             cps, rat = ex_map.get(ds[i], (0.0, 0.0))
@@ -166,7 +184,7 @@ def _build_tr_signals(codes, prices, evs, ma_days, vol_window):
     return ma_ok, vol_map
 
 
-def _build_timelines(codes, tbl, fins, debts, qtr_sell, use_deduct=True):
+def _build_timelines(codes, tbl, fins, debts, qtr_sell, use_deduct=True, evs=None):
     """构建离散可见时间线（分红、扣非季报、负债率），保证 O(log n) 零未来函数。"""
     vis_tl, q_tl, debt_tl = {}, {}, {}
     for c in codes:
@@ -198,8 +216,15 @@ def _build_timelines(codes, tbl, fins, debts, qtr_sell, use_deduct=True):
                 prev_rp = str(int(rp[:4]) - 1) + rp[4:]
                 if prev_rp in by_rp:
                     cur_d, prv_d = float(latest["deps"]), by_rp[prev_rp]
-                    if prv_d > 0.01:
-                        yoy = (cur_d - prv_d) / prv_d * 100.0
+                    # 若两期之间发生送转扩股，按除权因子调整上期 EPS 口径，防止股本扩张触发误止损
+                    split_f = 1.0
+                    if evs and c in evs:
+                        for ev in evs[c]:
+                            if ev["ratio"] > 0 and prev_rp < ev["ex_date"] <= nt:
+                                split_f *= (1.0 + ev["ratio"])
+                    adj_prv = prv_d / split_f if split_f > 1.0 else prv_d
+                    if adj_prv > 0.01:
+                        yoy = (cur_d - adj_prv) / adj_prv * 100.0
                     elif cur_d <= 0:
                         yoy = -100.0
             qd.append(nt)
@@ -295,14 +320,14 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
     debts = {c: sorted(debt.get(c, []), key=lambda x: (x["notice"], x.get("report", "")))
              for c in codes}
     vis_tl, q_tl, debt_tl = _build_timelines(
-        codes, tbl, fins, debts, p["qtr_sell"], use_deduct=bool(p["use_deduct"]))
+        codes, tbl, fins, debts, p["qtr_sell"], use_deduct=bool(p["use_deduct"]), evs=evs)
     ma_ok, vol_map = _build_tr_signals(
         codes, prices, evs, int(p["entry_ma_days"]), int(p["vol_window"]))
 
     ex_by_date = {}
     for c in codes:
         for e in evs[c]:
-            ex_by_date.setdefault(e["ex_date"], []).append((c, e["cash_ps"], e["ratio"]))
+            ex_by_date.setdefault(e["ex_date"], []).append((c, e["cash_ps_raw"], e["ratio"]))
 
     # 全市场高息策略从 2006 年股改后连续派息数据完备期起算
     dates = sorted({d for c in codes for d in prices.get(c, {}) if d >= "2006-01-01"})
@@ -318,6 +343,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
     px_nav = INITIAL
     prev_total = INITIAL
     rebal_count = 0
+    rebal_events = []
     last_q = ""
 
     for d in dates:
@@ -329,11 +355,19 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
                 last_px[c] = val
 
         div_today = 0.0
-        for code, cash_ps, ratio in ex_by_date.get(d, []):
+        for code, cash_ps_raw, ratio in ex_by_date.get(d, []):
             if code in shares:
-                dcash = shares[code] * cash_ps
-                cash += dcash
-                div_today += dcash
+                if cash_ps_raw > 0:
+                    tax_rate = 0.0
+                    bdate = buy_meta.get(code, {}).get("date")
+                    if bdate and p.get("div_tax_short", 0.0) > 0:
+                        held_days = (datetime.date.fromisoformat(d) -
+                                     datetime.date.fromisoformat(bdate)).days
+                        if held_days < 365:
+                            tax_rate = float(p["div_tax_short"])
+                    dcash = shares[code] * cash_ps_raw * (1.0 - tax_rate)
+                    cash += dcash
+                    div_today += dcash
                 if ratio:
                     shares[code] *= (1.0 + ratio)
                     if code in buy_meta:
@@ -364,16 +398,37 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
                     }
                 else:
                     raw_w = {c: 1.0 for c in tradable}
+                # 按单股上限（stock_cap）与一级行业上限（industry_cap）裁剪再平衡目标市值
                 sw = sum(raw_w.values())
-                band_mv = total * p["rebal_band"]
+                tgt_mv = {c: min(avail * (raw_w[c] / sw), total * p["stock_cap"]) for c in tradable}
+                # 行业上限约束：含停牌持仓市值，防止逆波配权加仓击穿 20% 行业红线
+                ind_frozen = {}
+                for c in shares:
+                    if c not in px and c in last_px:
+                        ind_c = info[c]["ind1"]
+                        ind_frozen[ind_c] = ind_frozen.get(ind_c, 0.0) + shares[c] * last_px[c]
+                by_ind = {}
                 for c in tradable:
-                    diff = shares[c] * px[c] - avail * (raw_w[c] / sw)
+                    by_ind.setdefault(info[c]["ind1"], []).append(c)
+                for ind_c, cs in by_ind.items():
+                    ind_cap_mv = max(0.0, total * p["industry_cap"] - ind_frozen.get(ind_c, 0.0))
+                    ind_sum = sum(tgt_mv[c] for c in cs)
+                    if ind_sum > ind_cap_mv and ind_sum > 1e-9:
+                        scale = ind_cap_mv / ind_sum
+                        for c in cs:
+                            tgt_mv[c] *= scale
+                sell_cost = p["fee_rate"] + p.get("stamp_tax", 0.0)
+                band_mv = total * p["rebal_band"]
+                q_trims, q_adds = [], []
+                for c in tradable:
+                    diff = shares[c] * px[c] - tgt_mv[c]
                     if diff > band_mv:
                         shares[c] -= diff / px[c]
-                        cash += diff * (1.0 - p["fee_rate"])
+                        cash += diff * (1.0 - sell_cost)
                         rebal_count += 1
+                        q_trims.append("{} {}".format(c, info[c]["name"]))
                 for c in tradable:
-                    need = avail * (raw_w[c] / sw) - shares[c] * px[c]
+                    need = tgt_mv[c] - shares[c] * px[c]
                     if need > band_mv and cash > 1e-6:
                         spend = min(need, cash / (1.0 + p["fee_rate"]))
                         old_q = shares[c]
@@ -385,6 +440,10 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
                         shares[c] = old_q + add_q
                         cash -= spend * (1.0 + p["fee_rate"])
                         rebal_count += 1
+                        q_adds.append("{} {}".format(c, info[c]["name"]))
+                if q_trims or q_adds:
+                    rebal_events.append({"date": d, "trims": q_trims, "adds": q_adds,
+                                         "count": len(q_trims) + len(q_adds)})
 
         sold_today = False
         for code in list(shares):
@@ -395,7 +454,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
             qbad, _ = _qtr_state(q_tl[code], d)
             if y < p["sell_yield"] or qbad:
                 amount = shares[code] * px[code]
-                fee = amount * p["fee_rate"]
+                fee = amount * (p["fee_rate"] + p.get("stamp_tax", 0.0))
                 cash += amount - fee
                 if qbad:
                     reason = "扣非/季报同比<={:.0f}%".format(p["qtr_sell"])
@@ -594,6 +653,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
         },
         "trades": trades,
         "trade_count": len(trades),
+        "rebal_events": rebal_events[-12:],
         "params": p,
         "notes": NOTES,
         "updated": datetime.date.today().isoformat(),

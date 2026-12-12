@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""股息率模式（原文 1.0 版）全市场公开事实源抓取层。
+"""股息率模式（原文 1.0/2.0 D8 版）全市场公开事实源抓取层。
 
 与旧版（人工指定 20 只样本股）的本质区别：
 候选池不再硬编码，而是从全市场分红数据派生 —— 「历史累计现金分红 >= 5 年」
@@ -13,8 +13,8 @@
    - REPORT_DATE        分红归属年度
    - NOTICE_DATE        方案公告日（「最近已公布年报」可见性判据）
    - EX_DIVIDEND_DATE   除权除息日（送转摊薄 / 现金到账）
-   - PRETAX_BONUS_RMB   每 10 股税前派息
-   - BONUS_IT_RATIO     每 10 股送+转合计
+   - PRETAX_BONUS_RMB   每 10 股税前派息（除权前口径）
+   - BONUS_IT_RATIO     每 10 股送+转合计（含纯送转记录，确保未复权股价除权守恒）
    - ASSIGN_PROGRESS    仅取「实施分配」
 2. RPT_LICO_FN_CPD     业绩报表：按 REPORTDATE 报告期批量拉
    - NOTICE_DATE        财报公告日（季报卖出可见性判据）
@@ -26,11 +26,12 @@
 4. RPT_F10_BASIC_ORGINFO  行业：EM2016（单行业 20% 上限）
 5. push2his / 新浪 K 线  未复权日线收盘价（真实成交价，股息率分母）
 
-磁盘缓存只加速、不作为事实源；抓取失败 fail-closed（由上层 compute 判 stale）。
+磁盘缓存只加速、不作为事实源；带新鲜度校验，过期或抓取失败时 fail-closed。
 """
 import datetime
 import json
 import os
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -48,13 +49,14 @@ EM_API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 SINA_KLINE = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
               "CN_MarketData.getKLineData?symbol={code}&scale=240&ma=no&datalen=6000")
 START = "20170101"
-MIN_DIV_YEARS = 5  # 候选池门槛：历史累计现金分红年数 >= 5
+MIN_DIV_YEARS = 5       # 候选池门槛：历史累计现金分红年数 >= 5
+CACHE_MAX_AGE_DAYS = 7  # 磁盘缓存最大有效自然日；超过则判定陈旧并触发刷新/fail-closed
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
       "Referer": "https://data.eastmoney.com/"}
 
 _TTL = 1800
 _MEM = {"data": None, "ts": 0.0}
-_LOCK = __import__("threading").Lock()
+_LOCK = threading.Lock()
 
 
 # ---------- HTTP 与东财接口原语 ----------
@@ -105,7 +107,13 @@ def _em_paged(report_name, columns, filt, workers=8):
 
 
 def _tx_code(code):
-    return ("sh" if code[0] in "69" else "sz") + code
+    """按交易所前缀规则映射沪/深/北交所代码，避免北交所(4/8/92)错配为深市/沪市。"""
+    s = str(code or "").strip()
+    if s.startswith(("4", "8", "92")):
+        return "bj" + s
+    if s.startswith(("6", "9")):
+        return "sh" + s
+    return "sz" + s
 
 
 def _fetch_kline(code):
@@ -139,10 +147,15 @@ def _fetch_industry(code):
 
 # ---------- 全市场事实源构建 ----------
 
+def _end_year_exclusive():
+    """动态截止年份（含当年），杜绝硬编码 2027 导致跨年静默漏抓。"""
+    return datetime.date.today().year + 1
+
+
 def _years_range():
     # 与价格起点（新浪 datalen=6000，约 2001 年）对齐，避免早期分红缺失
     # 让「连续分红 5 年」判据失真。东财分红接口实测支持 2001 年起。
-    return list(range(2001, 2027))
+    return list(range(2001, _end_year_exclusive()))
 
 
 def build_dividends():
@@ -178,7 +191,7 @@ def build_dividends():
 
 def _fin_from_rows(rows, codes):
     """从财报原始行整理为 {code: [{report,notice,sjltz,deps}]}。"""
-    want = set(codes)
+    want = set(codes) if codes is not None else None
     out = {}
     for r in rows:
         code = r.get("SECURITY_CODE")
@@ -207,7 +220,7 @@ def _fin_from_rows(rows, codes):
 
 def build_financials(codes=None):
     """全市场业绩：按报告期批量拉；返回 {code: [{report,notice,sjltz,deps}]}。"""
-    periods = [f"{y}-{mm}-{dd}" for y in range(2005, 2027)
+    periods = [f"{y}-{mm}-{dd}" for y in range(2005, _end_year_exclusive())
                for mm, dd in [("03", "31"), ("06", "30"), ("09", "30"), ("12", "31")]]
     rows = []
     with ThreadPoolExecutor(max_workers=8) as ex:
@@ -245,7 +258,7 @@ def _debt_from_rows(rows, codes):
 
 def build_debts(codes=None):
     """全市场资产负债率：按半年报/年报批量拉；返回 {code: [{report,notice,dar}]}。"""
-    periods = [f"{y}-{mm}-{dd}" for y in range(2005, 2027)
+    periods = [f"{y}-{mm}-{dd}" for y in range(2005, _end_year_exclusive())
                for mm, dd in [("06", "30"), ("12", "31")]]
     rows = []
     with ThreadPoolExecutor(max_workers=8) as ex:
@@ -288,10 +301,13 @@ def build_industries(codes, batch=300, workers=10):
 
 
 def _div_records(allrows, codes, as_of=None):
-    """按候选代码整理分红记录（原文口径，仅实施分配）。
+    """按候选代码整理分红与送转记录（原文口径，仅实施分配）。
 
-    as_of 为数据截止日（价格末日）：除权日在其之后的记录是「未来已公告、
-    尚未实施」的事件，东财可能提前标记为实施分配，必须剔除以免未来函数。
+    - as_of 为数据截止日（价格末日）：除权日在其之后的记录是「未来已公告、
+      尚未实施」的事件，东财可能提前标记为实施分配，必须剔除以免未来函数。
+    - 保留纯送转记录（cash10 == 0 且 bonus10 > 0）：未复权价格体系下，
+      若丢弃纯送转，除权日股价腰斩而股数未翻倍会导致组合净值凭空暴跌。
+      纯送转在引擎层仅做股数与复权调整，不计入连续现金分红年数。
     """
     out = {c: [] for c in codes}
     for r in allrows:
@@ -310,7 +326,7 @@ def _div_records(allrows, codes, as_of=None):
             bonus10 = float(r.get("BONUS_IT_RATIO") or 0)
         except (ValueError, TypeError):
             continue
-        if cash10 <= 0:
+        if cash10 <= 0 and bonus10 <= 0:
             continue
         out[code].append({"year": int(year_s[:4]), "notice": notice,
                           "ex_date": ex_date, "cash10": cash10,
@@ -344,9 +360,9 @@ def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
         "source": "https://xueqiu.com/5956645909/132703196",
         "strategy": "股息率模式 2.0 量化增强版 D8（高股息之家·老杜原创体系）",
         "note": ("全市场扫描：候选池由分红数据派生（历史有现金分红≥{}个年度）"
-                 "作宽松超集，非人工样本股；回测{}只。实际买入按"
+                 "作宽松超集，非人工样本股；回测{}只（剔除无日线标的{}只）。实际买入按"
                  "「连续分红≥{}年 + 扣非同比>-10% + 非金融负债率<=65% + TR-MA60」逐日严格判定。"
-                 ).format(MIN_DIV_YEARS, len(stocks), MIN_DIV_YEARS),
+                 ).format(MIN_DIV_YEARS, len(stocks), len(cand) - len(keep), MIN_DIV_YEARS),
         "min_div_years": MIN_DIV_YEARS,
         "candidate_total": len(cand),
         "excluded_no_price": len(cand) - len(keep),
@@ -373,12 +389,18 @@ def rebuild_all(use_raw=True):
     if use_raw and all(os.path.exists(p) for p in
                        (RAW_DIV, RAW_UNI, RAW_FIN, RAW_DEBT, RAW_IND, RAW_PX)):
         try:
-            allrows = json.load(open(RAW_DIV, encoding="utf-8"))
-            uni_raw = json.load(open(RAW_UNI, encoding="utf-8"))
-            finrows = json.load(open(RAW_FIN, encoding="utf-8"))
-            debtrows = json.load(open(RAW_DEBT, encoding="utf-8"))
-            inds = json.load(open(RAW_IND, encoding="utf-8"))
-            prices = json.load(open(RAW_PX, encoding="utf-8"))
+            with open(RAW_DIV, encoding="utf-8") as f:
+                allrows = json.load(f)
+            with open(RAW_UNI, encoding="utf-8") as f:
+                uni_raw = json.load(f)
+            with open(RAW_FIN, encoding="utf-8") as f:
+                finrows = json.load(f)
+            with open(RAW_DEBT, encoding="utf-8") as f:
+                debtrows = json.load(f)
+            with open(RAW_IND, encoding="utf-8") as f:
+                inds = json.load(f)
+            with open(RAW_PX, encoding="utf-8") as f:
+                prices = json.load(f)
             cand = uni_raw["cand"]
             names = uni_raw["names"]
             print("[dividend] 复用 raw: 分红{} 候选{} 财报{} 负债{} 行业{} 价格{} ({:.0f}s)".format(
@@ -405,19 +427,18 @@ def _rebuild_network(t0):
     inds = build_industries(cand)
     atomic_write_json(RAW_DIV, allrows)
     atomic_write_json(RAW_UNI, {"cand": cand, "names": names})
-    atomic_write_json(RAW_FIN, [{"SECURITY_CODE": c, "REPORTDATE": f["report"],
-                                  "NOTICE_DATE": f["notice"], "SJLTZ": f["sjltz"],
-                                  "DEDUCT_BASIC_EPS": f.get("deps")}
-                                 for c, fs in fin.items() for f in fs])
-    atomic_write_json(RAW_DEBT, [{"SECURITY_CODE": c, "REPORT_DATE": d["report"],
-                                   "NOTICE_DATE": d["notice"], "DEBT_ASSET_RATIO": d["dar"]}
-                                  for c, ds in debt.items() for d in ds])
+    fin_raw = [{"SECURITY_CODE": c, "REPORTDATE": f["report"],
+                "NOTICE_DATE": f["notice"], "SJLTZ": f["sjltz"],
+                "DEDUCT_BASIC_EPS": f.get("deps")}
+               for c, fs in fin.items() for f in fs]
+    debt_raw = [{"SECURITY_CODE": c, "REPORT_DATE": d["report"],
+                 "NOTICE_DATE": d["notice"], "DEBT_ASSET_RATIO": d["dar"]}
+                for c, ds in debt.items() for d in ds]
+    atomic_write_json(RAW_FIN, fin_raw)
+    atomic_write_json(RAW_DEBT, debt_raw)
     atomic_write_json(RAW_IND, inds)
     atomic_write_json(RAW_PX, prices)
-    return _assemble(cand, names, allrows,
-                     json.load(open(RAW_FIN, encoding="utf-8")),
-                     json.load(open(RAW_DEBT, encoding="utf-8")),
-                     inds, prices, t0)
+    return _assemble(cand, names, allrows, fin_raw, debt_raw, inds, prices, t0)
 
 
 # ---------- 对外接口 ----------
@@ -429,22 +450,47 @@ def load_universe():
     return d
 
 
+def _is_fresh(disk, max_age_days=CACHE_MAX_AGE_DAYS):
+    """检查磁盘缓存是否在有效自然日窗口内（避免静默永久复用过期缓存）。"""
+    if max_age_days is None:
+        return True
+    upd = disk.get("updated") or disk.get("price_end") or ""
+    if not isinstance(upd, str) or len(upd) < 10:
+        return False
+    try:
+        dt = datetime.date.fromisoformat(upd[:10])
+    except ValueError:
+        return False
+    return (datetime.date.today() - dt).days <= max_age_days
+
+
 def _valid(disk, codes):
     return (isinstance(disk, dict) and isinstance(disk.get("debt"), dict) and all(
         disk.get("prices", {}).get(c) and c in disk.get("divs", {})
         and c in disk.get("fin", {}) for c in codes))
 
 
-def load_data(force=False):
-    """内存 TTL -> 磁盘缓存；数据缺失或损坏时 fail-closed（不静默用旧值冒充当日）。"""
+def load_data(force=False, allow_network=True, max_age_days=CACHE_MAX_AGE_DAYS):
+    """内存 TTL -> 磁盘缓存；数据缺失、过期或损坏时刷新或 fail-closed。
+
+    allow_network=False 时（如 Web 请求路径防阻塞），缓存缺失或过期直接返回
+    {"stale": True, "reason": ...}，由上层 compute() 触发 fail-closed。
+    """
     with _LOCK:
         now = time.time()
         if not force and _MEM["data"] and now - _MEM["ts"] < _TTL:
-            return _MEM["data"]
+            if _is_fresh(_MEM["data"], max_age_days):
+                return _MEM["data"]
         uni = load_universe()
         codes = [s["code"] for s in uni["stocks"]]
         disk = read_json(CACHE_PATH)
-        if force or not _valid(disk, codes):
+        if not force and _valid(disk, codes) and _is_fresh(disk, max_age_days):
+            _MEM["data"], _MEM["ts"] = disk, now
+            return disk
+        if not allow_network:
+            return {"stale": True,
+                    "reason": "磁盘缓存缺失或已超过 {} 天有效期".format(max_age_days)}
+        try:
             return rebuild_all()
-        _MEM["data"], _MEM["ts"] = disk, now
-        return disk
+        except Exception as exc:
+            return {"stale": True, "reason": str(exc)}

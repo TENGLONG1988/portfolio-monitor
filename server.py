@@ -29,15 +29,22 @@ import iv_momentum_core
 import manager_watch
 import monitor_core as core
 import newgen_core
+import ops_center
 import permanent_core
 import roll_futures_core
 from cache_io import TTLCache
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(BASE, "snapshot.json"), encoding="utf-8") as _f:
-    SNAP = json.load(_f)
-THRESHOLD = float(SNAP["threshold"])
-COMBO_NAMES = SNAP["combo_names"]
+_SNAP_PATH = os.path.join(BASE, "snapshot.json")
+if os.path.exists(_SNAP_PATH):
+    with open(_SNAP_PATH, encoding="utf-8") as _f:
+        SNAP = json.load(_f)
+    THRESHOLD = float(SNAP["threshold"])
+    COMBO_NAMES = SNAP["combo_names"]
+else:
+    SNAP = None
+    THRESHOLD = 10.0
+    COMBO_NAMES = []
 
 _NAV_POOL_TTL = 1800
 _NAV_POOL = TTLCache(ttl=_NAV_POOL_TTL)
@@ -90,6 +97,8 @@ def _navs_for_request():
 
 def compute_once():
     """现算所有组合，返回 (results, store, stale_combos)。"""
+    if SNAP is None:
+        raise RuntimeError("snapshot.json 缺失，无法计算组合偏离率")
     cache = _navs_for_request()
     stale = []
     results = []
@@ -357,7 +366,7 @@ _PAGE_NAMES = {p: n for p, n in PAGES}
 
 
 def _shell_assets():
-    """七页共用 core 的主题 CSS 与日夜切换脚本（纯内存抽取，零磁盘 I/O）。"""
+    """六页共用 core 的主题 CSS 与日夜切换脚本（纯内存抽取，零磁盘 I/O）。"""
     with _SHELL_LOCK:
         if _SHELL_ASSETS["css"] is None:
             tpl = core._gen_html([], {"combos": {}}, THRESHOLD, write_file=False)
@@ -438,20 +447,66 @@ def _shell(subtitle, content, extra_css="", active=""):
             '<body>' + body + '</body></html>')
 
 
-def render_html(results, store, mgr=None, active="/", stale=None, ng=None):
-    """组合监控页（纯内存渲染）：组合偏离排行 + 滞后/经理横幅 + 底部新生代三方案回测。"""
+def _safe_call(fn):
+    try:
+        return fn()
+    except Exception:
+        return None
+
+
+def _collect_ops(results, mgr):
+    """并发汇总全站各监控模块的操作指令（单模块异常降级，绝不阻塞首页）。"""
+    def _load_div():
+        import dividend_core as dv
+        return dv.compute()
+
+    def _load_ubd():
+        import usd_bond_duration_core as ubd
+        return ubd.compute()
+
+    tasks = {
+        "rf": roll_futures_core.compute,
+        "perm": permanent_core.compute,
+        "iv": iv_momentum_core.compute,
+        "div": _load_div,
+        "ubd": _load_ubd,
+    }
+    res = {}
+    with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+        futs = {k: ex.submit(_safe_call, fn) for k, fn in tasks.items()}
+        for k, fut in futs.items():
+            res[k] = fut.result()
+    return ops_center.build_ops(
+        results=results, threshold=THRESHOLD, mgr=mgr,
+        rf=res["rf"], perm=res["perm"], iv_series=res["iv"],
+        div=res["div"], ubd=res["ubd"],
+    )
+
+
+def render_html(results, store, mgr=None, active="/", stale=None, ng=None, ops=None):
+    """组合监控页（纯内存渲染）：全站操作指令汇总 + 组合偏离排行 + 底部新生代三方案回测。"""
     html = core._gen_html(results, store, THRESHOLD, write_file=False)
     banners = []
+    extra_tail = []
     if stale:
         banners.append(_stale_banner(stale))
-    if mgr:
+        extra_tail.append(_MGR_CSS)
+    if ops is not None:
+        b = ops_center.render_banner(ops)
+        if b:
+            banners.append(b)
+            extra_tail.append(ops_center.OPS_CSS + ops_center.OPS_JS)
+    elif mgr:
         b = _manager_banner(mgr)
         if b:
             banners.append(b)
+            if _MGR_CSS not in extra_tail:
+                extra_tail.append(_MGR_CSS)
+            extra_tail.append(_MGR_SCRIPT)
     if banners:
         html = html.replace('<div class="view1" id="view1">',
                             "".join(banners) + '<div class="view1" id="view1">', 1)
-        html = html.replace("</body>", _MGR_CSS + (_MGR_SCRIPT if mgr else "") + "</body>", 1)
+        html = html.replace("</body>", "".join(extra_tail) + "</body>", 1)
     if ng:
         ng_block = newgen_core.render_block(ng)
         if ng_block:
@@ -484,8 +539,9 @@ def _render_page_bytes(path):
             "details": mres,
             "baseline_as_of": manager_watch._load_meta().get("as_of", ""),
         }
+        ops = _collect_ops(results, mgr)
         ng = newgen_core.compute()
-        html = render_html(results, store, mgr=mgr, active="/", stale=stale, ng=ng)
+        html = render_html(results, store, mgr=mgr, active="/", stale=stale, ng=ng, ops=ops)
     elif path == "/permanent":
         perm = permanent_core.compute()
         if not perm:
@@ -554,8 +610,31 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/healthz":
             self._send(200, "application/json; charset=utf-8",
-                       json.dumps({"ok": True, "as_of": SNAP["as_of"],
+                       json.dumps({"ok": True, "as_of": SNAP["as_of"] if SNAP else None,
                                    "combos": len(COMBO_NAMES)}).encode("utf-8"))
+            return
+        if path == "/ops-healthz":
+            results, _, _ = compute_once() if SNAP is not None else ([], {}, [])
+            mres = manager_watch.check_all()
+            msum = manager_watch.summary(mres)
+            mgr = {
+                "total": msum["total"], "normal": msum["normal"],
+                "changed_detail": msum["changed_detail"], "failed": msum["failed"],
+                "details": mres,
+                "baseline_as_of": manager_watch._load_meta().get("as_of", ""),
+            }
+            ops = _collect_ops(results, mgr)
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps({
+                           "ok": True, "as_of": ops["as_of"],
+                           "action_count": ops["action_count"],
+                           "warn_count": ops["warn_count"],
+                           "watch_count": ops["watch_count"],
+                           "history_count": len(ops["history"]),
+                           "items": [{"module": x["module"], "level": x["level"],
+                                      "date": x["date"], "title": x["title"]}
+                                     for x in ops["items"]],
+                       }, ensure_ascii=False).encode("utf-8"))
             return
         if path == "/mgr-healthz":
             s = manager_watch.summary(manager_watch.check_all())
@@ -659,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
 def _warmup_all():
     """后台预热与定时保鲜全部 6 个页面，让切页与首屏命中内存预压缩缓存。"""
     time.sleep(0.5)
-    order = ("/usd-bond", "/dividend", "/", "/permanent", "/basis", "/dual")
+    order = ("/usd-bond", "/dividend", "/permanent", "/dual", "/basis", "/")
 
     def warm_one(p, force=False):
         try:
@@ -682,7 +761,7 @@ def main():
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=_warmup_all, name="warmup-pages", daemon=True).start()
     print("serving on 0.0.0.0:{} as_of={} combos={}".format(
-        port, SNAP["as_of"], len(COMBO_NAMES)), flush=True)
+        port, SNAP["as_of"] if SNAP else "none", len(COMBO_NAMES)), flush=True)
     srv.serve_forever()
 
 
