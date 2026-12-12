@@ -178,10 +178,29 @@ def _compute_uncached():
         px0 = fut.get(c0, {}).get(dates[0]) if c0 else None
         notional0 = (px0 * spec["mult"]) if px0 else 0.0
         lev0 = notional0 / CASH if CASH else 0.0
+        last_d = dates[-1]
+        cur_hold = sim["holdings"].get(last_d)
+        cur_exp = meta.get(cur_hold) if cur_hold else None
+        days_left = (cur_exp - datetime.date.fromisoformat(last_d)).days if cur_exp else None
+        q_last = qmap.get(last_d)
+        near_last = near.get(last_d)
+        far_last = far.get(last_d)
+        tgt_side = "far" if (q_last is not None and q_last >= HI) else "near"
+        tgt_code = far_last if tgt_side == "far" else near_last
+        rolled_today = next((r for r in reversed(sim["rolls"]) if r["d"] == last_d), None)
         lines[code] = {
             "key": code, "label": "{} {}".format(code, spec["name"]),
             "color": COLORS[code], "width": 1.9,
             "v": vals, "ev": sim["rolls"],
+            "latest": {
+                "date": last_d, "holding": cur_hold,
+                "expiry": cur_exp.isoformat() if cur_exp else "",
+                "days_left": days_left,
+                "near": near_last, "far": far_last,
+                "q": round(q_last, 4) if q_last is not None else None,
+                "target_side": tgt_side, "target": tgt_code,
+                "rolled_today": rolled_today,
+            },
             "ret": st["ret"], "ann": st["ann"], "mdd": st["mdd"],
             "vol": st["vol"], "sharpe": st["sharpe"], "calmar": st["calmar"],
             "ever_negative": st["ever_negative"],
