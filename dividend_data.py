@@ -358,7 +358,7 @@ def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
               for c in keep]
     uni = {
         "source": "https://xueqiu.com/5956645909/132703196",
-        "strategy": "股息率模式 2.0 量化增强版 D8（高股息之家·老杜原创体系）",
+        "strategy": "A 股红利低波质量增强策略（D8）",
         "note": ("全市场扫描：候选池由分红数据派生（历史有现金分红≥{}个年度）"
                  "作宽松超集，非人工样本股；回测{}只（剔除无日线标的{}只）。实际买入按"
                  "「连续分红≥{}年 + 扣非同比>-10% + 非金融负债率<=65% + TR-MA60」逐日严格判定。"

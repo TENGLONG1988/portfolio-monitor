@@ -70,21 +70,20 @@ DEFAULTS = {
 }
 
 PRINCIPLES = (
-    ("01 安全边际", "股息率 >= 4% 且 TR >= MA60", "高息筑底同时拒绝左侧接飞刀"),
-    ("02 季报原则", "扣非同比 <= -10% + 负债<=65%", "2.0 扣非排雷 + 非金融低杠杆防双杀"),
-    ("03 不择时", "不看大盘与宏观信号", "仅在个股含息趋势右确认后按信号建仓"),
-    ("04 非长期持股", "跌破 3% 估值过激即止盈", "兑现 +33.33% 估值价差，不执着五年均值"),
-    ("05 分散与风控", "25 只 · 季度逆波再平衡 · 行业<=20%", "清扫闲置现金 + 1/Vol 配权压低极端回撤"),
-    ("06 黑匣子", "连续分红>=5年 + Yield/Vol 排序", "以股息率/波动率筛选高性价比红利低波标的"),
+    ("01 买入条件", "股息率 >= 4% 且站上 60 日均线", "高股息打底，同时等趋势企稳再买，不盲目抄底"),
+    ("02 排雷底线", "扣非同比 > -10% · 负债 <= 65%", "季报扣非大幅下滑立刻卖出，非金融剔除高杠杆"),
+    ("03 专注个股", "不预测大盘与宏观", "只按个股股息率、财报与趋势信号机械执行"),
+    ("04 估值止盈", "股息率 < 3% 自动卖出", "股息率跌破 3% 说明估值偏贵，兑现价差换高息股"),
+    ("05 分散配权", "25 只 · 季度低波再平衡", "单股 <= 4%、一级行业 <= 20%，按低波配权控回撤"),
+    ("06 优中选优", "连续分红 >= 5 年 · 性价比排序", "按「股息率 / 120日波动率」排序，优选稳健高息股"),
 )
 
 NOTES = [
-    "规范依据：在《股息率模式（高股息之家 1.0/2.0）策略完整规范文档》基础上升级为 D8（2.0 红利低波质量增强版），延续「持股守息，等待过激；若无过激，持股守息」。",
-    "2.0 质量双门槛：季报止损采用同季扣非每股收益（DEDUCT_BASIC_EPS）同比 <= -10%（缺扣非时回退归母净利润同比 SJLTZ）；非金融企业剔除最新资产负债率 > 65% 的高杠杆标的（金融行业豁免）。",
-    "防飞刀与防陷阱：仅统计已完结财年现金分红且未断档连续 >= 5 年，剔除 ST/退、股息率 > 15% 与 3 倍异常特别分红；建仓须满足个股含息复权价 TR >= TR-MA60（卖出仍只看 <3% 与季报）。",
-    "逆波配权与现金清扫：候选池按 股息率/120日波动率（Yield/Vol）降序选股（满仓 25 只、一级行业 <= 20%）；每季初清扫闲置分红现金并按 1/Vol120 权重再平衡（偏离 > 1.5% 执行）。",
-    "双净值与摩擦核算：同步计算「含息再投资净值（Total Return）」与「纯价格净值（Price Return）」，停牌日沿用最近有效收盘价估值；计入双边万 2.5 佣金、卖出万 5 印花税及持股未满 1 年 10% 红利税；季度再平衡严格守单股 <= 4% 与一级行业 <= 20% 上限。",
-    "样本边界说明：受公开免费接口所限，ST/退市过滤基于最新简称且不含已退市无日线标的，存在静态名称与退市幸存者偏差，回测收益仅供参考，不构成实盘保证。",
+    "买卖规则（D8 红利低波版）：股息率 >= 4% 且含息价 >= 60 日均线买入；股息率 < 3% 或季报扣非 EPS 同比 <= -10%（缺扣非看归母同比）卖出。",
+    "准入排雷：连续现金分红 >= 5 年（仅计已完结财年），剔除 ST/退市、股息率 > 15%、3 倍异常特别分红及非金融资产负债率 > 65% 的标的。",
+    "仓位与再平衡：按「股息率 / 120日波动率」降序选满 25 只，单股 <= 4%、一级行业 <= 20%；每季初用分红现金按低波权重（1/Vol120）再平衡（偏离 > 1.5% 触发）。",
+    "净值与税费：同时展示含息再投资净值与纯价格净值；计入双边万 2.5 佣金、卖出万 5 印花税及持股未满 1 年 10% 红利税。",
+    "数据边界：受公开接口限制，ST 过滤基于最新简称且不含已退市无日线标的，存在幸存者偏差，回测仅供参考。",
 ]
 
 
@@ -678,7 +677,7 @@ def _compute_uncached(force=False, params=None):
         return None
     out["source"] = uni["source"]
     out["spec_url"] = SPEC_URL
-    out["strategy"] = "股息率模式 2.0 量化增强版 D8（高股息之家 · 老杜原创体系）"
+    out["strategy"] = "A 股红利低波质量增强策略（D8）"
     out["universe_note"] = uni["note"]
     out["price_end"] = data.get("price_end", "")
     out["market_scan"] = bool(data.get("market_scan"))
@@ -906,12 +905,9 @@ def render_block(r):
     spec_card = (
         '<div class="dv-spec">'
         '<div class="dv-spec-head">'
-        '<div class="dv-mantra">十六字诀：持股守息，等待过激；若无过激，持股守息'
-        '<span>高股息之家 2.0 量化增强版（D8 红利低波质量）· TR-MA60 防飞刀 · 季度逆波再平衡</span></div>'
-        '<div class="dv-links">'
-        '<a href="{spec}" target="_blank" rel="noopener">完整规范文档 ↗</a>'
-        '<a href="{src}" target="_blank" rel="noopener">雪球分类汇总帖 ↗</a>'
-        '</div></div>'
+        '<div class="dv-mantra">核心纪律：持股守息，等待过激；若无过激，持股守息'
+        '<span>A 股红利低波质量增强策略（D8）· 60 日均线过滤 · 季度低波再平衡</span></div>'
+        '</div>'
         '<div class="dv-pills">'
         '<span>买入门槛 <b>&gt;= {buy:.1f}% · TR&gt;=MA{ma}</b></span>'
         '<span>过激止盈 <b>&lt; {sell:.1f}%</b></span>'
@@ -921,9 +917,8 @@ def render_block(r):
         '<span>排序 <b>Yield/Vol120 · 剔ST/僵尸/&gt;{my:.0f}%</b></span>'
         '</div>'
         '<div class="dv-prins">{prins}</div>'
-        '<div class="dv-ver"><b>版本演进与 D8 实证升级：</b>1.0 版确立 4进3出与六大原则；'
-        '2.0 版（ZH1027925）细化扣非同比 &gt; -10% 风控；本页采用 <b>D8 增强版</b>（补齐扣非 EPS 同比、'
-        '非金融负债率 &lt;= 65%、TR-MA60 右侧防飞刀、Yield/Vol 排序与季度逆波再平衡），全周期回撤从 -37.7% 压至 -17.2%，夏普破 1.0。</div>'
+        '<div class="dv-ver"><b>D8 策略要点：</b>在 4% 买入、3% 止盈基础上，叠加扣非 EPS 同比 &gt; -10%、'
+        '非金融负债率 &lt;= 65%、60 日均线趋势过滤与季度低波再平衡，严控基本面踩雷与极端回撤。</div>'
         '</div>'
     ).format(
         spec=_esc(r.get("spec_url", SPEC_URL)), src=_esc(r.get("source", "")),
@@ -937,7 +932,7 @@ def render_block(r):
         ("含息累计收益", _num(st.get("ret"), 2, True) + "%",
          "纯价格 " + _num(pst.get("ret"), 1, True) + "%", st.get("ret", 0) >= 0),
         ("含息年化收益", _num(st.get("ann"), 2, True) + "%",
-         "规范目标 15.0%", st.get("ann", 0) >= 0),
+         "含息几何年化（CAGR）", st.get("ann", 0) >= 0),
         ("分红复利贡献", _num(r.get("div_cagr_contrib"), 2, True) + "%/年",
          "纯价格年化 " + _num(pst.get("ann"), 2, True) + "%", True),
         ("最大回撤", _num(st.get("mdd"), 2) + "%",
@@ -1054,13 +1049,9 @@ def render_block(r):
         '</tr></thead><tbody>' + trade_rows + '</tbody></table></div></div>'
         '</div>'
         '<div style="margin-top:16px">' + spec_card + '</div>'
-        '<div class="dv-card"><h3>规则与口径（1.0 / 2.0 规范映射）</h3>'
+        '<div class="dv-card"><h3>规则与口径</h3>'
         '<ul class="dv-note">' + notes + '</ul>'
-        '<p class="dv-note" style="margin-top:9px">规范文档：<a href="' + _esc(r.get("spec_url", SPEC_URL))
-        + '" target="_blank" rel="noopener">Google Drive 完整规范（AI可读版）</a> · '
-        '原帖：<a href="' + _esc(r.get("source", ""))
-        + '" target="_blank" rel="noopener">「高股息之家」文章分类汇总帖</a> · '
-        + _esc(r.get("universe_note", "")) + '</p></div>'
+        '<p class="dv-note" style="margin-top:9px">' + _esc(r.get("universe_note", "")) + '</p></div>'
         '<script type="application/json" id="dvData">' + payload + '</script>'
         '<script>' + CHART_JS + '</script>'
         '</div>'
