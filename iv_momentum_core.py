@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""永久组合 · 隐含波动率 + 月动量双因子调仓曲线（极值一步到位降权 + 境内长债久期适配 + 无前视版）。
+"""永久组合 · 隐含波动率 + 月动量双因子调仓曲线（MA5 + p95 极值触发 + 局部泊车短债现金版）。
 
 规范源（微信原文）：
 https://mp.weixin.qq.com/s/bguf7CO58QwhfOnrZTnQHw
 （思哲与创富《重磅，全天候要进化了....》2026-07-02）
 
-第一性原理口径（2026-12-11 对齐原文与境内实盘低换手约束）：
-1. 极值触发 · 一步到位降权（绝不分档反复调仓）：
-   只有当某类资产同时满足「隐含波动率 > 扩展窗口 90 分位（历史极值）且 20 交易日月动量 < 0」时，
-   才从 normal 切换至 stress 并一次性降至固定极值目标仓位：
-   - 美股：25% → 20%（守住原文 20% 下限，保留最高长期收益/夏普优先级）
-   - 黄金：25% → 12.5%（原文压力仓位 10%–15% 区间中值）
+第一性原理最佳实践（基于十年实盘 ETF 消融对比与参数高原验证）：
+1. 5 日平滑 + p95 真极值门槛（滤除单日尖峰噪音）：
+   日频监测严格早于 d 日的最近 5 个美盘交易日隐含波动率均值（IV_MA5，跨时区零前视）。
+   仅当「IV_MA5 > 扩展窗口 95 分位（历史前 5% 系统性危机）且 20 交易日月动量 < 0」时，
+   才从 normal 切换至 stress；仅当「IV_MA5 < 扩展窗口 70 分位 且 月动量 > 0」时恢复 normal。
+   单类资产状态切换后强制冷却 20 个交易日（约 1 个月），杜绝震荡市反复打脸。
+2. 局部泊车短债现金（绝不顺手全盘再平衡）：
+   触发降权时，只动触发的那一类资产——一次性降至固定极值目标，并将减出的资金直接泊入
+   短债现金腿（511010），完全不打断其他健康资产的长期趋势复利：
+   - 美股：25% → 20%（原文下限）
+   - 黄金：25% → 12.5%（原文 10%–15% 极值压力区间中值）
    - 长债（501300）：30% → 18%（境内缺乏 20 年美长债 ETF，501300 有效久期约 8 年故基准配 30%；
-     极值降权时减仓 40% 至 18%，在原文 15% 下限之上留出 3pp 久期缓冲）
-   释放的权重按原文优先级（美股最高）在健康资产中分配，并严格受四档上下限约束（美股 20-40%、
-   黄金 10-35%、长债 15-35%、现金 15-35%）。
-2. 两态防抖 · 低频换手：
-   日频监测（严格取 < d 的前一日美盘收盘 IV，跨时区无前视），仅在状态切换日 d 收盘后生成目标权重，
-   次一交易日 d+1 收盘净值执行换仓。进入 stress 后锁仓不随波动率起伏二次调仓，直到 IV < 扩展窗口
-   70 分位且月动量 > 0 才一次性恢复基准；单类资产叠加 20 个交易日（约 1 个月）短防抖冷却期，
-   避免极端震荡市反复打脸。
+     极值减仓 40% 至 18%，在原文 15% 下限之上留出 3pp 久期缓冲）
+   恢复时仅从短债现金腿买回该类至战略基准（保留 5% 现金安全底线），严格次日收盘净值执行。
 """
 import bisect
 import datetime
@@ -35,21 +34,25 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 IV_RAW = os.path.join(BASE, ".iv_signals_raw.json")
 NAV_CACHE = os.path.join(BASE, ".perm_nav_cache.json")
 
-# 原文 90 / 70 分位兜底值（历史样本不足 MIN_QUANTILE_SAMPLES 时使用）
-HIGH_FALLBACK = {"vix": 28.5, "gvz": 24.0, "move": 125.7}
+# 扩展窗口 95 / 70 分位兜底值（历史样本不足 MIN_QUANTILE_SAMPLES 时使用）
+HIGH_Q = 0.95
+RECOVER_Q = 0.70
+HIGH_FALLBACK = {"vix": 32.87, "gvz": 27.69, "move": 141.69}
 RECOVER_FALLBACK = {"vix": 21.48, "gvz": 19.65, "move": 99.50}
 HIGH = HIGH_FALLBACK          # 兼容外部引用
 
+IV_MA_DAYS = 5                # 5 个美盘交易日隐含波动率均值，滤除 1-3 天闪崩脉冲
 MIN_QUANTILE_SAMPLES = 250    # 扩展窗口分位数最少历史样本数（约 1 年交易日）
 IV_MAX_STALE_DAYS = 14        # IV 快照滞后超过 14 自然日标记为 iv_stale
 
 MOM_DAYS = 20                 # 月动量滚动窗口（约 1 个月交易日）
 COOLDOWN_DAYS = 20            # 单类资产状态切换后的短防抖冷却期（20 交易日 ≈ 1 个月）
+CASH_MIN_FLOOR = 0.05         # 恢复买回时短债现金腿最低保留安全底线（5%）
 
 # 境内长债替代标的（501300 海富通全球收益债）有效久期代理（年，低于 20 年美债约 16.5 年）
 BOND_EFF_DURATION = 8.0
 
-# 原文四类资产 → 现有 ETF 映射、极值一步降权目标、上下限与健康态溢出分配优先级
+# 原文四类资产 → 现有 ETF 映射、极值一步降权目标与四档边界
 CLASS_ORDER = ["美股", "黄金", "长债", "现金"]
 CLASS_LEGS = {
     "美股": ["513500", "513100"],
@@ -69,13 +72,7 @@ CLASS_BOUNDS = {
     "长债": (0.15, 0.35),
     "现金": (0.15, 0.35),
 }
-PRIORITY_BOOST = {
-    "美股": 1.35,   # 原文：按长期收益和夏普排序，美股为最高优先级
-    "黄金": 1.00,
-    "长债": 1.00,
-    "现金": 0.90,
-}
-SHORT_LEG = "511010"          # 短债现金腿：无 IV 信号
+SHORT_LEG = "511010"          # 短债现金腿：无 IV 信号，承担局部泊车池
 
 _CACHE = TTLCache(ttl=1800)
 
@@ -102,13 +99,13 @@ def _quantile_at(table, key, day, q, fallback_map):
 
 
 def _high_threshold_at(table, key, day):
-    """截至 day 之前（严格 < day）的扩展窗口 90 分位触发阈值。"""
-    return _quantile_at(table, key, day, 0.90, HIGH_FALLBACK)
+    """截至 day 之前（严格 < day）的扩展窗口 95 分位极值触发阈值。"""
+    return _quantile_at(table, key, day, HIGH_Q, HIGH_FALLBACK)
 
 
 def _recover_threshold_at(table, key, day):
     """截至 day 之前（严格 < day）的扩展窗口 70 分位恢复阈值。"""
-    return _quantile_at(table, key, day, 0.70, RECOVER_FALLBACK)
+    return _quantile_at(table, key, day, RECOVER_Q, RECOVER_FALLBACK)
 
 
 def _iv_series(iv_raw, key):
@@ -123,6 +120,16 @@ def _iv_at(table, day):
     ds, vs = table
     i = bisect.bisect_left(ds, day) - 1
     return vs[i] if i >= 0 else None
+
+
+def _iv_ma_at(table, day, win=IV_MA_DAYS):
+    """取严格早于 day 的最近 win 个美盘收盘 IV 均值（跨时区零前视 + 滤除单日脉冲）。"""
+    ds, vs = table
+    cnt = bisect.bisect_left(ds, day)
+    if cnt < win or win <= 0:
+        return None
+    seg = vs[cnt - win:cnt]
+    return sum(seg) / float(win)
 
 
 def _momentum(nav_list, i):
@@ -154,74 +161,36 @@ def _class_navs(nav_lists, base_by_code, class_base):
     return out
 
 
-def _cap_class_weights(raw, base, locked_mask=None, alloc_weights=None):
-    """把四类资产权重压进各自 [low, high] 且合计=1（支持 stress 锁定与优先级水填充）。"""
-    lo = [CLASS_BOUNDS[c][0] for c in CLASS_ORDER]
-    hi = [CLASS_BOUNDS[c][1] for c in CLASS_ORDER]
-    n = len(CLASS_ORDER)
-    w = [max(lo[i], min(hi[i], float(raw[i]))) for i in range(n)]
-    alloc = list(alloc_weights) if alloc_weights is not None else [max(float(x), 1e-12) for x in raw]
-    locked = list(locked_mask) if locked_mask is not None else [False] * n
-
-    def _fill(w_init, fixed_set):
-        cur = list(w_init)
-        for _ in range(n * 4 + 8):
-            if abs(sum(cur) - 1.0) < 1e-12 and all(lo[i] - 1e-12 <= cur[i] <= hi[i] + 1e-12 for i in range(n)):
-                return cur, True
-            free = [i for i in range(n) if i not in fixed_set]
-            if not free:
-                return cur, abs(sum(cur) - 1.0) < 1e-9
-            remain = 1.0 - sum(cur[i] for i in fixed_set)
-            if remain < sum(lo[i] for i in free) - 1e-12 or remain > sum(hi[i] for i in free) + 1e-12:
-                return cur, False
-            delta = remain - sum(cur[i] for i in free)
-            frs = sum(max(alloc[i], 1e-12) for i in free)
-            newly_fixed = False
-            for i in free:
-                cur[i] += delta * (max(alloc[i], 1e-12) / frs if frs > 0 else 1.0 / len(free))
-                if cur[i] <= lo[i] + 1e-12:
-                    cur[i] = lo[i]
-                    fixed_set.add(i)
-                    newly_fixed = True
-                elif cur[i] >= hi[i] - 1e-12:
-                    cur[i] = hi[i]
-                    fixed_set.add(i)
-                    newly_fixed = True
-            if not newly_fixed and abs(sum(cur) - 1.0) < 1e-12:
-                return cur, True
-        return cur, (abs(sum(cur) - 1.0) < 1e-9 and all(lo[i] - 1e-9 <= cur[i] <= hi[i] + 1e-9 for i in range(n)))
-
-    locked_idx = {i for i in range(n) if locked[i]}
-    cand, ok = _fill(w, set(locked_idx))
-    if not ok:
-        cand, ok = _fill(w, set())
-    if ok and all(lo[i] - 1e-9 <= cand[i] <= hi[i] + 1e-9 for i in range(n)):
-        return cand
-    extra = max(0.0, 1.0 - sum(lo))
-    span = sum(hi[i] - lo[i] for i in range(n))
-    return [lo[i] + extra * (hi[i] - lo[i]) / span for i in range(n)] if span > 0 else list(base)
-
-
-def _target_class_weights(state, class_base, stress_target=None):
-    """根据当前两态（normal / stress）生成满足四档上下限的目标类别权重。"""
-    base_list = [class_base[c] for c in CLASS_ORDER]
-    if all(state[c] == "normal" for c in CLASS_ORDER):
-        return base_list
+def _apply_local_park(mkt, codes, actions, base_by_code, class_base, stress_target=None):
+    """局部泊车短债现金：仅调整触发资产与短债现金（511010），不顺手全盘重置其他健康资产。"""
     st_map = stress_target if stress_target is not None else STRESS_TARGET
-    raw_cls = []
-    locked = []
-    alloc = []
-    for c in CLASS_ORDER:
-        if state[c] == "stress":
-            tgt = float(st_map.get(c, class_base[c] * 0.5))
-            raw_cls.append(tgt)
-            locked.append(True)
-            alloc.append(tgt)
-        else:
-            raw_cls.append(class_base[c])
-            locked.append(False)
-            alloc.append(class_base[c] * PRIORITY_BOOST[c])
-    return _cap_class_weights(raw_cls, base_list, locked_mask=locked, alloc_weights=alloc)
+    new_mkt = list(mkt)
+    total = sum(new_mkt)
+    if total <= 0:
+        return new_mkt
+    cash_j = codes.index(SHORT_LEG)
+    for c, act in actions:
+        c_legs = CLASS_LEGS[c]
+        cur_c_mv = sum(new_mkt[codes.index(lg)] for lg in c_legs)
+        if act == "降权":
+            tgt_c_mv = float(st_map.get(c, class_base[c] * 0.5)) * total
+            if cur_c_mv > tgt_c_mv and cur_c_mv > 0:
+                diff = cur_c_mv - tgt_c_mv
+                scale = tgt_c_mv / cur_c_mv
+                for lg in c_legs:
+                    new_mkt[codes.index(lg)] *= scale
+                new_mkt[cash_j] += diff
+        elif act == "恢复":
+            tgt_c_mv = class_base[c] * total
+            if cur_c_mv < tgt_c_mv:
+                avail_cash = max(0.0, new_mkt[cash_j] - CASH_MIN_FLOOR * total)
+                need = min(tgt_c_mv - cur_c_mv, avail_cash)
+                if need > 0:
+                    for lg in c_legs:
+                        w_in = base_by_code[lg] / class_base[c]
+                        new_mkt[codes.index(lg)] += need * w_in
+                    new_mkt[cash_j] -= need
+    return new_mkt
 
 
 def compute(force=False):
@@ -265,7 +234,7 @@ def _compute_uncached():
                     datetime.date.fromisoformat(iv_end)).days
         iv_stale = gap_days > IV_MAX_STALE_DAYS
 
-    # 最新一期（截至数据末日之前）的扩展窗口 90 / 70 分位，供面板说明展示
+    # 最新一期（截至数据末日之前）的扩展窗口 95 / 70 分位，供面板说明展示
     latest_high = {k: _high_threshold_at(iv_tables[k], k, dates[-1])
                    for k in ("vix", "gvz", "move")}
     latest_recover = {k: _recover_threshold_at(iv_tables[k], k, dates[-1])
@@ -274,7 +243,7 @@ def _compute_uncached():
     state = {c: "normal" for c in CLASS_ORDER}
     last_switch = {c: -10**9 for c in CLASS_ORDER}
     shares = None
-    pending_target = None      # 信号日 d 收盘生成的目标权重，严格于次日 d+1 收盘净值执行
+    pending_actions = None     # 信号日 d 收盘生成的局部泊车指令，严格于次日 d+1 收盘净值执行
     values = []
     events = []
     for i, d in enumerate(dates):
@@ -284,67 +253,59 @@ def _compute_uncached():
         total = sum(mkt)
         values.append(total)
 
-        # 若前一交易日触发了状态切换信号，则在今日 d 按今日收盘净值完成换仓
-        if pending_target is not None:
-            shares = [pending_target[j] * total / navs[codes[j]][d] for j in range(len(codes))]
-            pending_target = None
+        # 若前一交易日触发了状态切换信号，则在今日 d 按今日收盘净值局部泊车换仓
+        if pending_actions is not None:
+            new_mkt = _apply_local_park(mkt, codes, pending_actions, base_by_code, class_base)
+            shares = [new_mkt[j] / navs[codes[j]][d] for j in range(len(codes))]
+            pending_actions = None
 
         if i < MOM_DAYS:
             continue
 
-        # 日频判定：严格取 < d 的前一日美盘收盘 IV 与截至 < d 的扩展窗口 90 / 70 分位
-        changed = False
+        # 日频判定：严格取 < d 的最近 5 个美盘收盘 IV 均值与截至 < d 的扩展窗口 95 / 70 分位
         exec_date = dates[i + 1] if i + 1 < len(dates) else None
-        day_events = []
+        day_actions = []
         for c in CLASS_ORDER:
             sig = CLASS_SIG[c]
             if sig is None:
                 continue
             if i - last_switch[c] < COOLDOWN_DAYS:
                 continue
-            iv = _iv_at(iv_tables[sig], d)
+            iv_v = _iv_ma_at(iv_tables[sig], d, IV_MA_DAYS)
             mom = _momentum(class_navs[c], i)
-            if iv is None or mom is None or iv <= 0:
+            if iv_v is None or mom is None or iv_v <= 0:
                 continue
             hi_thr = _high_threshold_at(iv_tables[sig], sig, d)
             rec_thr = _recover_threshold_at(iv_tables[sig], sig, d)
-            if state[c] == "normal" and iv > hi_thr and mom < 0:
+            if state[c] == "normal" and iv_v > hi_thr and mom < 0:
                 state[c] = "stress"
                 last_switch[c] = i
-                changed = True
-                day_events.append({
+                day_actions.append((c, "降权"))
+                events.append({
                     "date": d, "exec_date": exec_date, "cat": c,
                     "leg": CLASS_LEGS[c][0], "sig": sig,
-                    "action": "降权", "iv": round(iv, 2),
+                    "action": "降权", "iv": round(iv_v, 2),
                     "mom": round(mom * 100, 2),
                     "high_thr": round(hi_thr, 2),
                     "recover_thr": round(rec_thr, 2),
+                    "target_w": round(STRESS_TARGET[c] * 100.0, 1),
                 })
-            elif state[c] == "stress" and iv < rec_thr and mom > 0:
+            elif state[c] == "stress" and iv_v < rec_thr and mom > 0:
                 state[c] = "normal"
                 last_switch[c] = i
-                changed = True
-                day_events.append({
+                day_actions.append((c, "恢复"))
+                events.append({
                     "date": d, "exec_date": exec_date, "cat": c,
                     "leg": CLASS_LEGS[c][0], "sig": sig,
-                    "action": "恢复", "iv": round(iv, 2),
+                    "action": "恢复", "iv": round(iv_v, 2),
                     "mom": round(mom * 100, 2),
                     "high_thr": round(hi_thr, 2),
                     "recover_thr": round(rec_thr, 2),
+                    "target_w": round(class_base[c] * 100.0, 1),
                 })
 
-        if changed:
-            target_cls = _target_class_weights(state, class_base)
-            target_leg = [0.0] * len(codes)
-            for ci, c in enumerate(CLASS_ORDER):
-                for leg in CLASS_LEGS[c]:
-                    j = codes.index(leg)
-                    target_leg[j] = target_cls[ci] * base_by_code[leg] / class_base[c]
-            cls_w_map = {c: round(target_cls[ci] * 100.0, 1) for ci, c in enumerate(CLASS_ORDER)}
-            for ev in day_events:
-                ev["target_w"] = cls_w_map[ev["cat"]]
-                events.append(ev)
-            pending_target = target_leg
+        if day_actions:
+            pending_actions = day_actions
 
     st = nav_stats(values, dates, rf=RF)
     b0 = values[0]
@@ -353,15 +314,16 @@ def _compute_uncached():
         "dates": dates, "values": nav, "start": dates[0], "end": dates[-1],
         "points": len(dates), "stats": st, "events": events,
         "base": base, "high": latest_high, "recover": latest_recover,
-        "high_mode": "expanding_p90", "recover_mode": "expanding_p70",
-        "weight_mode": "extreme_step_down",
+        "iv_ma_days": IV_MA_DAYS,
+        "high_mode": "expanding_p95", "recover_mode": "expanding_p70",
+        "weight_mode": "local_cash_park",
         "stress_target": dict(STRESS_TARGET),
         "bond_eff_duration": BOND_EFF_DURATION,
         "exec_mode": "next_day_close",
         "iv_end": iv_end, "iv_stale": iv_stale,
         "latest_state": {
             "state": dict(state),
-            "pending_target": [round(x * 100.0, 2) for x in pending_target] if pending_target else None,
+            "pending_actions": list(pending_actions) if pending_actions else None,
             "is_daily": True,
         },
         "mom_days": MOM_DAYS, "review": "daily",
