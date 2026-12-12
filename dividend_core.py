@@ -343,6 +343,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
     px_nav = INITIAL
     prev_total = INITIAL
     rebal_count = 0
+    rebal_events = []
     last_q = ""
 
     for d in dates:
@@ -418,12 +419,14 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
                             tgt_mv[c] *= scale
                 sell_cost = p["fee_rate"] + p.get("stamp_tax", 0.0)
                 band_mv = total * p["rebal_band"]
+                q_trims, q_adds = [], []
                 for c in tradable:
                     diff = shares[c] * px[c] - tgt_mv[c]
                     if diff > band_mv:
                         shares[c] -= diff / px[c]
                         cash += diff * (1.0 - sell_cost)
                         rebal_count += 1
+                        q_trims.append("{} {}".format(c, info[c]["name"]))
                 for c in tradable:
                     need = tgt_mv[c] - shares[c] * px[c]
                     if need > band_mv and cash > 1e-6:
@@ -437,6 +440,10 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
                         shares[c] = old_q + add_q
                         cash -= spend * (1.0 + p["fee_rate"])
                         rebal_count += 1
+                        q_adds.append("{} {}".format(c, info[c]["name"]))
+                if q_trims or q_adds:
+                    rebal_events.append({"date": d, "trims": q_trims, "adds": q_adds,
+                                         "count": len(q_trims) + len(q_adds)})
 
         sold_today = False
         for code in list(shares):
@@ -646,6 +653,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
         },
         "trades": trades,
         "trade_count": len(trades),
+        "rebal_events": rebal_events[-12:],
         "params": p,
         "notes": NOTES,
         "updated": datetime.date.today().isoformat(),
