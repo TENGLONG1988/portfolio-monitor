@@ -175,6 +175,35 @@ def compute_once():
     return results, store, sorted(set(stale))
 
 
+def _compute_from_snap():
+    """纯内存从 snapshot.json 构造首屏真值（0 网络请求），供冷启动瞬时出屏。"""
+    if SNAP is None:
+        return [], {"combos": {}, "updated_at": ""}, []
+    results = []
+    store = {"updated_at": SNAP.get("as_of", ""), "combos": {}, "backfilled": []}
+    for name in COMBO_NAMES:
+        c = SNAP["combos"][name]
+        cfg = {"funds": c["funds"]}
+        dev = core._recompute_dev(cfg, c["actual"])
+        last_d = c.get("last_nav_date", SNAP.get("as_of", ""))
+        results.append({
+            "combo": name, "cfg": cfg, "date": last_d,
+            "dev": dev, "new_actual": c["actual"],
+            "funds_state": c["funds_state"],
+        })
+        hist = list(c.get("history") or [])
+        init_date = hist[0]["date"] if hist else ""
+        store["combos"][name] = {
+            "funds_state": c["funds_state"],
+            "history": hist,
+            "actual": c["actual"],
+            "last_nav_date": last_d,
+            "init_date": init_date,
+            "backfilled": False,
+        }
+    return results, store, []
+
+
 def _backfill_dev_history(c, cache):
     """history 点数不足时，用恒定份额 + 本次已抓净值回测每日偏离率序列。"""
     funds_state = c.get("funds_state", {})
@@ -456,11 +485,13 @@ def _safe_call(fn):
         return None
 
 
-def _collect_ops(results, mgr, cached_only=False):
+def _collect_ops(results, mgr, cached_only=False, include_slow=True):
     """并发汇总全站各监控模块的操作指令（单模块异常降级；cached_only 供冷启动极速首屏）。"""
     def _load_div():
         import dividend_core as dv
-        return dv._CACHE.peek() if cached_only else dv.compute()
+        if cached_only or not include_slow:
+            return dv._CACHE.peek()
+        return dv.compute()
 
     def _load_ubd():
         import usd_bond_duration_core as ubd
@@ -476,9 +507,10 @@ def _collect_ops(results, mgr, cached_only=False):
         }
     else:
         tasks = {
-            "rf": roll_futures_core.compute,
-            "perm": permanent_core.compute,
-            "iv": iv_momentum_core.compute,
+            "rf": (roll_futures_core._CACHE.peek if not include_slow else roll_futures_core.compute),
+            "perm": (permanent_core._CACHE.peek if not include_slow else permanent_core.compute),
+            "iv": (iv_momentum_core._CACHE.peek if (not include_slow and hasattr(iv_momentum_core, "_CACHE"))
+                   else iv_momentum_core.compute),
             "div": _load_div,
             "ubd": _load_ubd,
         }
@@ -605,30 +637,29 @@ def _mgr_snapshot(cached_only=False):
     }
 
 
-def _render_page_bytes(path, fast_boot=False):
+def _render_page_bytes(path, fast_boot=False, include_slow=True):
     """现算指定页面并返回 (raw_utf8_bytes, pre_gz_bytes, etag)；失败直接抛异常，不缓存。"""
     if path == "/":
-        if SNAP is not None:
-            if fast_boot:
-                results, store, stale = compute_once()
-                mgr = _mgr_snapshot(cached_only=True)
-                ops = _collect_ops(results, mgr, cached_only=True)
-                ng = newgen_core._CACHE.peek() if hasattr(newgen_core, "_CACHE") else None
-            else:
-                with ThreadPoolExecutor(max_workers=3) as ex:
-                    f_combo = ex.submit(compute_once)
-                    f_mgr = ex.submit(_safe_call, _mgr_snapshot)
-                    f_ng = ex.submit(_safe_call, newgen_core.compute)
-                    results, store, stale = f_combo.result()
-                    mgr = f_mgr.result()
-                    ng = f_ng.result()
-                ops = _collect_ops(results, mgr, cached_only=False)
+        if fast_boot:
+            # 零网络冷启动首屏：直接用 snapshot.json 已知真值纯内存出屏（< 50ms），绝不阻塞等东财接口
+            results, store, stale = _compute_from_snap()
+            mgr = _mgr_snapshot(cached_only=True)
+            ops = _collect_ops(results, mgr, cached_only=True, include_slow=False)
+            ng = newgen_core._CACHE.peek() if hasattr(newgen_core, "_CACHE") else None
+        elif SNAP is not None:
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                f_combo = ex.submit(compute_once)
+                f_mgr = ex.submit(_safe_call, _mgr_snapshot)
+                f_ng = ex.submit(_safe_call, newgen_core.compute)
+                results, store, stale = f_combo.result()
+                mgr = f_mgr.result()
+                ng = f_ng.result()
+            ops = _collect_ops(results, mgr, cached_only=False, include_slow=include_slow)
         else:
             results, store, stale = [], {"combos": {}, "updated_at": ""}, []
-            mgr = _mgr_snapshot(cached_only=fast_boot)
-            ops = _collect_ops(results, mgr, cached_only=fast_boot)
-            ng = (newgen_core._CACHE.peek() if (fast_boot and hasattr(newgen_core, "_CACHE"))
-                  else _safe_call(newgen_core.compute))
+            mgr = _mgr_snapshot(cached_only=False)
+            ops = _collect_ops(results, mgr, cached_only=False, include_slow=include_slow)
+            ng = _safe_call(newgen_core.compute)
         html = render_html(results, store, mgr=mgr, active="/", stale=stale, ng=ng, ops=ops)
     elif path == "/permanent":
         perm = permanent_core.compute()
@@ -691,17 +722,18 @@ def _render_page_bytes(path, fast_boot=False):
     return raw, gz, etag
 
 
-def get_page_cached(path, force=False):
+def get_page_cached(path, force=False, include_slow=True):
     """无锁阻塞 SWR 页面缓存（含预压缩 gzip 字节与 ETag），异常保留旧值不中断服务。"""
     cache = _PAGE_CACHES[path]
     if force:
-        return cache.refresh(lambda: _render_page_bytes(path, fast_boot=False))
+        return cache.refresh(lambda: _render_page_bytes(path, fast_boot=False, include_slow=include_slow))
     if path == "/" and cache.peek() is None:
-        # 纯空冷启动首屏：先在秒级返回组合监控首屏，同时异步补全全站操作指令与新生代回测
+        # 纯空冷启动首屏：0 网络请求纯内存瞬时出屏，同时异步单飞拉取实盘净值
         res = cache.get_or_compute(lambda: _render_page_bytes("/", fast_boot=True), force=False)
-        cache.trigger_refresh(lambda: _render_page_bytes("/", fast_boot=False))
+        cache.trigger_refresh(lambda: _render_page_bytes("/", fast_boot=False, include_slow=False))
         return res
-    return cache.get_swr(lambda: _render_page_bytes(path, fast_boot=False))
+    bg_slow = False if path == "/" else True
+    return cache.get_swr(lambda: _render_page_bytes(path, fast_boot=False, include_slow=bg_slow))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -851,12 +883,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _warmup_all():
-    """后台无阻塞预热与定时保鲜全部 6 个页面：首页组合监控优先，慢模块不阻塞快页。"""
-    fast_pages = ("/usd-bond", "/basis", "/dual", "/permanent")
+    """后台错峰无阻塞预热与定时保鲜：低并发防 GIL 与接口限流争抢，首页实盘优先。"""
+    time.sleep(1.5)
+    sub_pages = ("/usd-bond", "/basis", "/dual", "/permanent")
 
-    def warm_one(p):
+    def warm_one(p, include_slow=True):
         try:
-            get_page_cached(p, force=True)
+            get_page_cached(p, force=True, include_slow=include_slow)
             return True
         except Exception as exc:
             print("warmup {} failed: {}".format(p, exc), flush=True)
@@ -864,20 +897,16 @@ def _warmup_all():
 
     first_round = True
     while True:
-        # 1. 独立后台线程预热 /dividend（若无磁盘缓存耗时较长，绝不阻塞其余 5 页）
-        div_f = None
-        with ThreadPoolExecutor(max_workers=5) as ex:
-            div_f = ex.submit(warm_one, "/dividend")
-            list(ex.map(warm_one, fast_pages))
-            # 2. 4 个快页就绪后立即刷新首页 `/`（组合监控优先就绪）
-            if _PAGE_CACHES["/"].peek() is None:
-                try:
-                    get_page_cached("/", force=False)
-                except Exception:
-                    pass
-            # 3. 待 /dividend 完成后再做一次全量首页保鲜，纳入股息率操作指令
-            div_f.result()
-        warm_one("/")
+        # 1. 独占通道先刷新首页 `/` 实盘净值（不与 /permanent、/dividend 抢 GIL 和东财限流）
+        warm_one("/", include_slow=False)
+        # 2. 低并发（max_workers=2）错峰预热 4 个快页，避免 5 线程并发抢 GIL
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            list(ex.map(lambda p: warm_one(p, include_slow=True), sub_pages))
+        # 3. 4 个快页入缓存后快速回刷一次首页操作指令（全命中内存，毫秒级）
+        warm_one("/", include_slow=False)
+        # 4. 最后单线程隔离预热最耗 CPU 的 /dividend，完成后再合入首页
+        if warm_one("/dividend", include_slow=True):
+            warm_one("/", include_slow=True)
         print("warmup pages done (round={})".format("init" if first_round else "refresh"),
               flush=True)
         first_round = False
@@ -893,6 +922,12 @@ class _FastHTTPServer(ThreadingHTTPServer):
 def main():
     port = int(os.environ.get("PORT", "3000"))
     loaded = _preload_disk_pages()
+    # 监听前即用 snapshot.json 纯内存预填首页 `/`，确保无磁盘缓存的首次冷访问也 < 5ms
+    if _PAGE_CACHES["/"].peek() is None:
+        try:
+            _PAGE_CACHES["/"].seed(_render_page_bytes("/", fast_boot=True), ts=0.0)
+        except Exception as exc:
+            print("seed / fast_boot failed: {}".format(exc), flush=True)
     srv = _FastHTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=_warmup_all, name="warmup-pages", daemon=True).start()
     print("serving on 0.0.0.0:{} as_of={} combos={} disk_pages={}".format(
