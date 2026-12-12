@@ -16,6 +16,7 @@ SCRIPTS = [
     "audit_usd_bond.py",
     "audit_dividend.py",
     "audit_iv_momentum.py",
+    "audit_ops_center.py",
 ]
 
 failed = []

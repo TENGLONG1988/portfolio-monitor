@@ -5,6 +5,7 @@ __pycache__/
 .page_cache/
 .mem_report.html
 snapshot*.json
+.ops_history.json
 *.log
 *.tmp
 
