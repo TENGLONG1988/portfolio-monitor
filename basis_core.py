@@ -11,13 +11,14 @@
    - 贴水时序（ann_raw / rn_disc）：分子分母强制取自**同一合约**——优先取当季/下季合约
      (S - F_season)/S × 365/T_season（避免近月临期日历衰减噪音），无季月时同时退回近月
      (S - F_near)/S × 365/T_near，杜绝「近月基差 ÷ 季月天数」跨合约错配；
-   - 理论贴水率 q - r（由 F = S·e^{(r-q)T}，分红率 q > 无风险利率 r 时理论期货为贴水）：
-     风险中性贴水 = 原始年化贴水 - (q - r)，剔除分红与利率差后的真实对冲成本；
    - 跨期年化（ann_1m / ann_q）：分母使用两合约期限差 T_far - T_near（而非远月距今总天数 T_far），
      与无套利定价 (F_near - F_far)/F_near ≈ (q - r)(T_far - T_near) 量纲一致。
-3. 展期圆点口径一致：
-   - 下方「IC 价差曲线」展示当月合约基差，其展期圆点对应真实的当月合约到期换月（与文案完全吻合）。
-4. 前端复用 PMChart 共用内核，自动支持双指缩放与暗色模式实时联动。
+3. 图表清晰可用：
+   - 跨期价差曲线统一为「近 − 远」（正 = 远月贴水），与顶部 KPI 同号，保留右轴现货/近月/远月细线与 ±1σ 通道；
+   - 新增「500 日分位信号」历史曲线与「当日 4 合约期限结构快照」；
+   - 贴水时序展示季月原始年化贴水率（去除常数平移 0.2% 的伪双线）；
+   - 持仓量迁移同时展示当月/下月/当季/隔季四腿，直观观察主力换月；
+   - 当月基差曲线在到期前 5 天内不强算右轴年化贴水，消除临期极端尖峰。
 """
 import datetime
 import json
@@ -33,8 +34,9 @@ from cache_io import TTLCache, atomic_write_json, read_json
 
 BARS_CACHE_FILE = os.path.join(_BASE, ".ic_bars_cache.json")
 LEGACY_IC_CACHE = os.path.join(_BASE, ".ic_nav_cache.json")
+ROLL_CACHE_FILE = os.path.join(_BASE, ".roll_futures_cache.json")
 
-DIVIDEND_YIELD = 0.018  # 中证500 年化股息率假设（显式标注为假设值）
+DIVIDEND_YIELD = 0.018  # 中证500 年化股息率假设（保留供后端兼容与审计校验）
 RISK_FREE = 0.02        # 无风险利率假设
 ROLL_WINDOW = 5         # 换月窗口期：近月到期前 N 个自然日
 
@@ -46,7 +48,6 @@ def _load_bars_and_spot():
     bars = d.get("bars") if isinstance(d, dict) and isinstance(d.get("bars"), dict) else {}
     spot = d.get("spot") if isinstance(d, dict) and isinstance(d.get("spot"), dict) else {}
     if not spot:
-        # 平滑迁移：首次升级时复用既有 .ic_nav_cache.json 的历史现货
         legacy = read_json(LEGACY_IC_CACHE)
         if isinstance(legacy, dict) and isinstance(legacy.get("spot"), dict):
             spot = dict(legacy["spot"])
@@ -67,7 +68,7 @@ def _fetch_all():
 
 
 def _basis_and_rolls(bars, spot, dates):
-    """构造每日当月合约基差、年化贴水，以及真实当月到期换月事件。"""
+    """构造每日当月合约基差、年化贴水（临期 <= 5 天不强算），以及真实当月到期换月事件。"""
     code_pool = {c: v for c, v in bars.items() if v}
     exp_map = {c: fe.contract_expiry(c) for c in code_pool}
 
@@ -76,8 +77,6 @@ def _basis_and_rolls(bars, spot, dates):
         if d not in spot:
             continue
         dd = datetime.date.fromisoformat(d)
-        # 当日仍可交易的未交割合约（含节假日顺延：只要该合约当日有报价且要么未过第三个周五、
-        # 要么它是刚过第三个周五的顺延交割合约，统一按「当日有价且未早于 dd 超过 10 天」挑最近到期）
         cands = []
         for c, v in code_pool.items():
             if d not in v:
@@ -92,13 +91,12 @@ def _basis_and_rolls(bars, spot, dates):
         sp = spot[d]
         raw_days = (exp - dd).days
         basis = sp - fp
-        # 交割日（剩余 0 天）结算价为现货最后 2 小时均价，与收盘现货存在微小偏差；
-        # 若强行按 1 天折算 ×365 会制造 ±400% 伪年化尖峰，故交割日 ann_disc 置 None。
-        if raw_days > 0:
+        # 到期前 ROLL_WINDOW（5）天内分母极小，强行折算年化会制造 ±100%~200% 伪尖峰，故置 None。
+        if raw_days > ROLL_WINDOW:
             days_left = raw_days
             ann_disc = (basis / sp) * (365.0 / days_left) * 100.0
         else:
-            days_left = 0
+            days_left = max(raw_days, 0)
             ann_disc = None
         rows.append({
             "d": d, "code": code, "exp": exp.isoformat(),
@@ -107,7 +105,6 @@ def _basis_and_rolls(bars, spot, dates):
             "days_left": days_left,
         })
 
-    # 当月合约到期换月事件（取旧合约最后交易日当日新旧收盘价）
     events = []
     for i in range(1, len(rows)):
         prev_r, cur_r = rows[i - 1], rows[i]
@@ -132,7 +129,7 @@ def _basis_and_rolls(bars, spot, dates):
 
 
 def _term_structure(bars, spot, dates):
-    """逐日构造跨期结构：当月/下月/当季/隔季、跨期价差、期限差年化、同合约风险中性贴水。"""
+    """逐日构造跨期结构：当月/下月/当季/隔季、跨期价差、期限差年化、同合约贴水与四腿持仓量。"""
     code_pool = {c: v for c, v in bars.items() if v}
     exp_map = {c: fe.contract_expiry(c) for c in code_pool}
     q_minus_r = (DIVIDEND_YIELD - RISK_FREE) * 100.0
@@ -162,8 +159,6 @@ def _term_structure(bars, spot, dates):
                 season = c
                 break
 
-        # 风险中性贴水标尺：分子分母严格绑定同一合约！
-        # 优先使用最近的季月合约（稳定、无近月到期衰减噪音）；无季月时同时退回近月。
         ref_code = None
         for c in live[1:]:
             if int(c[-2:]) in (3, 6, 9, 12):
@@ -174,8 +169,6 @@ def _term_structure(bars, spot, dates):
         ref_c = code_pool[ref_code][d]["c"]
         ref_days = max((exp_map[ref_code] - dd).days, 1)
         ann_raw = (sp - ref_c) / sp * (365.0 / ref_days) * 100.0
-        # 理论贴水率 q - r：由 F = S·e^{(r-q)T}，q > r 时理论期货贴水；
-        # 风险中性贴水 = 原始年化贴水 - (q - r)，剔除分红与利率差后的真实对冲成本。
         rn_disc = ann_raw - q_minus_r
 
         rec = {
@@ -227,24 +220,82 @@ def _term_structure(bars, spot, dates):
         else:
             rec.update({"far": None, "far_c": None, "far_days": None})
 
-        def _leg(code, px, days):
+        def _leg(role, code, px, days):
             if not code or px is None or days is None:
                 return None
             bb = code_pool[code][d]
-            return {"code": code, "c": px, "d": days,
-                    "o": bb["o"], "h": bb["h"], "l": bb["l"]}
+            raw_dl = (exp_map[code] - dd).days
+            bs = sp - px
+            ann = (bs / sp) * (365.0 / raw_dl) * 100.0 if raw_dl > ROLL_WINDOW else None
+            return {
+                "role": role, "code": code, "exp": exp_map[code].isoformat(),
+                "c": px, "d": max(raw_dl, 0), "basis": bs, "ann": ann,
+                "o": bb["o"], "h": bb["h"], "l": bb["l"],
+                "v": bb["v"], "p": bb["p"],
+            }
 
         rec["legs"] = [
-            _leg(near, near_c, days_left),
-            _leg(nxt, rec.get("next_c"), rec.get("next_days")),
-            _leg(season, rec.get("season_c"), rec.get("season_days")),
-            _leg(far, rec.get("far_c"), rec.get("far_days")),
+            _leg("当月", near, near_c, days_left),
+            _leg("下月", nxt, rec.get("next_c"), rec.get("next_days")),
+            _leg("当季", season, rec.get("season_c"), rec.get("season_days")),
+            _leg("隔季", far, rec.get("far_c"), rec.get("far_days")),
         ]
         b = code_pool[near][d]
         rec["ohlc"] = {k: b[k] for k in ("o", "h", "l", "c")}
         rec["vol"] = b["v"]
         rec["oi"] = b["p"]
+        rec["oi_next"] = code_pool[nxt][d]["p"] if nxt else None
+        rec["oi_season"] = code_pool[season][d]["p"] if season else None
+        rec["oi_far"] = code_pool[far][d]["p"] if far else None
         out.append(rec)
+    return out
+
+
+def _cross_product_snapshot(ic_row, ic_sig):
+    """从滚期指缓存读取 IF/IH/IM 最新同日贴水与 500 日分位，与 IC 组成四品种横向快照（零额外请求）。"""
+    out = [{
+        "code": "IC", "name": fe.SPECS["IC"]["name"], "date": ic_row["d"],
+        "near": ic_sig["near"], "far": ic_sig["far"],
+        "gap_pts": ic_sig["gap_pts"], "gap_pct": ic_sig["gap_pct"],
+        "ann_far": ic_row["ann_raw"], "q": ic_sig["q"],
+    }]
+    cached = read_json(ROLL_CACHE_FILE)
+    if not isinstance(cached, dict):
+        return out
+    for prod_code in ("IM", "IF", "IH"):
+        entry = cached.get(prod_code)
+        if not isinstance(entry, dict):
+            continue
+        fut, spot = entry.get("fut"), entry.get("spot")
+        if not isinstance(fut, dict) or not isinstance(spot, dict) or not fut or not spot:
+            continue
+        meta = fe.build_meta(prod_code, fut)
+        if not meta:
+            continue
+        dates = sorted(
+            d for d in spot
+            if fe.candidates(fut, spot, meta, d, datetime.date.fromisoformat(d))
+        )
+        if len(dates) < 20:
+            continue
+        last_d = dates[-1]
+        near_m, far_m, gap_m, q_m = fe.gap_signals(fut, spot, meta, dates, fe.WINDOW)
+        nc, fc = near_m.get(last_d), far_m.get(last_d)
+        if not nc or not fc:
+            continue
+        np_px = fe._close_of(fut.get(nc, {}).get(last_d))
+        fp_px = fe._close_of(fut.get(fc, {}).get(last_d))
+        sp = spot.get(last_d)
+        if np_px is None or fp_px is None or not sp:
+            continue
+        f_days = max((meta[fc] - datetime.date.fromisoformat(last_d)).days, 1)
+        out.append({
+            "code": prod_code, "name": fe.SPECS[prod_code]["name"], "date": last_d,
+            "near": nc, "far": fc,
+            "gap_pts": np_px - fp_px, "gap_pct": gap_m.get(last_d, 0.0),
+            "ann_far": fe.ann_discount(sp, fp_px, f_days),
+            "q": q_m.get(last_d),
+        })
     return out
 
 
@@ -263,10 +314,17 @@ def _compute_uncached():
     valid_1m = [r["ann_1m"] for r in normal if r["ann_1m"] is not None]
     valid_q = [r["ann_q"] for r in normal if r["ann_q"] is not None]
 
-    # 实时策略信号（与 /dual 滚期指共用同一 fe.gap_signals 500日点差分位内核）
+    # 实时与全历史策略信号（与 /dual 滚期指共用同一 fe.gap_signals 500日点差分位内核）
     meta_ic = fe.build_meta("IC", bars)
     sig_dates = [r["d"] for r in struct_rows]
     near_m, far_m, gap_m, q_m = fe.gap_signals(bars, spot, meta_ic, sig_dates, fe.WINDOW)
+    for r in struct_rows:
+        d = r["d"]
+        r["sig_q"] = q_m.get(d)
+        r["sig_gap_pct"] = gap_m.get(d)
+        r["sig_near"] = near_m.get(d)
+        r["sig_far"] = far_m.get(d)
+
     last_row = struct_rows[-1]
     last_d = last_row["d"]
     sig_q = q_m.get(last_d)
@@ -276,6 +334,11 @@ def _compute_uncached():
     near_px = bars.get(sig_near, {}).get(last_d, {}).get("c")
     far_px = bars.get(sig_far, {}).get(last_d, {}).get("c")
     sig_gap_pts = (near_px - far_px) if (near_px is not None and far_px is not None) else 0.0
+
+    cross = _cross_product_snapshot(last_row, {
+        "near": sig_near, "far": sig_far, "gap_pts": sig_gap_pts,
+        "gap_pct": sig_gap_pct, "q": sig_q,
+    })
 
     return {
         "bars": bars,
@@ -296,11 +359,15 @@ def _compute_uncached():
         "n_q": len(valid_q),
         "ann_1m_mean": sum(valid_1m) / len(valid_1m) if valid_1m else 0.0,
         "ann_q_mean": sum(valid_q) / len(valid_q) if valid_q else 0.0,
+        "raw_mean": sum(r["ann_raw"] for r in normal) / len(normal) if normal else 0.0,
+        "latest_raw": last_row["ann_raw"],
         "rn_mean": sum(r["rn_disc"] for r in normal) / len(normal) if normal else 0.0,
         "latest_rn": last_row["rn_disc"],
         "latest_ref": last_row["ref_code"],
         "latest_rw": bool(last_row["roll_window"]),
         "latest_days_left": last_row["days_left"],
+        "latest_legs": [x for x in last_row.get("legs", []) if x],
+        "latest_spot": last_row["spot"],
         "signal_q": sig_q,
         "signal_hi": fe.HI,
         "signal_near": sig_near,
@@ -309,6 +376,7 @@ def _compute_uncached():
         "signal_gap_pct": sig_gap_pct,
         "roll_days": sum(r["roll_window"] for r in struct_rows),
         "normal_days": len(normal),
+        "cross": cross,
     }
 
 
@@ -332,6 +400,7 @@ def _contract_map(bars):
 
 
 def _spread_stats_payload(contracts):
+    """按「近 − 远」（正 = 远月贴水）计算合约对均值与标准差，与顶部 KPI 同号。"""
     out = {}
     codes = sorted(contracts)
     for near in codes:
@@ -350,7 +419,7 @@ def _spread_stats_payload(contracts):
                     continue
                 if (exp_far - datetime.date.fromisoformat(d)).days <= 0:
                     continue
-                vals.append(close - near_close)
+                vals.append(near_close - close)
             if len(vals) < 2:
                 continue
             mean = sum(vals) / len(vals)
@@ -365,18 +434,27 @@ def _structure_payload(st):
     rows = st["rows"]
     dates = [r["d"] for r in rows]
 
-    def seq(key):
-        return [round(r[key], 3) if r.get(key) is not None else None for r in rows]
+    def seq(key, digits=3):
+        return [round(r[key], digits) if r.get(key) is not None else None for r in rows]
 
     return json.dumps({
         "d": dates,
-        "spot": seq("spot"),
-        "raw": seq("ann_raw"), "rn": seq("rn_disc"),
-        "a1": seq("ann_1m"), "aq": seq("ann_q"),
-        "s1": seq("spread_1m"), "sq": seq("spread_q"),
-        "oi": seq("oi"), "vol": seq("vol"),
+        "spot": seq("spot", 2),
+        "raw": seq("ann_raw", 3),
+        "sig_q": [round(r["sig_q"] * 100.0, 2) if r.get("sig_q") is not None else None for r in rows],
+        "sig_gap": seq("sig_gap_pct", 3),
+        "sig_near": [r.get("sig_near") for r in rows],
+        "sig_far": [r.get("sig_far") for r in rows],
+        "hi": round(st.get("signal_hi", fe.HI) * 100.0, 1),
+        "oi": seq("oi", 0),
+        "oi_n": seq("oi_next", 0),
+        "oi_s": seq("oi_season", 0),
+        "oi_f": seq("oi_far", 0),
         "rw": [r["roll_window"] for r in rows],
         "near": [r["near"] for r in rows],
+        "nxt": [r.get("next") for r in rows],
+        "ssn": [r.get("season") for r in rows],
+        "far": [r.get("far") for r in rows],
         "ref": [r["ref_code"] for r in rows],
     }, ensure_ascii=False, separators=(",", ":"))
 
@@ -400,6 +478,7 @@ def _basis_chart_payload(st):
         "disc": [round(r["ann_disc"], 2) if r["ann_disc"] is not None else None for r in rows],
         "spot": [round(r["spot"], 2) for r in rows],
         "fut": [round(r["fut"], 2) for r in rows],
+        "dl": [r["days_left"] for r in rows],
         "ev": ev,
     }, ensure_ascii=False, separators=(",", ":"))
 
@@ -445,7 +524,7 @@ STRUCT_JS = r"""
       var daysFar = Math.round((expB - dd) / 86400000);
       if (!(daysFar > 0)) return;
       SD.push(d);
-      D._sp.push(+(r[4] - na).toFixed(2));
+      D._sp.push(+(na - r[4]).toFixed(2));
       D._an.push(+((na - r[4]) / na * (365 / spanDays) * 100).toFixed(3));
       D._spotS.push(SPOT[d] === undefined ? null : SPOT[d]);
       D._nearS.push(na); D._farS.push(r[4]);
@@ -461,14 +540,21 @@ STRUCT_JS = r"""
     hover = -1; pinned = -1;
   }
   function series() {
+    if (mode === 'sig') return [
+      { k: 'sig_q', label: '500日点差分位', color: C.cv(host, '--futu') || '#002fa7', w: 2.1 }
+    ];
     if (mode === 'disc') return [
-      { k: 'raw', label: '季月原始贴水', color: C.cv(host, '--faint2') || '#aaa', w: 1.4 },
-      { k: 'rn',  label: '风险中性贴水', color: C.cv(host, '--brand') || '#3b6fd4', w: 2.1 }
+      { k: 'raw', label: '季月年化贴水', color: C.cv(host, '--brand') || '#3b6fd4', w: 2.1 }
     ];
     if (mode === 'spread') return [
-      { k: '_sp', label: legB + '−' + legA + '(价差)', color: C.cv(host, '--brand') || '#3b6fd4', w: 2.1 }
+      { k: '_sp', label: legA + '−' + legB + '(价差)', color: C.cv(host, '--brand') || '#3b6fd4', w: 2.1 }
     ];
-    return [{ k: 'oi', label: '主力持仓量', color: C.cv(host, '--brand') || '#3b6fd4', w: 1.8 }];
+    return [
+      { k: 'oi',   label: '当月持仓', color: C.cv(host, '--brand') || '#3b6fd4', w: 1.9 },
+      { k: 'oi_s', label: '当季持仓', color: C.cv(host, '--over') || '#d64545', w: 1.9 },
+      { k: 'oi_n', label: '下月持仓', color: C.cv(host, '--under') || '#2e9e6b', w: 1.5 },
+      { k: 'oi_f', label: '隔季持仓', color: C.cv(host, '--accent') || '#c8892b', w: 1.3 }
+    ];
   }
   function draw(target, tipEl, idx) {
     var env = C.prepCanvas(target); if (!env) return null;
@@ -477,9 +563,13 @@ STRUCT_JS = r"""
     var pw = w - padL - padR, ph = h - padT - padB;
     var hi = Math.max(0, axisLen() - 1);
     var i0 = Math.max(0, Math.floor(view.a)), i1 = Math.min(hi, Math.ceil(view.b));
-    var refVals = (mode === 'spread' && D._ref) ? [D._ref.mean, D._ref.mean + D._ref.std, D._ref.mean - D._ref.std] : null;
+    var refVals = null;
+    if (mode === 'spread' && D._ref) refVals = [D._ref.mean, D._ref.mean + D._ref.std, D._ref.mean - D._ref.std];
+    if (mode === 'sig') refVals = [0, D.hi || 60, 100];
     var SS = series();
-    var bd = C.bounds(SS.map(function (S) { return D[S.k]; }), i0, i1, refVals, 5);
+    var bd = mode === 'sig'
+      ? { min: 0, max: 100, step: 20 }
+      : C.bounds(SS.map(function (S) { return D[S.k]; }), i0, i1, refVals, 5);
     var X = function (i) { return padL + pw * (i - view.a) / Math.max(0.0001, view.b - view.a); };
     var Y = function (v) { return padT + ph * (1 - (v - bd.min) / Math.max(0.0001, bd.max - bd.min)); };
     var PY = null, pbd = null, PL = null;
@@ -506,23 +596,33 @@ STRUCT_JS = r"""
       return segs;
     }
     ctx.font = '500 10.5px "DIN Alternate",ui-monospace,"SF Mono",Menlo,sans-serif'; ctx.lineWidth = 1;
-    // 分红集中期底纹（5–7 月）
-    ctx.fillStyle = 'rgba(217,119,6,0.055)';
-    var runStart = -1;
-    var isDiv = function (i) { var d = xday(i); return !!d && (d.slice(5, 7) === '05' || d.slice(5, 7) === '06' || d.slice(5, 7) === '07'); };
-    for (var i = i0; i <= i1; i++) {
-      if (isDiv(i) && runStart < 0) runStart = i;
-      if ((!isDiv(i) || i === i1) && runStart >= 0) {
-        var xe = i === i1 ? X(i) : X(i - 1);
-        ctx.fillRect(X(runStart), padT, Math.max(1, xe - X(runStart)), ph); runStart = -1;
+    if (mode === 'disc' || mode === 'spread') {
+      // 分红集中期底纹（5–7 月）
+      ctx.fillStyle = 'rgba(217,119,6,0.055)';
+      var runStart = -1;
+      var isDiv = function (i) { var d = xday(i); return !!d && (d.slice(5, 7) === '05' || d.slice(5, 7) === '06' || d.slice(5, 7) === '07'); };
+      for (var i = i0; i <= i1; i++) {
+        if (isDiv(i) && runStart < 0) runStart = i;
+        if ((!isDiv(i) || i === i1) && runStart >= 0) {
+          var xe = i === i1 ? X(i) : X(i - 1);
+          ctx.fillRect(X(runStart), padT, Math.max(1, xe - X(runStart)), ph); runStart = -1;
+        }
       }
     }
-    var stepN = Math.min(6, Math.round((bd.max - bd.min) / bd.step) + 1);
+    if (mode === 'sig') {
+      var yHi = Y(D.hi || 60);
+      ctx.fillStyle = C.withAlpha(C.cv(host, '--futu') || '#002fa7', 0.065);
+      ctx.fillRect(padL, padT, pw, Math.max(0, yHi - padT));
+    }
+    var stepN = mode === 'sig' ? 5 : Math.min(6, Math.round((bd.max - bd.min) / bd.step) + 1);
     for (var g = 0; g <= stepN; g++) {
       var v = bd.min + (bd.max - bd.min) * g / stepN, gy = Y(v);
       C.drawGridY(ctx, host, gy, padL, w, padR, Math.abs(v) < 0.01);
       ctx.fillStyle = C.cv(host, '--faint2') || '#64748b'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
-      ctx.fillText(v.toFixed(0) + (mode === 'spread' ? '点' : mode === 'disc' ? '%' : ''), padL - 7, gy);
+      var lbl = mode === 'spread' ? (v.toFixed(0) + '点')
+        : (mode === 'disc' || mode === 'sig') ? (v.toFixed(0) + '%')
+        : (v >= 10000 ? (v / 10000).toFixed(1) + '万' : v.toFixed(0));
+      ctx.fillText(lbl, padL - 7, gy);
     }
     if (mode === 'spread' && pbd) {
       var pn = Math.min(5, Math.round((pbd.max - pbd.min) / pbd.step) + 1);
@@ -549,6 +649,14 @@ STRUCT_JS = r"""
       });
       ctx.setLineDash([]);
     }
+    if (mode === 'sig') {
+      var th = D.hi || 60, ty = Y(th), thCol = C.cv(host, '--over') || '#d64545';
+      ctx.setLineDash([5, 4]); ctx.lineWidth = 1.3; ctx.strokeStyle = thCol;
+      ctx.beginPath(); ctx.moveTo(padL, ty); ctx.lineTo(w - padR, ty); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = thCol; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+      ctx.fillText('季月阈值 ' + th + '%', padL + 6, ty - 4);
+    }
     if (PL) {
       ctx.globalAlpha = 0.58;
       PL.forEach(function (S) {
@@ -558,7 +666,7 @@ STRUCT_JS = r"""
     }
     SS.forEach(function (S) {
       var segs = segmentsOf(D[S.k], Y);
-      var isPrimary = (S.k === '_sp' || S.k === 'rn' || S.k === 'oi');
+      var isPrimary = (S.k === '_sp' || S.k === 'raw' || S.k === 'sig_q');
       if (isPrimary) {
         segs.forEach(function (seg) { C.fillArea(ctx, seg, padT + ph, padT, S.color, mode === 'spread' ? 0.15 : 0.12); });
       }
@@ -586,7 +694,7 @@ STRUCT_JS = r"""
         ctx.fillText(R.label, bx + 5, by + 12);
       });
     }
-    if (mode !== 'spread') {
+    if (mode === 'disc') {
       ctx.fillStyle = C.cv(host, '--faint') || '#94a3b8';
       for (var i = i0; i <= i1; i++) {
         if (D.rw[i]) { ctx.beginPath(); ctx.arc(X(i), padT + 2, 1.5, 0, Math.PI * 2); ctx.fill(); }
@@ -609,27 +717,37 @@ STRUCT_JS = r"""
         }
       });
       var m4d = !!dIdx && (dIdx.slice(5, 7) === '05' || dIdx.slice(5, 7) === '06' || dIdx.slice(5, 7) === '07');
-      var rows = ['<div class="pf-tip-d">' + dIdx + (mode !== 'spread' && D.rw[idx] ? ' · 换月窗口' : '') + (m4d ? ' · 分红集中期' : '') + '</div>'];
-      var unit = mode === 'spread' ? ' 点' : mode === 'disc' ? '%' : '';
+      var rows = ['<div class="pf-tip-d">' + dIdx + (mode === 'disc' && D.rw[idx] ? ' · 换月窗口' : '') + ((mode === 'disc' || mode === 'spread') && m4d ? ' · 分红季' : '') + '</div>'];
       if (mode === 'spread') {
         var meta = D._farMeta && D._farMeta[dIdx];
         var f1 = function (v) { return (v === null || v === undefined) ? '—' : v.toFixed(1); };
         rows.push('<div><i style="background:' + PL[0].color + '"></i>现货点位 <em>' + f1(D._spotS[idx]) + '</em></div>');
-        rows.push('<div><i style="background:' + PL[1].color + '"></i>近月点位 ' + legA + ' <em>' + f1(D._nearS[idx]) + '</em></div>');
-        rows.push('<div><i style="background:' + PL[2].color + '"></i>远月点位 ' + legB + ' <em>' + f1(D._farS[idx]) + '</em></div>');
+        rows.push('<div><i style="background:' + PL[1].color + '"></i>近月 ' + legA + ' <em>' + f1(D._nearS[idx]) + '</em></div>');
+        rows.push('<div><i style="background:' + PL[2].color + '"></i>远月 ' + legB + ' <em>' + f1(D._farS[idx]) + '</em></div>');
         SS.forEach(function (S) {
           var v = D[S.k][idx];
-          rows.push('<div><i style="background:' + S.color + '"></i><b>' + S.label + '</b><em>' + (v === null ? '—' : C.fmt(v, 2) + unit) + '</em></div>');
+          rows.push('<div><i style="background:' + S.color + '"></i><b>' + S.label + '</b><em>' + (v === null ? '—' : C.fmt(v, 2) + ' 点') + '</em></div>');
         });
         rows.push('<div>跨期年化(期限差) <em>' + C.fmt(D._an[idx], 2) + '%</em></div>');
-        if (D._ref) rows.push('<div>均值 / ±1σ通道<em>' + D._ref.mean.toFixed(1) + ' (' + (D._ref.mean - D._ref.std).toFixed(0) + '~' + (D._ref.mean + D._ref.std).toFixed(0) + ')</em></div>');
+        if (D._ref) rows.push('<div>该对均值 / ±1σ<em>' + D._ref.mean.toFixed(1) + ' (' + (D._ref.mean - D._ref.std).toFixed(0) + '~' + (D._ref.mean + D._ref.std).toFixed(0) + ')</em></div>');
         if (meta && meta.days) rows.push('<div>远腿剩余 / 期限差<em>' + meta.days + '天 / ' + meta.span + '天</em></div>');
+      } else if (mode === 'sig') {
+        var qv = D.sig_q[idx], gp = D.sig_gap[idx];
+        var side = (qv !== null && qv >= (D.hi || 60)) ? '偏向季月' : '偏向近月';
+        rows.push('<div><i style="background:' + SS[0].color + '"></i>500日分位 <em>' + (qv === null ? '—' : qv.toFixed(1) + '%（' + side + '）') + '</em></div>');
+        rows.push('<div>近−季点差率 <em>' + (gp === null ? '—' : C.fmt(gp, 2) + '%') + '</em></div>');
+        rows.push('<div>标尺合约对 <em>' + (D.sig_near[idx] || '—') + ' / ' + (D.sig_far[idx] || '—') + '</em></div>');
+      } else if (mode === 'disc') {
+        var rv = D.raw[idx];
+        rows.push('<div><i style="background:' + SS[0].color + '"></i>季月年化贴水 <em>' + (rv === null ? '—' : C.fmt(rv, 2) + '%') + '</em></div>');
+        rows.push('<div>标尺合约 <em>' + D.ref[idx] + '</em></div>');
       } else {
+        var cMap = { oi: D.near[idx], oi_n: D.nxt[idx], oi_s: D.ssn[idx], oi_f: D.far[idx] };
         SS.forEach(function (S) {
           var v = D[S.k][idx];
-          rows.push('<div><i style="background:' + S.color + '"></i>' + S.label + '<em>' + (v === null ? '—' : (mode === 'oi' ? v.toFixed(0) : C.fmt(v, 2) + unit)) + '</em></div>');
+          var cc = cMap[S.k] ? (' ' + cMap[S.k]) : '';
+          rows.push('<div><i style="background:' + S.color + '"></i>' + S.label + cc + '<em>' + (v === null || v === undefined ? '—' : Math.round(v).toLocaleString() + ' 手') + '</em></div>');
         });
-        rows.push('<div>标尺合约 <em>' + (mode === 'disc' ? D.ref[idx] : D.near[idx]) + '</em></div>');
       }
       C.placeTip(tipEl, rows.join(''), hx, w, padT);
     } else if (tipEl) { tipEl.style.display = 'none'; }
@@ -665,15 +783,20 @@ STRUCT_JS = r"""
     var lg = document.getElementById('stLegend');
     if (!lg) return;
     if (mode === 'spread') {
-      lg.innerHTML = '<span><i style="background:var(--brand);height:3px"></i><b>远−近价差（左轴，负=远月贴水）</b></span>' +
+      lg.innerHTML = '<span><i style="background:var(--brand);height:3px"></i><b>近−远价差（左轴，正=远月便宜）</b></span>' +
         '<span><i style="background:var(--accent)"></i>现货 000905</span>' +
         '<span><i style="background:var(--under)"></i>近月 <b id="stLegendNear">' + legA + '</b></span>' +
         '<span><i style="background:var(--over)"></i>远月 <b id="stLegendFar">' + legB + '</b></span>';
+    } else if (mode === 'sig') {
+      lg.innerHTML = '<span><i style="background:var(--futu);height:3px"></i><b>500日滚动点差分位（0%–100%）</b></span>' +
+        '<span><i style="background:var(--over)"></i>季月触发阈值 ' + (D.hi || 60) + '%（上方偏向季月）</span>';
     } else if (mode === 'disc') {
-      lg.innerHTML = '<span><i style="background:var(--brand)"></i><b>风险中性贴水率（剔除分红 q 与利率 r）</b></span>' +
-        '<span><i style="background:var(--faint2)"></i>季月同合约原始年化贴水</span>';
+      lg.innerHTML = '<span><i style="background:var(--brand);height:3px"></i><b>季月同合约原始年化贴水率（%）</b></span>';
     } else {
-      lg.innerHTML = '<span><i style="background:var(--brand)"></i><b>主力（近月）合约持仓量（手）</b></span>';
+      lg.innerHTML = '<span><i style="background:var(--brand)"></i><b>当月</b></span>' +
+        '<span><i style="background:var(--over)"></i><b>当季</b></span>' +
+        '<span><i style="background:var(--under)"></i>下月</span>' +
+        '<span><i style="background:var(--accent)"></i>隔季</span>';
     }
   }
   Array.prototype.forEach.call(document.querySelectorAll('[data-st-mode]'), function (btn) {
@@ -684,11 +807,13 @@ STRUCT_JS = r"""
       var rb = document.getElementById('stRangeBtns'); if (rb) rb.hidden = (mode === 'spread');
       syncStructLegend();
       var hint = document.getElementById('stHint');
-      if (hint) hint.textContent = (mode === 'disc' ?
-        '季月同合约原始贴水 vs 风险中性贴水（剔除分红 q 与无风险利率 r） · 灰点为换月窗口 · 暖底为分红集中期(5–7月)' :
+      if (hint) hint.textContent = (mode === 'sig' ?
+        '近−季点差率的 500 日滚动历史分位 · 高于 ' + (D.hi || 60) + '% 蓝底区为偏向季月，仅在持仓到期日收盘触发换月' :
+        mode === 'disc' ?
+        '季月同合约原始年化贴水率 · 灰点为到期前 5 天换月窗口 · 暖底为 5–7 月分红季' :
         mode === 'spread' ?
-        '价差曲线（远−近，点，左轴·粗线） · 现货/近月/远月为右轴细线 · 灰虚线=均值，橙虚线=±1σ · 起点为远腿挂牌首日' :
-        '主力（近月）合约持仓量随到期迁移，观察主力换月时点');
+        '近−远价差（正=远月贴水，左轴粗线） · 现货/近月/远月为右轴细线 · 灰虚线=该对均值，橙虚线=±1σ' :
+        '当月/下月/当季/隔季四腿持仓量（手）同步对比，观察主力资金换月节奏');
       if (mode === 'spread') { calcSpread(); syncRange(); }
       resetView(); stRangeCtrl.sync(); drawAll();
     });
@@ -736,7 +861,7 @@ BASIS_CHART_JS = r"""
   var dataEl = document.getElementById('bsData');
   if (!C || !dataEl || !window.CanvasRenderingContext2D) return;
   var D; try { D = JSON.parse(dataEl.textContent); } catch (e) { return; }
-  var dates = D.d, basis = D.basis, disc = D.disc, spot = D.spot, fut = D.fut, events = D.ev, n = dates.length;
+  var dates = D.d, basis = D.basis, disc = D.disc, spot = D.spot, fut = D.fut, dl = D.dl || [], events = D.ev, n = dates.length;
   if (!n) return;
   var main = document.getElementById('bsCanvas'), tip = document.getElementById('bsTip'), snap = document.getElementById('bsSnap');
   var fs = document.getElementById('bsFs'), fsCanvas = document.getElementById('bsFsCanvas');
@@ -812,7 +937,10 @@ BASIS_CHART_JS = r"""
         C.drawFocusDot(ctx, host, hx, spec[1](sv), C.cv(host, spec[2]), 3.1);
       });
       var evTag = events.some(function (e) { return e.i === hoverIdx; }) ? ' <b>展期</b>' : '';
-      var discTxt = (disc[hoverIdx] === null || disc[hoverIdx] === undefined) ? '交割日 —' : (C.fmt(disc[hoverIdx], 2) + '%');
+      var remD = dl[hoverIdx];
+      var discTxt = (disc[hoverIdx] === null || disc[hoverIdx] === undefined)
+        ? (remD === 0 ? '交割日 —' : '临期≤5天 —')
+        : (C.fmt(disc[hoverIdx], 2) + '%');
       var html = '<div class="pf-tip-d">' + dates[hoverIdx] + evTag + '</div>' +
         '<div><i style="background:' + colBasis + '"></i>基差<em>' + C.fmt(basis[hoverIdx], 1) + ' 点</em></div>' +
         '<div><i style="background:' + colDisc + '"></i>年化贴水<em>' + discTxt + '</em></div>' +
@@ -847,7 +975,7 @@ BASIS_CHART_JS = r"""
       '<div class="bs-snap-row"><span>跨期价差</span><span style="color:' + (e.spread >= 0 ? 'var(--over)' : 'var(--under)') + '">' + C.fmt(e.spread, 1) + ' 点</span><span>' + C.fmt(e.spread_pct, 2) + '%</span></div>' +
       '<div class="bs-snap-row"><span>年化展期</span><span style="color:' + (e.spread_ann >= 0 ? 'var(--over)' : 'var(--under)') + '">' + C.fmt(e.spread_ann, 1) + '%</span><span>按两合约期限差</span></div>' +
       '<div class="bs-snap-row"><span>当日基差</span><span>' + C.fmt(basis[e.i], 1) + '</span><span>现货−期货</span></div>' +
-      '<div class="bs-snap-row"><span>年化贴水</span><span>' + ((disc[e.i] === null || disc[e.i] === undefined) ? '交割日 —' : (C.fmt(disc[e.i], 2) + '%')) + '</span><span>当月剩余到期</span></div>';
+      '<div class="bs-snap-row"><span>年化贴水</span><span>' + ((disc[e.i] === null || disc[e.i] === undefined) ? '临期 —' : (C.fmt(disc[e.i], 2) + '%')) + '</span><span>到期前≤5天不折算</span></div>';
     snapEl.hidden = false;
     var r = canvas.getBoundingClientRect();
     var left = r.left + hit.x + 14, top = r.top + hit.y - 20;
@@ -896,7 +1024,7 @@ CSS = """
 .st-rw-badge{background:var(--futu-soft);color:var(--futu);border:1px solid var(--futu-line)}
 .bs-pill.is-disc{background:var(--soft-bad);color:var(--over);margin-left:6px}
 .bs-pill.is-prem{background:var(--soft-ok);color:var(--under);margin-left:6px}
-.st-stats,.bs-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:0;margin-bottom:16px;
+.st-stats,.bs-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:0;margin-bottom:14px;
 background:var(--surface);border:1px solid var(--line);border-top:2.5px solid var(--futu);border-radius:7px;overflow:hidden}
 .st-kpi,.bs-kpi{background:transparent;border:0;border-right:1px solid var(--line);padding:13px 16px;display:flex;flex-direction:column;gap:4px}
 .st-kpi:last-child,.bs-kpi:last-child{border-right:0}
@@ -905,6 +1033,18 @@ background:var(--surface);border:1px solid var(--line);border-top:2.5px solid va
 .st-kpi small,.bs-kpi small{font-size:var(--text-sm);color:var(--faint2);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .st-kpi.is-far{background:var(--futu-soft)}
 .st-kpi.is-far b{color:var(--futu)}
+.st-snap-grid{display:grid;grid-template-columns:1.25fr 1fr;gap:12px;margin-bottom:14px}
+.st-tbl-box{background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:10px 12px;overflow-x:auto}
+.st-tbl-title{font-size:12px;font-weight:650;color:var(--strong);margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.st-tbl-title span{font-weight:400;color:var(--muted)}
+.st-tbl{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+.st-tbl th,.st-tbl td{padding:5px 7px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+.st-tbl th:first-child,.st-tbl td:first-child{text-align:left}
+.st-tbl th{color:var(--muted);font-weight:600}
+.st-tbl tr:last-child td{border-bottom:0}
+.st-tbl .is-hi{color:var(--futu);font-weight:700}
+.st-tbl .is-pos{color:var(--over);font-weight:620}
+.st-tbl .is-neg{color:var(--under);font-weight:620}
 .st-ctrl,.bs-ctrl{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
 .st-tabs{display:inline-flex;gap:2px;flex-wrap:wrap;padding:3px;background:var(--surface);border:1px solid var(--line);border-radius:7px}
 .st-tabs button{background:transparent;color:var(--muted);border:0;border-radius:5px;padding:5px 12px;font-size:var(--text-sm);font-weight:550;cursor:pointer;
@@ -949,9 +1089,62 @@ transition:color .16s var(--ease),border-color .16s var(--ease),background-color
 .bs-snap-hd{color:var(--faint2);font-size:12px;border-bottom:1px solid var(--line);padding-bottom:4px;margin-bottom:4px}
 .bs-snap-hd span:nth-child(2),.bs-snap-row span:nth-child(2){width:64px;text-align:right;font-family:var(--num)}
 .bs-snap-hd span:nth-child(3),.bs-snap-row span:nth-child(3){width:72px;text-align:right;font-weight:650;font-family:var(--num)}
+@media(max-width:900px){.st-snap-grid{grid-template-columns:1fr}}
 @media(max-width:760px){.st-panel,.bs-panel{padding:14px 12px}.st-stats,.bs-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.st-kpi,.bs-kpi{border-bottom:1px solid var(--line)}.st-kpi b,.bs-kpi b{font-size:18px}.st-chart canvas,.bs-chart canvas{height:240px}.st-fs,.bs-fs{padding:12px}.pm-range{margin-left:0}}
 </style>
 """
+
+
+def _render_snapshots(st):
+    """当日 IC 四合约期限结构快照 + 四大期指横向贴水对比。"""
+    legs = st.get("latest_legs") or []
+    leg_rows = []
+    for lg in legs:
+        ann_txt = "{:+.2f}%".format(lg["ann"]) if lg.get("ann") is not None else "临期不折算"
+        bs_cls = "is-pos" if lg["basis"] > 0 else ("is-neg" if lg["basis"] < 0 else "")
+        leg_rows.append(
+            '<tr><td><b>{role}</b> {code}</td><td>{c:.1f}</td><td>{d}天</td>'
+            '<td class="{bcls}">{bs:+.1f}</td><td class="{bcls}">{ann}</td>'
+            '<td>{oi:,.0f}</td></tr>'.format(
+                role=lg["role"], code=lg["code"], c=lg["c"], d=lg["d"],
+                bcls=bs_cls, bs=lg["basis"], ann=ann_txt, oi=lg["p"],
+            )
+        )
+    legs_box = (
+        '<div class="st-tbl-box">'
+        '<div class="st-tbl-title"><b>IC 期限结构快照</b><span>现货 000905：{sp:.1f} · {dt}</span></div>'
+        '<table class="st-tbl"><thead><tr>'
+        '<th>合约</th><th>收盘</th><th>剩余</th><th>基差</th><th>年化贴水</th><th>持仓(手)</th>'
+        '</tr></thead><tbody>{rows}</tbody></table></div>'
+    ).format(sp=st.get("latest_spot", 0.0), dt=st["struct_end"], rows="".join(leg_rows))
+
+    cross = st.get("cross") or []
+    hi = st.get("signal_hi", fe.HI)
+    cross_rows = []
+    for x in cross:
+        q = x.get("q")
+        is_far = (q is not None and q >= hi)
+        q_txt = "{:.0%} ({})".format(q, "季月" if is_far else "近月") if q is not None else "—"
+        cross_rows.append(
+            '<tr><td><b>{code}</b> {name}</td><td>{near}/{far}</td>'
+            '<td class="{acls}">{ann:+.2f}%</td><td>{gp:+.1f}点</td>'
+            '<td class="{qcls}">{qtxt}</td></tr>'.format(
+                code=x["code"], name=x["name"],
+                near=x["near"][-4:], far=x["far"][-4:],
+                acls="is-pos" if x["ann_far"] > 0 else "is-neg",
+                ann=x["ann_far"], gp=x["gap_pts"],
+                qcls="is-hi" if is_far else "", qtxt=q_txt,
+            )
+        )
+    cross_box = (
+        '<div class="st-tbl-box">'
+        '<div class="st-tbl-title"><b>四大期指贴水与分位</b><span>阈值 {hi:.0%} · 同步滚期指口径</span></div>'
+        '<table class="st-tbl"><thead><tr>'
+        '<th>品种</th><th>近/季</th><th>季月年化</th><th>近−季差</th><th>500日分位</th>'
+        '</tr></thead><tbody>{rows}</tbody></table></div>'
+    ).format(hi=hi, rows="".join(cross_rows))
+
+    return '<div class="st-snap-grid">' + legs_box + cross_box + '</div>'
 
 
 def render_structure_block(st):
@@ -969,7 +1162,6 @@ def render_structure_block(st):
         return "".join('<option value="%s"%s>%s</option>' % (
             c, " selected" if c == sel else "", c) for c in codes)
 
-    # 默认合约对严格对齐当前策略标尺（近月 vs 季月，如 IC2612 / IC2703），避免默认选到刚挂牌的隔季小样本合约
     near0 = st.get("signal_near") if st.get("signal_near") in contracts else (recent[0] if recent else "")
     far0 = st.get("signal_far") if (st.get("signal_far") in contracts and st.get("signal_far") != near0) else (recent[-1] if len(recent) >= 2 else "")
 
@@ -985,7 +1177,8 @@ def render_structure_block(st):
         '<div class="st-ctrl">'
         '<div class="st-tabs">'
         '<button type="button" data-st-mode="spread" class="on">跨期价差曲线</button>'
-        '<button type="button" data-st-mode="disc">贴水时序对比</button>'
+        '<button type="button" data-st-mode="sig">500日分位信号</button>'
+        '<button type="button" data-st-mode="disc">季月年化贴水</button>'
         '<button type="button" data-st-mode="oi">持仓量迁移</button></div>'
         '<div class="st-sub" id="stSpreadSel">'
         '<label>近腿 <select id="stLegA">' + opts(near0) + '</select></label>'
@@ -997,13 +1190,13 @@ def render_structure_block(st):
         '<button type="button" data-span="all" class="on">全部</button></div>'
         '</div>'
         '<div class="st-legend" id="stLegend">'
-        '<span><i style="background:var(--brand);height:3px"></i><b>远−近价差（左轴，负=远月贴水）</b></span>'
+        '<span><i style="background:var(--brand);height:3px"></i><b>近−远价差（左轴，正=远月便宜）</b></span>'
         '<span><i style="background:var(--accent)"></i>现货 000905</span>'
         '<span><i style="background:var(--under)"></i>近月 <b id="stLegendNear">' + near0 + '</b></span>'
         '<span><i style="background:var(--over)"></i>远月 <b id="stLegendFar">' + far0 + '</b></span></div>'
         '<div class="st-chart"><canvas id="stCanvas" role="img" aria-label="跨期价差与现货、近远月点位曲线"></canvas>'
         '<div class="pf-tip" id="stTip"></div></div>'
-        '<div class="st-hint" id="stHint">价差曲线（远−近，点，左轴·粗线） · 现货/近月/远月为右轴细线 · 灰虚线=均值，橙虚线=±1σ · 滚轮/双指缩放，点空白全屏</div>'
+        '<div class="st-hint" id="stHint">近−远价差（正=远月贴水，左轴粗线） · 现货/近月/远月为右轴细线 · 灰虚线=该对均值，橙虚线=±1σ · 滚轮/双指缩放，点空白全屏</div>'
         '<div class="st-fs" id="stFs" hidden>'
         '<div class="st-fs-bar"><span>IC 跨期结构 · 全屏</span>'
         '<button type="button" id="stFsReset">复位</button>'
@@ -1019,29 +1212,29 @@ def render_structure_block(st):
         '<div class="st-head"><div><b>IC 跨期结构</b> <span>真实月合约 · 逐日自算 · {start} → {end}</span></div>{rw_badge}</div>'
         '<div class="st-stats">'
         '<div class="st-kpi{far_cls}"><span>500日点差分位信号</span><b>{sig}</b><small>阈值 {hi:.0%} · 仅到期日触发</small></div>'
-        '<div class="st-kpi"><span>最新风险中性贴水</span><b style="color:var(--brand)">{lrn:+.2f}%</b><small>{lref} · 均值 {rn:+.2f}%</small></div>'
+        '<div class="st-kpi"><span>最新季月年化贴水</span><b style="color:var(--brand)">{lraw:+.2f}%</b><small>{lref} · 均值 {rawm:+.2f}%</small></div>'
         '<div class="st-kpi"><span>近−季贴水差</span><b>{gpts:+.1f} 点</b><small>{snear}−{sfar} · 正=远月便宜</small></div>'
         '<div class="st-kpi"><span>当月−下月年化均值</span><b>{a1:+.2f}%</b><small>期限差折算 · 常态 {nd} 天</small></div>'
         '<div class="st-kpi"><span>当月−下季年化均值</span><b>{aq:+.2f}%</b><small>剔除换月窗口 {rd} 天</small></div>'
         '</div>'
+        '{snaps}'
         '{chart}'
-        '<div class="st-note"><b>口径说明：</b>原始贴水取同一季月合约基差年化（无季月时退回近月，不跨合约混算）；'
-        '风险中性贴水 = 原始年化贴水 − (q−r)，其中股息率假设 q={q:.1f}%、无风险利率假设 r={r:.1f}%。'
-        '跨期年化按远近月到期天数差折算；均值已剔除到期前 {rw} 天换月窗口（共 {rd} 天）；黄底为 5–7 月分红季。</div>'
+        '<div class="st-note"><b>口径说明：</b>近−远价差为正代表远月贴水更深；季月年化贴水取同一季月合约基差年化（无季月时退回近月，不跨合约混算）；'
+        '跨期年化按远近月到期天数差折算；均值已剔除到期前 {rw} 天换月窗口（共 {rd} 天）；暖底为 5–7 月分红季。</div>'
         '</section>'
     ).format(
         rw_badge=rw_badge, far_cls=" is-far" if is_far else "",
         sig=sig_label, hi=sig_hi,
-        lrn=st["latest_rn"], lref=st["latest_ref"], rn=st["rn_mean"],
+        lraw=st["latest_raw"], lref=st["latest_ref"], rawm=st["raw_mean"],
         gpts=st["signal_gap_pts"], snear=st["signal_near"], sfar=st["signal_far"],
         a1=st["ann_1m_mean"], aq=st["ann_q_mean"],
-        nd=st["normal_days"], rd=st["roll_days"], q=st["q"], r=st["r"],
+        nd=st["normal_days"], rd=st["roll_days"],
         rw=st["roll_window"], start=st["struct_start"], end=st["struct_end"],
-        chart=chart)
+        snaps=_render_snapshots(st), chart=chart)
 
 
 def render_basis_block(st):
-    """生成 IC 价差曲线板块（双 Y 轴：当月基差 / 年化贴水 + 当月换月展期圆点）。"""
+    """生成 IC 当月基差与展期曲线板块（双 Y 轴：当月基差 / 剔除临期噪音的年化贴水 + 当月展期圆点）。"""
     if not st:
         return ""
     rows = st["basis"]
@@ -1050,8 +1243,8 @@ def render_basis_block(st):
     chart_html = (
         '<div class="bs-ctrl">'
         '<div class="bs-legend">'
-        '<span><i style="background:var(--brand)"></i>基差（现货−期货，左轴·点）</span>'
-        '<span><i style="background:var(--accent)"></i>年化贴水率（右轴·%，交割日不强算）</span></div>'
+        '<span><i style="background:var(--brand)"></i>当月基差（现货−期货，左轴·点）</span>'
+        '<span><i style="background:var(--accent)"></i>年化贴水率（右轴·%，到期前≤5天不折算）</span></div>'
         '<div class="pm-range" id="bsRange" role="group" aria-label="时间区间">'
         '<button type="button" data-span="1y">近1年</button>'
         '<button type="button" data-span="3y">近3年</button>'
@@ -1061,7 +1254,7 @@ def render_basis_block(st):
         '<div class="pf-tip" id="bsTip"></div></div>'
         '<div class="bs-hint">滚轮/双指缩放 · 拖动平移 · 双击复位 · 点击锁定读数 · 点圆点看当月展期详情 · 点空白全屏</div>'
         '<div class="bs-fs" id="bsFs" hidden>'
-        '<div class="bs-fs-bar"><span>IC 价差曲线 · 全屏</span>'
+        '<div class="bs-fs-bar"><span>IC 当月基差曲线 · 全屏</span>'
         '<button type="button" id="bsFsReset">复位</button>'
         '<button type="button" id="bsFsClose">关闭 ✕</button></div>'
         '<div class="bs-fs-body"><canvas id="bsFsCanvas"></canvas><div class="pf-tip" id="bsFsTip"></div></div></div>'
@@ -1081,11 +1274,11 @@ def render_basis_block(st):
         d_sub = "剩 {} 天到期".format(last_r["days_left"])
     else:
         dtone = "var(--muted)"
-        d_txt = "交割日 —"
-        d_sub = "当日交割不折算年化"
+        d_txt = "临期 —"
+        d_sub = "到期前≤{}天不折算年化".format(st["roll_window"])
     return (
         '<section class="bs-panel">'
-        '<div class="bs-head"><div><b>IC 当月基差与贴水曲线</b> <span>当月合约 {code} · 现货 000905 · {start} → {end}</span></div></div>'
+        '<div class="bs-head"><div><b>IC 当月基差与展期</b> <span>当月合约 {code} · 现货 000905 · {start} → {end}</span></div></div>'
         '<div class="bs-stats">'
         '<div class="bs-kpi"><span>最新基差</span><b style="color:{btone}">{lb:+.1f} 点{bpill}</b><small>现货 {sp:.1f} − 期货 {fp:.1f}</small></div>'
         '<div class="bs-kpi"><span>最新年化贴水</span><b style="color:{dtone}">{dtxt}</b><small>{dsub}</small></div>'
@@ -1094,19 +1287,19 @@ def render_basis_block(st):
         '<div class="bs-kpi"><span>当月展期次数</span><b>{nr} 次</b><small>点击圆点看跨期价差</small></div>'
         '</div>'
         '{chart}'
-        '<div class="bs-note"><b>口径说明：</b>基差 = 现货 − 当月期货（正为贴水、负为升水）；年化贴水 = 基差 / 现货 × 365 / 剩余天数（交割日不折算）。'
+        '<div class="bs-note"><b>口径说明：</b>基差 = 现货 − 当月期货（正为贴水、负为升水）；年化贴水 = 基差 / 现货 × 365 / 剩余天数（到期前 ≤{rw} 天不折算，避免临期尖峰失真）。'
         '圆点为真实月合约到期换月，不使用连续主力合约。</div>'
         '</section>'
     ).format(
         code=last_r["code"], sp=last_r["spot"], fp=last_r["fut"],
         btone=btone, lb=last_b, bpill=b_pill, dtone=dtone, dtxt=d_txt, dsub=d_sub,
         negp=neg / len(basis_vals), bm=sum(basis_vals) / len(basis_vals),
-        nr=st["n_rolls"], chart=chart_html,
+        nr=st["n_rolls"], rw=st["roll_window"], chart=chart_html,
         start=st["start"], end=st["end"], pts=st["points"])
 
 
 def render_page_blocks(st):
-    """输出 /basis 页面完整板块：上方跨期结构 + 下方当月基差曲线。"""
+    """输出 /basis 页面完整板块：上方跨期结构 + 下方当月基差与展期。"""
     if not st:
         return ""
     return render_structure_block(st) + render_basis_block(st)
@@ -1119,5 +1312,5 @@ if __name__ == "__main__":
         raise SystemExit(1)
     print("IC 价差与跨期 {} -> {} ({} 点, 当月展期 {} 次)".format(
         d["start"], d["end"], d["points"], d["n_rolls"]))
-    print("风险中性贴水均值 {:+.2f}% | 当月-下月年化 {:+.2f}% | 当月-下季年化 {:+.2f}%".format(
-        d["rn_mean"], d["ann_1m_mean"], d["ann_q_mean"]))
+    print("季月贴水均值 {:+.2f}% | 当月-下月年化 {:+.2f}% | 当月-下季年化 {:+.2f}%".format(
+        d["raw_mean"], d["ann_1m_mean"], d["ann_q_mean"]))
