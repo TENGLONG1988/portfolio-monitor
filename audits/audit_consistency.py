@@ -24,7 +24,7 @@ def live_common_end():
     HDR = {"Referer": "https://fundf10.eastmoney.com/", "User-Agent": "Mozilla/5.0"}
     sets = []
     try:
-        for code in ["513500", "513100", "501300", "518880", "511010"]:
+        for code in ["513500", "513100", "511260", "518880", "511010"]:
             u = "https://api.fund.eastmoney.com/f10/lsjz?fundCode=%s&pageIndex=1&pageSize=5" % code
             req = urllib.request.Request(u, headers=HDR)
             d = json.loads(urllib.request.urlopen(req, timeout=12).read().decode("utf-8", "ignore"))

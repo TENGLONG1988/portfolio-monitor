@@ -206,7 +206,7 @@ def run_first_principle_unit_checks(iv_raw):
         "513500": [10.0, 12.0],
         "513100": [1.0, 1.0],
         "518880": [5.0, 5.0],
-        "501300": [1.0, 1.0],
+        "511260": [1.0, 1.0],
         "511010": [100.0, 100.0],
     }
     by_code = {l["code"]: l["weight"] for l in pc.LEGS}
@@ -223,7 +223,7 @@ def run_first_principle_unit_checks(iv_raw):
            abs(sum(mkt1) - sum(mkt0)) < 1e-9
            and abs(mkt1[codes.index("513500")] - 18.0) < 1e-9
            and abs(mkt1[codes.index("513100")] - 18.0) < 1e-9
-           and abs(mkt1[codes.index("501300")] - 26.0) < 1e-9
+           and abs(mkt1[codes.index("511260")] - 26.0) < 1e-9
            and abs(mkt1[codes.index("518880")] - 12.5) < 1e-9
            and abs(mkt1[codes.index("511010")] - 25.5) < 1e-9,
            "mkt1={}".format([round(x, 2) for x in mkt1]))
@@ -291,7 +291,7 @@ def main():
                     "长债": (0.15, 0.35), "现金": (0.15, 0.35)})
 
     # 7. 现金腿不参与触发
-    expect("CASH-NO-SWITCH", all(e["cat"] != "现金" for e in r["events"]))
+    expect("BOND-CASH-NO-SWITCH", all(e["cat"] not in ("现金", "长债") for e in r["events"]))
 
     # 8. 事件方向正确（均按当期扩展窗口阈值判定）
     bad_dir = 0
