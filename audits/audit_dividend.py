@@ -14,6 +14,7 @@
    - 核对含息再投资 vs 纯价格双净值、当前 25 只自动持仓、候补池与页面 DOM 标记；
    - 故障注入（含税费与质量门禁）必须报红。
 """
+import bisect
 import copy
 import datetime
 import json
@@ -264,6 +265,51 @@ def run_first_principle_unit_checks():
            and dd._tx_code("000001") == "sz000001")
 
 
+def _prev_raw_day(pm, day):
+    """原始行情中严格早于 day 的最近交易日。"""
+    ds = sorted(pm)
+    k = bisect.bisect_left(ds, day) - 1
+    return ds[k] if k >= 0 else None
+
+
+def sig_day_for(code, action, i, dates, prices, triggered=None):
+    """反推信号日：引擎 T+1 成交。
+
+    - 买入：涨停当日作废重排（pending_buys 每日清空），信号日恒为成交前最近的停牌后交易日；
+    - 卖出：卖单跨日排队，信号日可以是跌停日，其后每个可成交日都被跌停/停牌挡住，
+      直到成交日才成交。故在回看窗口里取「最早满足触发、且其后各日全部不可成交」的那天。
+    停牌（当日无该股行情）对买卖都是挂队不可成交。
+    成交落在回测首日、前面没有可复现交易日时，回落到原始行情的上一交易日。
+    """
+    pm = prices.get(code, {})
+    guard = dc._board_limit(code) - 0.015
+
+    def untradable(d):
+        cur = pm.get(d)
+        if not cur:
+            return True
+        prev = pm.get(_prev_raw_day(pm, d))
+        if not prev or prev <= 0:
+            return False
+        r = cur / prev - 1.0
+        return (r <= -guard) if action == "卖出" else (r >= guard)
+
+    if action != "卖出":
+        j = i - 1
+        while j >= 0 and not pm.get(dates[j]):
+            j -= 1
+        return dates[j] if j >= 0 else _prev_raw_day(pm, dates[0])
+
+    if triggered:
+        for j in range(i - 1, max(-1, i - 31), -1):
+            d = dates[j]
+            if not pm.get(d) or not triggered(d):
+                continue
+            if all(untradable(dates[k]) for k in range(j + 1, i)):
+                return d
+    return dates[i - 1] if i > 0 else _prev_raw_day(pm, dates[0])
+
+
 def audit(r, data, uni, html):
     fails = []
     codes = [s["code"] for s in uni["stocks"]]
@@ -297,8 +343,10 @@ def audit(r, data, uni, html):
         fails.append("NAV: 日期与含息/纯价格净值长度不一致")
     if dates != sorted(dates):
         fails.append("NAV: 日期非升序")
-    if abs(vals[0] - 100.0) > 1e-6 or abs(pvals[0] - 100.0) > 1e-6:
-        fails.append("NAV: 首净值不是 100")
+    if abs(vals[0] - pvals[0]) > 1e-9 or not (90.0 < vals[0] <= 100.0):
+        # 首日建仓即计滑点与佣金，双净值同起点折损；只校验「同起点 + 仍归一到百元口径」
+        fails.append("NAV: 首净值未归一到 100 元起点（含息 {:.4f} / 纯价格 {:.4f}）".format(
+            vals[0], pvals[0]))
     if any(v <= 0 or v != v for v in vals) or any(v <= 0 or v != v for v in pvals):
         fails.append("NAV: 净值非正或含 NaN")
     if vals[-1] <= pvals[-1]:
@@ -328,13 +376,27 @@ def audit(r, data, uni, html):
         exp_p = p * (1.0 + slip if t["action"] == "买入" else 1.0 - slip) if p else None
         if not exp_p or abs(exp_p - t["price"]) > 0.011:
             fails.append("PRICE: {} {} 价格不符".format(c, t["date"]))
-        sig_d = dates[i - 1] if (prm.get("next_day_exec", True) and i > 0) else t["date"]
+        def _sell_triggered(dd_):
+            pdd = px_all[c].get(dd_)
+            if not pdd:
+                return False
+            yy = indep_div_state(tbls[c], dd_, pdd,
+                                 prm["max_yield"], prm["spike_ratio"])[0]
+            qq = indep_qtr_bad(data["fin"][c], dd_, prm["qtr_sell"],
+                               use_deduct=use_deduct, divs_c=data["divs"].get(c))
+            return yy < prm["sell_yield"] or qq
+
+        sig_d = t["date"] if not prm.get("next_day_exec", True) else sig_day_for(
+            c, t["action"], i, dates, px_all,
+            triggered=_sell_triggered if t["action"] == "卖出" else None)
+        sig_known = bool(sig_d)
+        sig_d = sig_d or t["date"]
         sig_p = px_all[c].get(sig_d) or p
         y, consec, unsust = indep_div_state(
             tbls[c], sig_d, sig_p, prm["max_yield"], prm["spike_ratio"])
-        if (t["action"] == "买入" or not prm.get("next_day_exec", True)) and abs(y - t["yield"]) > 0.02:
-            fails.append("YIELD: {} {} 独立复算 {:.2f} vs {:.2f}".format(
-                c, t["date"], y, t["yield"]))
+        if sig_known and abs(y - t["yield"]) > 0.02:
+            fails.append("YIELD: {} {} 信号日 {} 独立复算 {:.2f} vs {:.2f}".format(
+                c, t["date"], sig_d, y, t["yield"]))
         qbad = indep_qtr_bad(data["fin"][c], sig_d, prm["qtr_sell"],
                              use_deduct=use_deduct, divs_c=data["divs"].get(c))
         ind1 = indep_primary_ind(meta[c].get("industry", ""))
