@@ -24,6 +24,9 @@ FUT_URL = ("https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_x="
            "/InnerFuturesNewService.getDailyKLine?symbol={code}")
 IDX_URL = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
            "?param={symbol},day,{beg},{end},{count},qfq")
+IDX_CHUNK_YEARS = 6     # 现货分段取数跨度（自然年）：6 年约 1460 个交易日，远低于单次 2000 条上限
+IDX_CHUNK_MAX_ROWS = 2000  # 腾讯 fqkline 单次返回上限
+ANCHOR_GAP_DAYS = 10    # 锚点落在非交易日时的顺延容忍（最长春节/国庆 7 天 + 周末），超过即判样本被截断
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
     "Referer": "https://finance.sina.com.cn/",
@@ -154,28 +157,38 @@ def fetch_index(index_code, anchor):
 
     该接口支持显式起始日，回测锚点因此可长期固定，不受新浪 datalen=1800 上限影响
     （新浪 datalen 超过 1800 返回 null；东财 push2his 连续访问会被封禁，均不可用于锚定）。
-    单次条数上限 2000，锚点距今日超过 2000 个交易日时由上层锚点断言 fail-closed 报出。
-    返回 {date: close}，仅保留 >= anchor 的 bar。
+    单次最多 2000 条，故按 IDX_CHUNK_YEARS 个自然年分段取数再合并，锚点再远也不会被截断；
+    任一段失败即整体失败（fail-closed），不拼接残缺样本。返回 {date: close}，仅保留 >= anchor 的 bar。
     """
-    url = IDX_URL.format(symbol=index_code, beg=anchor.isoformat(),
-                         end=datetime.date.today().isoformat(), count=2000)
-    raw = http_get_text(url, headers=HEADERS, timeout=20, retries=3)
-    if not raw:
-        return None
-    try:
-        node = json.loads(raw)["data"][index_code]
-    except Exception:
-        return None
-    rows = node.get("qfqday") or node.get("day") or []
+    today = datetime.date.today()
+    segs, beg = [], anchor
+    while beg <= today:
+        end = min(datetime.date(beg.year + IDX_CHUNK_YEARS - 1, 12, 31), today)
+        segs.append((beg, end))
+        if end >= today:
+            break
+        beg = end + datetime.timedelta(days=1)
+
     atxt = anchor.isoformat()
     out = {}
-    for r in rows:
-        if len(r) < 3 or r[0] < atxt:
-            continue
+    for b, e in segs:
+        url = IDX_URL.format(symbol=index_code, beg=b.isoformat(), end=e.isoformat(),
+                             count=IDX_CHUNK_MAX_ROWS)
+        raw = http_get_text(url, headers=HEADERS, timeout=20, retries=3)
+        if not raw:
+            return None
         try:
-            out[r[0]] = float(r[2])
-        except (TypeError, ValueError):
-            continue
+            node = json.loads(raw)["data"][index_code]
+        except Exception:
+            return None
+        rows = node.get("qfqday") or node.get("day") or []
+        for r in rows:
+            if len(r) < 3 or r[0] < atxt:
+                continue
+            try:
+                out[r[0]] = float(r[2])
+            except (TypeError, ValueError):
+                continue
     return out or None
 
 
@@ -247,8 +260,8 @@ def fetch_product(prefix, cached_fut=None, cached_spot=None, full=False, today=N
 
     if not fut or not spot:
         return None
-    # 取不到锚点当日或更早的现货即判失败（禁止静默缩短样本、换一个起点继续算）
-    if min(spot) > atxt:
+    # 锚点断言：允许锚点落在非交易日（节假日顺延窗口内），但早于此即视为样本被截断，拒绝继续算
+    if datetime.date.fromisoformat(min(spot)) - anchor > datetime.timedelta(days=ANCHOR_GAP_DAYS):
         print("[futures_engine] 现货未覆盖回测锚点 {} {}：最早 {}，拒绝缩短样本".format(
             prefix, atxt, min(spot)), flush=True)
         return None
