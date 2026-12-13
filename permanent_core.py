@@ -31,6 +31,7 @@ LEGS = [
 assert abs(sum(l["weight"] for l in LEGS) - 1.0) < 1e-9, "权重必须合计 100%"
 
 NATIVE_BAND = 0.35 / 0.25 - 1
+REBAL_COST_RATE = 0.0005  # 单边万 5（含 ETF 佣金与盘口价差/滑点）
 assert abs((1 - 0.15 / 0.25) - NATIVE_BAND) < 1e-9, "原生上下界应给出同一相对带"
 
 REBAL_BANDS = [
@@ -61,7 +62,7 @@ def _fetch_page(code, p, s, e, retries=3):
 def _extract_rows(data, seg):
     rows = (data.get("Data") or {}).get("LSJZList") or []
     for x in rows:
-        raw_v = x.get("LJJZ") or x.get("DWJZ")
+        raw_v = x.get("LJJZ")
         if x.get("FSRQ") and raw_v:
             try:
                 seg[x["FSRQ"]] = float(raw_v)
@@ -197,30 +198,40 @@ def _compute_uncached():
     def _shares_at(d, total):
         return [w * total / navs[c][d] for w, c in zip(weights, codes)]
 
-    def _replay(mode, band):
+    def _replay(mode, band, cost_rate=REBAL_COST_RATE):
         sh = _shares_at(start, 1.0)
         raw, events = [], []
-        for d in dates:
+        pending_rebal = False
+        for i, d in enumerate(dates):
             mkt = [s * navs[c][d] for s, c in zip(sh, codes)]
             v = sum(mkt)
+            if pending_rebal:
+                # 严格次日收盘执行，并按实际换手双边扣除交易摩擦（单边 cost_rate）
+                tgt_mkt = [w * v for w in weights]
+                traded = sum(abs(t - m) for t, m in zip(tgt_mkt, mkt))
+                v = max(1e-9, v - traded * cost_rate)
+                sh = _shares_at(d, v)
+                mkt = [s * navs[c][d] for s, c in zip(sh, codes)]
+                pending_rebal = False
             raw.append(v)
             cur_w = [m / v for m in mkt]
             if mode == "rel":
                 dev = max(abs(w / t - 1.0) for w, t in zip(cur_w, weights))
                 dev_disp = dev * 100.0
-                worst = max(range(len(LEGS)), key=lambda i: abs(cur_w[i] / weights[i] - 1.0))
+                worst = max(range(len(LEGS)), key=lambda k: abs(cur_w[k] / weights[k] - 1.0))
             else:
                 dev = sum(abs(t * 100.0 - a * 100.0) for t, a in zip(weights, cur_w)) / 2.0
                 dev_disp = dev
-                worst = max(range(len(LEGS)), key=lambda i: abs(cur_w[i] - weights[i]))
+                worst = max(range(len(LEGS)), key=lambda k: abs(cur_w[k] - weights[k]))
             if dev > band:
+                exec_d = dates[i + 1] if i + 1 < len(dates) else None
                 snap = [{"w": cur_w[k] * 100.0,
                          "r": (navs[c][d] / navs[c][start] - 1.0) * 100.0}
                         for k, c in enumerate(codes)]
-                events.append({"date": d, "dev": dev_disp, "mode": mode,
+                events.append({"date": d, "exec_date": exec_d, "dev": dev_disp, "mode": mode,
                                "leg": LEGS[worst]["name"], "weight": cur_w[worst] * 100.0,
                                "target": weights[worst] * 100.0, "snap": snap})
-                sh = _shares_at(d, v)
+                pending_rebal = True
         base = raw[0]
         last_state = {
             "date": dates[-1], "dev": round(dev_disp, 2),
@@ -646,7 +657,7 @@ def render_block(series, iv_series=None):
         + iv_rule_html +
         '</div>'
         '<div class="pf-note">起点 {start}（{nlegs} 只标的共同首日）· 本板块数据截至 {end} · '
-        '东财累计净值（LJJZ，含拆分、不含分红再投资），未计费税。'
+        '东财累计净值（严格 LJJZ，含拆分、不含分红再投资；触发次日执行，计单边万 5 摩擦；未涵盖 QDII 场内溢价与限购）。'
         '夏普率按日收益算术年化（无风险利率 {rf:.0f}%），年化列为几何年化（CAGR）。'
         '两者取不同净值源，日期不同属正常。</div>'
         '</section>'
