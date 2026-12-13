@@ -2,19 +2,20 @@
 # -*- coding: utf-8 -*-
 """低谷轮动策略引擎（/regime）：常态持有股息率策略 D8，中证 500 进入低谷区切换至「滚 IC + 场内永久组合双池」。
 
-第一性原理设计（严格因果、零未来函数、T+1 执行）：
+第一性原理设计（红蓝对抗有条件放行版 · 严格因果、零未来函数、T+1 执行）：
 1. 两种运行态：
-   - 防守态（DIVIDEND，常态约 70% 时间）：满仓执行股息率策略 D8（高股息防守复利）。
-   - 进攻态（IC_DUAL，低谷约 30% 时间）：满仓切入红蓝对抗放行的「IC + 场内永久组合双池 v1」
-     （1.0× 总资金：35% 期货保证金池 + 65% 场内永久投资组合，15% 公司保证金、T+1 严格交收、零快赎限额死穴）。
-2. 中证 500 低谷判定（严格仅用 <= t 日已收盘现货指数，无未来函数、无财报滞后）：
-   - dd_3y(t)：相对过去 750 交易日（3 年）滚动最高点的回撤；
-   - pct_5y(t)：在过去 1250 交易日（5 年，最少 250 日预热）中的滚动历史分位；
-   - 进入进攻态（DIVIDEND -> IC_DUAL）：dd_3y <= -25.0% 且 pct_5y <= 30.0%（距上次切换 >= 60 交易日冷却期）；
-   - 退出进攻态（IC_DUAL -> DIVIDEND）：pct_5y >= 65.0%（回到 5 年中高位，且距上次切换 >= 60 交易日冷却期）。
-3. 物理执行与摩擦：
+   - 防守态（DIVIDEND，常态）：满仓执行股息率策略 D8（高股息防守复利）。
+   - 进攻态（IC_DUAL，低谷）：按当期总资金独立复位 1.0× 名义切入「IC + 场内永久投资组合双池 v1」
+     （35% 期货保证金池 + 65% 场内永久投资组合，15% 公司保证金、波动率自适应目标水位、T+1 严格交收、零快赎限额死穴）。
+2. 严格因果的进出场判定（仅用 <= t 日已收盘数据）：
+   - 入场（A2 升级版）：满足预热期（>=250 日）与退出冷却期（>=60 交易日）后，
+     满足「中证 500 5Y 滚动分位 <= 25% 且 近 3 日 IC 季月年化贴水中位数 >= 8.0%」，或触发极端深坑兜底「5Y 分位 <= 10%」。
+   - 出场（E3a 右侧均线止盈）：持有至少 20 交易日后，一旦中证 500 站上「5Y 滚动分位 >= 65%」即打开右侧止盈开关；
+     此后中证 500 收盘跌破「60 日均线（MA60）」触发退出。
+3. 物理执行、保守摩擦与现实放行门：
    - t 日收盘触发信号，严格于次一交易日 t+1 收盘执行换仓（零同日收盘前视）；
-   - 每次切换扣除 0.30% 双边切换摩擦（卖旧组合 0.15% + 建新组合 0.15%）。
+   - 每次完整切换扣除 0.50% 保守双边摩擦（覆盖股息率卖出冲击/印花税 + QDII ETF 溢价 + IC 建仓滑点）；
+   - 页面显式输出「相对纯股息率 D8 净超额」与「逐轮进攻窗口 IC 双池 vs 同期股息率 D8 胜率」，供实盘证伪核验。
 """
 import datetime
 import html as _html
@@ -34,14 +35,17 @@ import roll_futures_core as rfc
 from cache_io import TTLCache
 from metrics import RF, nav_stats
 
-DD_WIN = 750             # 3 年滚动高点回撤窗口（交易日）
 PCT_WIN = 1250           # 5 年滚动价格分位窗口（交易日）
+MA_WIN = 60              # 右侧趋势止盈均线窗口（60 日均线）
+BASIS_MED_WIN = 3        # 入场 IC 季月年化贴水中位数窗口（过滤单日尾盘毛刺）
 MIN_WARMUP = 250         # 最少 1 年预热期
-ENTER_DD = -0.25         # 进入进攻态：3 年回撤 <= -25%
-ENTER_PCT = 0.30         # 进入进攻态：5 年分位 <= 30%
-EXIT_PCT = 0.65          # 退出进攻态：5 年分位 >= 65%
-COOLDOWN_DAYS = 60       # 最小持仓/切换冷却期（交易日，约 1 季度）
-SWITCH_FRICTION = 0.0030 # 单次完整切换摩擦（双边合计 0.30%）
+ENTER_PCT = 0.25         # 入场：中证 500 5 年滚动分位 <= 25%
+ENTER_BASIS_ANN = 8.0    # 入场：近 3 日 IC 季月年化贴水中位数 >= 8.0%
+EXTREME_PCT = 0.10       # 极端深坑兜底：5 年分位 <= 10% 无条件入场
+EXIT_ARM_PCT = 0.65      # 出场启动开关：5 年分位 >= 65% 开启右侧 MA60 跟踪
+MIN_HOLD_DAYS = 20       # 最小持仓天数（防入场初期噪声）
+COOLDOWN_DAYS = 60       # 退出后冷却期（交易日，约 1 季度）
+SWITCH_FRICTION = 0.0050 # 单次完整切换保守双边摩擦（0.50%）
 
 _CACHE = TTLCache(ttl=1800)
 
@@ -57,7 +61,7 @@ display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap
 display:inline-flex;align-items:center;gap:9px}
 .rs-head b::before{content:"";width:3.5px;height:16px;border-radius:2px;background:var(--futu);display:inline-block}
 .rs-head span{font:400 var(--text-sm)/1.3 var(--num);color:var(--muted);font-variant-numeric:tabular-nums}
-.rs-hero{display:grid;grid-template-columns:1.35fr repeat(4,1fr);gap:10px;margin-bottom:14px;
+.rs-hero{display:grid;grid-template-columns:1.4fr repeat(4,1fr);gap:10px;margin-bottom:12px;
 padding:14px 16px;border-radius:7px;border:1px solid var(--line);background:var(--surface)}
 .rs-hero.is-offense{border-left:4px solid var(--over);background:var(--soft-bad)}
 .rs-hero.is-defense{border-left:4px solid var(--under);background:var(--soft-ok)}
@@ -70,6 +74,14 @@ padding:14px 16px;border-radius:7px;border:1px solid var(--line);background:var(
 .rs-kpi span{font-size:12px;color:var(--muted)}
 .rs-kpi b{font:700 15px/1.2 var(--num);color:var(--ink);font-variant-numeric:tabular-nums}
 .rs-kpi em{font-size:11.5px;font-style:normal;color:var(--muted)}
+.rs-gate{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;
+padding:10px 14px;border-radius:7px;border:1px solid var(--line);background:var(--surface);
+margin-bottom:14px;font-size:12.5px;font-variant-numeric:tabular-nums}
+.rs-gate.pass{border-left:3.5px solid var(--under)}
+.rs-gate.fail{border-left:3.5px solid var(--over);background:var(--soft-bad)}
+.rs-gate b{color:var(--ink);font-weight:680}
+.rs-gate .up{color:var(--over);font-weight:700}
+.rs-gate .down{color:var(--under);font-weight:700}
 .rs-ctrl{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:4px 0 12px}
 .rs-legend{display:flex;gap:8px;flex-wrap:wrap}
 .rs-legend button{display:inline-flex;align-items:center;gap:7px;background:var(--surface);
@@ -124,117 +136,236 @@ def _esc(s):
     return _html.escape(str(s or ""), quote=True)
 
 
-def compute_regime_signals(spot_map, dates, dd_win=DD_WIN, pct_win=PCT_WIN,
-                           min_warmup=MIN_WARMUP, enter_dd=ENTER_DD,
-                           enter_pct=ENTER_PCT, exit_pct=EXIT_PCT,
-                           cooldown_days=COOLDOWN_DAYS):
-    """基于中证 500 现货收盘序列，严格因果输出每日估值指标与目标状态（零未来函数）。
+def _median(vals):
+    if not vals:
+        return None
+    s = sorted(vals)
+    m = len(s) // 2
+    return s[m] if len(s) % 2 == 1 else (s[m - 1] + s[m]) / 2.0
+
+
+def compute_regime_signals(spot_map, dates, ic_ann_disc_map=None,
+                           pct_win=PCT_WIN, ma_win=MA_WIN,
+                           basis_med_win=BASIS_MED_WIN, min_warmup=MIN_WARMUP,
+                           enter_pct=ENTER_PCT, enter_basis_ann=ENTER_BASIS_ANN,
+                           extreme_pct=EXTREME_PCT, exit_arm_pct=EXIT_ARM_PCT,
+                           min_hold_days=MIN_HOLD_DAYS, cooldown_days=COOLDOWN_DAYS):
+    """基于中证 500 现货与 IC 季月贴水序列，严格因果输出每日指标与目标状态（零未来函数）。
 
     返回 (daily_meta, signal_events):
-    - daily_meta[i] = {date, spot, dd_3y, pct_5y, target_regime}
-    - signal_events = [{signal_idx, signal_date, from_regime, to_regime, spot, dd_3y, pct_5y}]
+    - daily_meta[i] = {date, spot, pct_5y, lookback_days, ma60, basis_med3, armed_exit, target_regime}
+    - signal_events = [{signal_idx, signal_date, from_regime, to_regime, reason, spot, pct_5y, ma60, basis_med3, lookback_days}]
     """
+    ic_ann_disc_map = ic_ann_disc_map or {}
     vals = [float(spot_map[d]) for d in dates]
+    discs = [ic_ann_disc_map.get(d) for d in dates]
+
     daily_meta = []
     signal_events = []
     regime = "DIVIDEND"
-    last_switch_idx = -9999
+    armed_exit = False
+    enter_idx = -9999
+    last_exit_idx = -9999
 
     for i, d in enumerate(dates):
         v = vals[i]
-        win_dd = vals[max(0, i - dd_win + 1): i + 1]
-        peak_3y = max(win_dd)
-        dd_3y = (v / peak_3y - 1.0) if peak_3y > 0 else 0.0
-
         win_pct = vals[max(0, i - pct_win + 1): i + 1]
-        pct_5y = sum(1 for x in win_pct if x <= v) / len(win_pct)
+        lookback_days = len(win_pct)
+        pct_5y = sum(1 for x in win_pct if x <= v) / lookback_days
 
-        if i >= min_warmup and (i - last_switch_idx) >= cooldown_days:
-            if regime == "DIVIDEND" and dd_3y <= enter_dd and pct_5y <= enter_pct:
-                signal_events.append({
-                    "signal_idx": i, "signal_date": d,
-                    "from_regime": "DIVIDEND", "to_regime": "IC_DUAL",
-                    "spot": v, "dd_3y": dd_3y, "pct_5y": pct_5y,
-                })
-                regime = "IC_DUAL"
-                last_switch_idx = i
-            elif regime == "IC_DUAL" and pct_5y >= exit_pct:
-                signal_events.append({
-                    "signal_idx": i, "signal_date": d,
-                    "from_regime": "IC_DUAL", "to_regime": "DIVIDEND",
-                    "spot": v, "dd_3y": dd_3y, "pct_5y": pct_5y,
-                })
-                regime = "DIVIDEND"
-                last_switch_idx = i
+        win_ma = vals[max(0, i - ma_win + 1): i + 1]
+        ma60 = sum(win_ma) / len(win_ma)
+
+        win_b = [x for x in discs[max(0, i - basis_med_win + 1): i + 1] if x is not None]
+        basis_med3 = _median(win_b)
+
+        if i >= min_warmup:
+            if regime == "DIVIDEND":
+                if (i - last_exit_idx) >= cooldown_days:
+                    cond_basis = (pct_5y <= enter_pct and basis_med3 is not None and basis_med3 >= enter_basis_ann)
+                    cond_extreme = (pct_5y <= extreme_pct)
+                    if cond_basis or cond_extreme:
+                        reason = (
+                            "5Y≤{:.0f}%且3日贴水中位≥{:.0f}%".format(enter_pct * 100, enter_basis_ann)
+                            if cond_basis else
+                            "极端深坑兜底(5Y≤{:.0f}%)".format(extreme_pct * 100)
+                        )
+                        signal_events.append({
+                            "signal_idx": i, "signal_date": d,
+                            "from_regime": "DIVIDEND", "to_regime": "IC_DUAL",
+                            "reason": reason,
+                            "spot": v, "pct_5y": pct_5y, "ma60": ma60,
+                            "basis_med3": basis_med3, "lookback_days": lookback_days,
+                        })
+                        regime = "IC_DUAL"
+                        armed_exit = False
+                        enter_idx = i
+            else:
+                if (i - enter_idx) >= min_hold_days:
+                    if (not armed_exit) and pct_5y >= exit_arm_pct:
+                        armed_exit = True
+                    if armed_exit and v < ma60:
+                        signal_events.append({
+                            "signal_idx": i, "signal_date": d,
+                            "from_regime": "IC_DUAL", "to_regime": "DIVIDEND",
+                            "reason": "过5Y≥{:.0f}%后破MA{:d}".format(exit_arm_pct * 100, ma_win),
+                            "spot": v, "pct_5y": pct_5y, "ma60": ma60,
+                            "basis_med3": basis_med3, "lookback_days": lookback_days,
+                        })
+                        regime = "DIVIDEND"
+                        armed_exit = False
+                        last_exit_idx = i
 
         daily_meta.append({
             "date": d, "spot": v,
-            "dd_3y": dd_3y, "pct_5y": pct_5y,
-            "target_regime": regime,
+            "pct_5y": pct_5y, "lookback_days": lookback_days,
+            "ma60": ma60, "basis_med3": basis_med3,
+            "armed_exit": armed_exit, "target_regime": regime,
         })
     return daily_meta, signal_events
 
 
 def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
                            ic_ann_disc_map=None, switch_friction=SWITCH_FRICTION,
-                           **signal_kwargs):
-    """严格 T+1 执行的低谷轮动回测内核（零未来函数 + 0.30% 双边切换摩擦）。
+                           dual_leg_runner=None, **signal_kwargs):
+    """严格 T+1 执行的低谷轮动回测内核（零未来函数 + 0.50% 双边切换摩擦 + 每轮独立 1.0× 仓位复位）。
 
     执行时序：
-    - 日期 t 收盘计算信号 target_regime(t)；
-    - 实际持仓 active_regime(t) 在 t 日沿用前一日决定，若 t-1 日发生状态变更，则在 t 日收盘扣除
-      switch_friction 并完成切仓（因此 t 日当天赚的仍是旧态的收益，从 t+1 日起赚新态收益）。
+    - 日期 t 收盘计算信号；
+    - 若 t-1 日收盘触发切换，则在 t 日收盘扣除 switch_friction 并完成切仓
+      （t 日当天赚的仍是旧态的收益，从 t+1 日起赚新态收益）；
+    - 当提供 dual_leg_runner(start_d, end_d) 时，每轮进攻区间独立按当期总资金复位 1.0× 名义 IC 双池，
+      消除多年连续回测中单手合约名义杠杆衰减失真。
     """
     ic_ann_disc_map = ic_ann_disc_map or {}
-    daily_meta, sig_events = compute_regime_signals(spot_map, dates, **signal_kwargs)
+    daily_meta, sig_events = compute_regime_signals(
+        spot_map, dates, ic_ann_disc_map=ic_ann_disc_map, **signal_kwargs
+    )
     sig_by_idx = {e["signal_idx"]: e for e in sig_events}
 
     n = len(dates)
-    rot_nav = [100.0] * n
     div_norm = [div_nav_map[d] / div_nav_map[dates[0]] * 100.0 for d in dates]
     dual_norm = [dual_nav_map[d] / dual_nav_map[dates[0]] * 100.0 for d in dates]
 
+    # 先按严格 T+1 确定全部执行事件与每轮进攻区间 [exec_enter, exec_exit]
     active = "DIVIDEND"
     pending_ev = None
     exec_events = []
-    offense_days = 0
     regime_path = []
+    offense_spans = []  # [(enter_idx, exit_idx_or_last, closed_bool, enter_ev, exit_ev_or_None)]
+    cur_span_start = None
+    cur_enter_ev = None
 
     for i, d in enumerate(dates):
-        if i > 0:
-            prev_d = dates[i - 1]
-            if active == "DIVIDEND":
-                r_t = div_nav_map[d] / div_nav_map[prev_d] - 1.0
-            else:
-                r_t = dual_nav_map[d] / dual_nav_map[prev_d] - 1.0
-            rot_nav[i] = rot_nav[i - 1] * (1.0 + r_t)
-
-        # 若昨日收盘触发切换，今日收盘执行切仓并扣 0.30% 双边摩擦
         if pending_ev is not None:
-            rot_nav[i] *= (1.0 - switch_friction)
-            active = pending_ev["to_regime"]
-            exec_events.append({
+            ev_rec = {
                 "signal_date": pending_ev["signal_date"],
                 "exec_date": d,
+                "exec_idx": i,
                 "from": pending_ev["from_regime"],
                 "to": pending_ev["to_regime"],
+                "reason": pending_ev["reason"],
                 "spot": round(pending_ev["spot"], 1),
-                "dd_3y": round(pending_ev["dd_3y"] * 100.0, 1),
                 "pct_5y": round(pending_ev["pct_5y"] * 100.0, 1),
-                "ic_ann_disc": round(ic_ann_disc_map.get(pending_ev["signal_date"], 0.0), 1),
-            })
+                "ma60": round(pending_ev["ma60"], 1),
+                "basis_med3": round(pending_ev["basis_med3"], 1) if pending_ev["basis_med3"] is not None else None,
+                "lookback_days": pending_ev["lookback_days"],
+            }
+            exec_events.append(ev_rec)
+            active = pending_ev["to_regime"]
+            if active == "IC_DUAL":
+                cur_span_start = i
+                cur_enter_ev = ev_rec
+            elif cur_span_start is not None:
+                offense_spans.append((cur_span_start, i, True, cur_enter_ev, ev_rec))
+                cur_span_start = None
+                cur_enter_ev = None
             pending_ev = None
 
-        if active == "IC_DUAL":
-            offense_days += 1
         regime_path.append(active)
-
-        # 检查今日收盘是否产生新切换信号（留待明日 T+1 执行）
         if i in sig_by_idx:
             pending_ev = sig_by_idx[i]
 
+    if cur_span_start is not None:
+        offense_spans.append((cur_span_start, n - 1, False, cur_enter_ev, None))
+
+    # 为每轮进攻窗口构建独立 1.0× 复位的日净值映射（若无 runner 则退回 dual_nav_map）
+    span_leg_navs = {}   # span_idx -> dict(date -> nav)
+    cycle_reports = []
+    for sp_idx, (i_ent, i_ext, closed, ent_ev, ext_ev) in enumerate(offense_spans):
+        d_ent, d_ext = dates[i_ent], dates[i_ext]
+        leg_mdd = None
+        leg_draws = None
+        leg_max_risk = None
+        if dual_leg_runner is not None and i_ext > i_ent:
+            leg_res = dual_leg_runner(d_ent, d_ext)
+            if leg_res and leg_res.get("nav"):
+                leg_dates = dates[i_ent: i_ext + 1]
+                leg_map = dict(zip(leg_dates, leg_res["nav"]))
+                span_leg_navs[sp_idx] = leg_map
+                leg_mdd = round(leg_res["stats"]["mdd"], 1)
+                leg_draws = leg_res["l1_draws"]
+                leg_max_risk = round(leg_res["max_risk_deg"], 1)
+        if sp_idx not in span_leg_navs:
+            leg_dates = dates[i_ent: i_ext + 1]
+            span_leg_navs[sp_idx] = {d: dual_nav_map[d] for d in leg_dates}
+
+        lm = span_leg_navs[sp_idx]
+        ic_ret = (lm[d_ext] / lm[d_ent] - 1.0) * 100.0
+        div_ret = (div_nav_map[d_ext] / div_nav_map[d_ent] - 1.0) * 100.0
+        fric_pct = (2.0 if closed else 1.0) * switch_friction * 100.0
+        net_excess = ic_ret - div_ret - fric_pct
+        cycle_reports.append({
+            "cycle_no": sp_idx + 1,
+            "enter_date": d_ent,
+            "exit_date": d_ext if closed else "持仓中",
+            "closed": closed,
+            "days": i_ext - i_ent,
+            "enter_reason": ent_ev["reason"],
+            "ic_ret": round(ic_ret, 1),
+            "div_ret": round(div_ret, 1),
+            "net_excess": round(net_excess, 1),
+            "ic_mdd": leg_mdd,
+            "ic_draws": leg_draws,
+            "ic_max_risk": leg_max_risk,
+            "lookback_yrs": round(ent_ev["lookback_days"] / 250.0, 1),
+        })
+
+    # 按 T+1 时序合成轮动主净值（进攻日优先使用当轮独立复位净值）
+    day_to_span = {}
+    for sp_idx, (i_ent, i_ext, _, _, _) in enumerate(offense_spans):
+        for k in range(i_ent + 1, i_ext + 1):
+            day_to_span[k] = sp_idx
+
+    exec_idx_set = {e["exec_idx"] for e in exec_events}
+    rot_nav = [100.0] * n
+    offense_days = sum(1 for x in regime_path if x == "IC_DUAL")
+
+    for i in range(1, n):
+        d, prev_d = dates[i], dates[i - 1]
+        if i in day_to_span:
+            lm = span_leg_navs[day_to_span[i]]
+            r_t = lm[d] / lm[prev_d] - 1.0
+        else:
+            r_t = div_nav_map[d] / div_nav_map[prev_d] - 1.0
+        rot_nav[i] = rot_nav[i - 1] * (1.0 + r_t)
+        if i in exec_idx_set:
+            rot_nav[i] *= (1.0 - switch_friction)
+
+    rot_st = nav_stats(rot_nav, dates, rf=RF)
+    div_st = nav_stats(div_norm, dates, rf=RF)
+    dual_st = nav_stats(dual_norm, dates, rf=RF)
+
+    wins = sum(1 for c in cycle_reports if c["net_excess"] > 0)
+    ann_alpha = round((rot_st["ann"] or 0.0) - (div_st["ann"] or 0.0), 2)
+    sharpe_diff = round((rot_st["sharpe"] or 0.0) - (div_st["sharpe"] or 0.0), 2)
+    gate_pass = (
+        ann_alpha >= 1.5
+        and sharpe_diff >= 0.0
+        and (len(cycle_reports) == 0 or wins * 2 > len(cycle_reports))
+    )
+
     latest_meta = daily_meta[-1]
-    latest_disc = ic_ann_disc_map.get(dates[-1])
     return {
         "dates": dates,
         "start": dates[0],
@@ -243,10 +374,18 @@ def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
         "rot_nav": rot_nav,
         "div_nav": div_norm,
         "dual_nav": dual_norm,
-        "rot_stats": nav_stats(rot_nav, dates, rf=RF),
-        "div_stats": nav_stats(div_norm, dates, rf=RF),
-        "dual_stats": nav_stats(dual_norm, dates, rf=RF),
+        "rot_stats": rot_st,
+        "div_stats": div_st,
+        "dual_stats": dual_st,
         "events": exec_events,
+        "cycles": cycle_reports,
+        "reality_gate": {
+            "pass": gate_pass,
+            "ann_alpha": ann_alpha,
+            "sharpe_diff": sharpe_diff,
+            "wins": wins,
+            "total": len(cycle_reports),
+        },
         "pending_signal": pending_ev,
         "regime_path": regime_path,
         "offense_pct": round(offense_days / max(1, n) * 100.0, 1),
@@ -255,10 +394,12 @@ def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
             "date": latest_meta["date"],
             "active_regime": active,
             "target_regime": latest_meta["target_regime"],
+            "armed_exit": latest_meta["armed_exit"],
             "spot": round(latest_meta["spot"], 1),
-            "dd_3y": round(latest_meta["dd_3y"] * 100.0, 1),
             "pct_5y": round(latest_meta["pct_5y"] * 100.0, 1),
-            "ic_ann_disc": round(latest_disc, 1) if latest_disc is not None else None,
+            "ma60": round(latest_meta["ma60"], 1),
+            "basis_med3": round(latest_meta["basis_med3"], 1) if latest_meta["basis_med3"] is not None else None,
+            "lookback_days": latest_meta["lookback_days"],
         },
     }
 
@@ -274,7 +415,6 @@ def _compute_uncached():
     perm_navs = pc.read_json(pc._NAV_CACHE)["navs"]
     div = dvc.compute()
 
-    # 中证 500 现货与 IC 真实合约
     ic_data = rf_cache.get("IC") or {}
     fut, spot = ic_data.get("fut") or {}, ic_data.get("spot") or {}
     meta = fe.build_meta("IC", fut)
@@ -287,13 +427,12 @@ def _compute_uncached():
         if fe.candidates(fut, spot, meta, d, datetime.date.fromisoformat(d))
     }
 
-    # 先用全部 IC 现货日预热信号，再对齐共同回测窗口
     all_ic_dates = sorted(ic_valid)
     if len(all_ic_dates) < 260:
         return None
     near, far, _, qmap = fe.gap_signals(fut, spot, meta, all_ic_dates, fe.WINDOW)
 
-    # 计算每日 IC 季月年化贴水率（展示用）
+    # 计算每日 IC 季月年化贴水率（严格仅用当日已收盘远月/季月合约，零未来函数）
     ic_ann_disc = {}
     for d in all_ic_dates:
         f_code = far.get(d) or near.get(d)
@@ -305,7 +444,7 @@ def _compute_uncached():
 
     # 若股息率缓存未就绪，fail-closed 返回明确降级状态（不造假净值）
     if not div or not div.get("dates") or not div.get("values"):
-        daily_meta, _ = compute_regime_signals(spot, all_ic_dates)
+        daily_meta, _ = compute_regime_signals(spot, all_ic_dates, ic_ann_disc_map=ic_ann_disc)
         lt = daily_meta[-1]
         return {
             "ready": False,
@@ -315,10 +454,12 @@ def _compute_uncached():
                 "date": lt["date"],
                 "active_regime": lt["target_regime"],
                 "target_regime": lt["target_regime"],
+                "armed_exit": lt["armed_exit"],
                 "spot": round(lt["spot"], 1),
-                "dd_3y": round(lt["dd_3y"] * 100.0, 1),
                 "pct_5y": round(lt["pct_5y"] * 100.0, 1),
-                "ic_ann_disc": round(ic_ann_disc.get(lt["date"], 0.0), 1),
+                "ma60": round(lt["ma60"], 1),
+                "basis_med3": round(lt["basis_med3"], 1) if lt["basis_med3"] is not None else None,
+                "lookback_days": lt["lookback_days"],
             },
         }
 
@@ -327,23 +468,35 @@ def _compute_uncached():
     if len(common_dates) < 260:
         return None
 
-    # 跑红蓝对抗放行的 IC 双池 v1（35% 期货 + 65% 永久组合，1.0× 总资金，零快赎限额死穴）
+    # 1) 全周期连续 IC 双池 v1 基准（对比用）
     dual_res = dpc.simulate_dual_pool(
         "IC", fut, spot, meta, perm_navs, common_dates, near, far, qmap,
-        capital_ratio=1.0, use_bridge=False, dynamic_target=False, use_iv_linkage=False,
+        capital_ratio=1.0, use_bridge=False, dynamic_target=True, use_iv_linkage=False,
     )
     if not dual_res:
         return None
     dual_map = dict(zip(common_dates, dual_res["nav"]))
 
-    # 纯永久组合基准（同窗口）
+    # 2) 每轮进攻窗口独立按 1.0× 总资金复位模拟 IC 双池 v1（与实盘建仓 100% 对齐）
+    def _run_ic_leg(start_d, end_d):
+        sub_d = [d for d in common_dates if start_d <= d <= end_d]
+        if len(sub_d) < 2:
+            return None
+        return dpc.simulate_dual_pool(
+            "IC", fut, spot, meta, perm_navs, sub_d, near, far, qmap,
+            capital_ratio=1.0, use_bridge=False, dynamic_target=True, use_iv_linkage=False,
+        )
+
+    # 3) 纯永久组合基准（同窗口）
     sh0 = {c: dpc.PERM_WEIGHTS[c] / perm_navs[c][common_dates[0]] for c in dpc.PERM_CODES}
     perm_norm = [sum(sh0[c] * perm_navs[c][d] for c in dpc.PERM_CODES) * 100.0 for d in common_dates]
     perm_stats = nav_stats(perm_norm, common_dates, rf=RF)
 
     sim = simulate_regime_switch(
         common_dates, spot, div_map, dual_map,
-        ic_ann_disc_map=ic_ann_disc, switch_friction=SWITCH_FRICTION,
+        ic_ann_disc_map=ic_ann_disc,
+        switch_friction=SWITCH_FRICTION,
+        dual_leg_runner=_run_ic_leg,
     )
     sim["ready"] = True
     sim["perm_nav"] = perm_norm
@@ -353,6 +506,7 @@ def _compute_uncached():
         "l1_draws": dual_res["l1_draws"],
         "recycles": dual_res["recycles"],
         "liquidated": dual_res["liquidated"],
+        "stale_pos_days": dual_res.get("stale_pos_days", 0),
     }
     return sim
 
@@ -392,7 +546,6 @@ RS_CHART_JS = r"""
     var bd = C.bounds(vis.map(function (L) { return L.v; }), i0, i1, [100], 5);
     var X = function (i) { return padL + (i - view.a) / Math.max(0.0001, view.b - view.a) * pw; };
     var Y = function (v) { return padT + (bd.max - v) / Math.max(0.0001, bd.max - bd.min) * ph; };
-    // 浅红背景高亮「低谷进攻态（滚 IC+永久双池）」区间
     var reg = D.reg || [];
     ctx.save();
     ctx.fillStyle = 'rgba(220, 38, 38, 0.065)';
@@ -484,26 +637,33 @@ def _fmt_ratio(v):
 
 
 def render_block(series):
-    """渲染「低谷轮动」完整网页板块（当前状态温度计 + 交互对比曲线 + 指标卡 + 切换流水 + 口径说明）。"""
+    """渲染「低谷轮动」完整网页板块（温度计 + 现实放行门净超额面板 + 交互曲线 + 指标卡 + 逐轮超额表 + 切换流水）。"""
     if not series:
         return ""
     lt = series["latest"]
     is_off = (lt["active_regime"] == "IC_DUAL")
     hero_cls = "rs-hero is-offense" if is_off else "rs-hero is-defense"
-    state_txt = "A 股低谷进攻态 · 滚 IC + 永久组合双池" if is_off else "常态防守态 · 股息率策略 D8"
-    disc_txt = "{:+.1f}%".format(lt["ic_ann_disc"]) if lt.get("ic_ann_disc") is not None else "—"
+    if is_off and lt.get("armed_exit"):
+        state_txt = "低谷进攻态（右侧止盈监控中 · 破 MA60 退）"
+    elif is_off:
+        state_txt = "A 股低谷进攻态 · 滚 IC + 永久组合双池"
+    else:
+        state_txt = "常态防守态 · 股息率策略 D8"
+
+    disc_txt = "{:+.1f}%".format(lt["basis_med3"]) if lt.get("basis_med3") is not None else "—"
+    ma_diff = ((lt["spot"] / lt["ma60"] - 1.0) * 100.0) if lt.get("ma60") else 0.0
 
     hero = (
         '<div class="{cls}">'
         '<div class="rs-state"><small>当前执行状态（截至 {dt}）</small><strong>{st}</strong></div>'
-        '<div class="rs-kpi"><span>中证 500 现货</span><b>{sp:,.1f}</b><em>最新收盘点位</em></div>'
-        '<div class="rs-kpi"><span>3 年高点回撤</span><b>{dd:+.1f}%</b><em>进入进攻线 ≤ -25.0%</em></div>'
-        '<div class="rs-kpi"><span>5 年滚动分位</span><b>{pct:.1f}%</b><em>进 ≤30% / 出 ≥65%</em></div>'
-        '<div class="rs-kpi"><span>IC 季月年化贴水</span><b>{disc}</b><em>盈亏平衡门槛 ≥ 1.0%</em></div>'
+        '<div class="rs-kpi"><span>中证 500 现货</span><b>{sp:,.1f}</b><em>相对 MA60 {md:+.1f}%</em></div>'
+        '<div class="rs-kpi"><span>5 年滚动分位</span><b>{pct:.1f}%</b><em>进 ≤25%(兜底10%) / 启退 ≥65%</em></div>'
+        '<div class="rs-kpi"><span>IC 季月 3 日中位贴水</span><b>{disc}</b><em>进场共振门槛 ≥ +8.0%</em></div>'
+        '<div class="rs-kpi"><span>60 日均线（MA60）</span><b>{ma:,.1f}</b><em>过 65% 后跌破即退</em></div>'
         '</div>'
     ).format(
         cls=hero_cls, dt=_esc(lt["date"]), st=_esc(state_txt),
-        sp=lt["spot"], dd=lt["dd_3y"], pct=lt["pct_5y"], disc=_esc(disc_txt),
+        sp=lt["spot"], md=ma_diff, pct=lt["pct_5y"], disc=_esc(disc_txt), ma=lt["ma60"],
     )
 
     if not series.get("ready"):
@@ -515,7 +675,22 @@ def render_block(series):
             '</section>'
         ).format(dt=_esc(series["end"]), hero=hero, msg=_esc(series.get("reason") or "底层数据未就绪"))
 
-    # 图表 payload
+    rg = series["reality_gate"]
+    gate_cls = "rs-gate pass" if rg["pass"] else "rs-gate fail"
+    gate_lbl = "✓ 现实放行门通过" if rg["pass"] else "⚠ 触发证伪信号（建议死守纯股息率 D8）"
+    gate_bar = (
+        '<div class="{cls}">'
+        '<span><b>{lbl}</b> · 相对纯股息率 D8 年化净超额 '
+        '<span class="{ac}">{aa:+.2f}%</span>（门槛 ≥ +1.50%）</span>'
+        '<span>夏普差值 <span class="{sc}">{sd:+.2f}</span> · 逐轮胜率 <b>{w}/{t}</b>（扣 0.50% 双边切换摩擦）</span>'
+        '</div>'
+    ).format(
+        cls=gate_cls, lbl=gate_lbl,
+        ac="up" if rg["ann_alpha"] >= 0 else "down", aa=rg["ann_alpha"],
+        sc="up" if rg["sharpe_diff"] >= 0 else "down", sd=rg["sharpe_diff"],
+        w=rg["wins"], t=rg["total"],
+    )
+
     lines_cfg = [
         ("rot", "低谷轮动（主策略）", "var(--rs-main)", 2.4, series["rot_nav"], series["rot_stats"]),
         ("div", "纯股息率 D8", "var(--rs-div)", 1.7, series["div_nav"], series["div_stats"]),
@@ -563,6 +738,30 @@ def render_block(series):
             )
         )
 
+    cyc_rows = []
+    for c in series["cycles"]:
+        ex_cls = "up" if c["net_excess"] >= 0 else "down"
+        mdd_txt = "{:.1f}%".format(c["ic_mdd"]) if c["ic_mdd"] is not None else "—"
+        dr_txt = str(c["ic_draws"]) if c["ic_draws"] is not None else "—"
+        cyc_rows.append(
+            "<tr><td>第 {no} 轮</td><td>{ent} → {ext}（{days}日）</td><td>{rsn}</td>"
+            "<td>{ic:+.1f}%</td><td>{dv:+.1f}%</td><td><b class=\"{ec}\">{ex:+.1f}%</b></td>"
+            "<td>{mdd}</td><td>{dr}</td><td>{ly:.1f}年</td></tr>".format(
+                no=c["cycle_no"], ent=_esc(c["enter_date"]), ext=_esc(c["exit_date"]),
+                days=c["days"], rsn=_esc(c["enter_reason"]),
+                ic=c["ic_ret"], dv=c["div_ret"], ec=ex_cls, ex=c["net_excess"],
+                mdd=mdd_txt, dr=dr_txt, ly=c["lookback_yrs"],
+            )
+        )
+    cyc_table = (
+        '<div class="rs-sec-title">逐轮进攻窗口净超额核验（每轮独立复位 1.0× IC 双池 vs 同期股息率 D8）</div>'
+        '<div class="rs-tbl-wrap"><table class="rs-tbl">'
+        '<thead><tr><th>轮次</th><th>T+1 执行区间</th><th>入场触发依据</th>'
+        '<th>IC双池收益</th><th>同期股息率D8</th><th>扣摩擦净超额</th>'
+        '<th>段内回撤</th><th>抽血次数</th><th>5Y实看样本</th></tr></thead>'
+        '<tbody>{}</tbody></table></div>'
+    ).format("".join(cyc_rows) if cyc_rows else '<tr><td colspan="9">共同窗口内尚未触发进攻轮次</td></tr>')
+
     ev_rows = []
     for e in reversed(series["events"]):
         to_off = (e["to"] == "IC_DUAL")
@@ -570,34 +769,37 @@ def render_block(series):
             "to-offense" if to_off else "to-defense",
             "切入 IC+永久双池" if to_off else "切回 股息率 D8",
         )
+        b_txt = "{:+.1f}%".format(e["basis_med3"]) if e.get("basis_med3") is not None else "—"
         ev_rows.append(
-            "<tr><td>{sd}</td><td>{ed}</td><td>{tag}</td><td>{sp:,.1f}</td>"
-            "<td>{dd:+.1f}%</td><td>{pct:.1f}%</td><td>{disc:+.1f}%</td></tr>".format(
-                sd=_esc(e["signal_date"]), ed=_esc(e["exec_date"]), tag=tag,
-                sp=e["spot"], dd=e["dd_3y"], pct=e["pct_5y"], disc=e["ic_ann_disc"],
+            "<tr><td>{sd}</td><td>{ed}</td><td>{tag}</td><td>{rsn}</td><td>{sp:,.1f}</td>"
+            "<td>{pct:.1f}%</td><td>{ma:,.1f}</td><td>{disc}</td></tr>".format(
+                sd=_esc(e["signal_date"]), ed=_esc(e["exec_date"]), tag=tag, rsn=_esc(e["reason"]),
+                sp=e["spot"], pct=e["pct_5y"], ma=e["ma60"], disc=_esc(b_txt),
             )
         )
     ev_table = (
         '<div class="rs-sec-title">历史状态切换流水（共 {} 次，严格 T+1 收盘执行）</div>'
         '<div class="rs-tbl-wrap"><table class="rs-tbl">'
-        '<thead><tr><th>信号日</th><th>T+1 执行日</th><th>切换指令</th><th>中证500</th>'
-        '<th>3年回撤</th><th>5年分位</th><th>IC季月年化贴水</th></tr></thead>'
+        '<thead><tr><th>信号日</th><th>T+1 执行日</th><th>切换指令</th><th>触发条件</th>'
+        '<th>中证500</th><th>5年分位</th><th>MA60</th><th>3日中位贴水</th></tr></thead>'
         '<tbody>{}</tbody></table></div>'
     ).format(
         len(series["events"]),
-        "".join(ev_rows) if ev_rows else '<tr><td colspan="7">共同窗口内尚未触发状态切换</td></tr>',
+        "".join(ev_rows) if ev_rows else '<tr><td colspan="8">共同窗口内尚未触发状态切换</td></tr>',
     )
 
     dm = series["dual_meta"]
     note = (
         "共同窗口 {start} → {end}（{pts} 个交易日）。常态持有<b>股息率策略 D8</b>（占比 {dp:.1f}%）；"
-        "当中证 500 同时满足<b>3 年高点回撤 ≤ -25%</b>且<b>5 年滚动分位 ≤ 30%</b>时，次一交易日（T+1）收盘切换至"
-        "<b>IC + 场内永久投资组合双池 v1</b>（1.0× 总资金：35% 期货 + 65% 永久，15% 公司保证金，历史最大风险度 {mrd:.1f}%，"
-        "抽血 {dr} 次，零强平、零银行快赎限额风险）；待 5 年分位回到<b>≥ 65%</b>且满 60 交易日冷却期后切回股息率防守。"
-        "每次完整切换扣除 <b>0.30%</b> 双边摩擦，无未来函数。"
+        "满足冷却期（退出后 ≥60 交易日）且中证 500 触发<b>「5 年分位 ≤ 25% 且 近 3 日 IC 季月年化贴水中位数 ≥ +8.0%」</b>"
+        "或极端深坑兜底<b>「5 年分位 ≤ 10%」</b>时，次一交易日（T+1）收盘按当期总资金独立复位 1.0× 切入"
+        "<b>IC + 场内永久组合双池 v1</b>（35% 期货 + 65% 永久，15% 公司保证金，全周期最大风险度 {mrd:.1f}%，零强平、换月断档 {st} 天）；"
+        "持有满 20 日后若 5 年分位站上 <b>≥ 65%</b> 则开启右侧止盈开关，此后收盘跌破 <b>MA60</b> 切回股息率 D8。"
+        "每次完整切换扣除 <b>0.50%</b> 保守双边摩擦。样本局限提示：2019–2024 早期信号 5Y 分位实际回看不足 5 年（2022-04 约 2.7 年），"
+        "且历史样本仅含 3 轮大底，请以顶部「现实放行门」逐轮净超额为准。"
     ).format(
         start=series["start"], end=series["end"], pts=series["points"],
-        dp=series["defense_pct"], mrd=dm["max_risk_deg"], dr=dm["l1_draws"],
+        dp=series["defense_pct"], mrd=dm["max_risk_deg"], st=dm.get("stale_pos_days", 0),
     )
 
     return (
@@ -605,6 +807,7 @@ def render_block(series):
         '<div class="rs-head"><b>低谷轮动策略（股息率 D8 ⇄ 滚 IC+永久双池）</b>'
         '<span>共同窗口 {start} → {end} · 浅红底色为低谷进攻区间</span></div>'
         '{hero}'
+        '{gate_bar}'
         '<div class="rs-ctrl">'
         '<div class="rs-legend" id="rsLegend" role="group" aria-label="曲线显示控制">{legend}</div>'
         '<div class="pm-range" id="rsRange" role="group" aria-label="时间区间">'
@@ -615,7 +818,7 @@ def render_block(series):
         '<div class="rs-chart" id="rsChart">'
         '<canvas id="rsCanvas" role="img" aria-label="低谷轮动策略与基准净值对比"></canvas>'
         '<div class="pf-tip" id="rsTip"></div></div>'
-        '<div class="rs-hint">浅红底色区间 = 滚 IC+永久组合双池进攻态 · 滚轮/双指缩放 · 点击曲线锁定当日读数 · 点击空白全屏</div>'
+        '<div class="rs-hint">浅红底色区间 = 滚 IC+永久组合双池进攻态（每轮 1.0× 复位）· 滚轮/双指缩放 · 点击曲线锁定当日读数 · 点击空白全屏</div>'
         '<div class="rs-fs" id="rsFs" hidden>'
         '<div class="rs-fs-bar"><span>低谷轮动策略走势 · 全屏</span>'
         '<button type="button" id="rsFsReset">复位</button>'
@@ -625,11 +828,12 @@ def render_block(series):
         '<script type="application/json" id="rsData">{payload}</script>'
         '<script>{js}</script>'
         '<div class="rs-metrics">{cards}</div>'
+        '{cyc_table}'
         '{ev_table}'
-        '<div class="rs-note"><b>策略口径与风控纪律：</b>{note}</div>'
+        '<div class="rs-note"><b>策略口径、风控纪律与样本局限：</b>{note}</div>'
         '</section>'
     ).format(
-        start=series["start"], end=series["end"], hero=hero, legend=legend,
+        start=series["start"], end=series["end"], hero=hero, gate_bar=gate_bar, legend=legend,
         payload=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-        js=RS_CHART_JS, cards="".join(cards), ev_table=ev_table, note=note,
+        js=RS_CHART_JS, cards="".join(cards), cyc_table=cyc_table, ev_table=ev_table, note=note,
     )

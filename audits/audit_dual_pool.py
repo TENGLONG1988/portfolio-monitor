@@ -96,10 +96,35 @@ def test_zero_lookahead():
     print("  [PASS] UNIT-DUALPOOL-ZERO-LOOKAHEAD")
 
 
+def test_roll_no_stale_contract():
+    """验证换月边界：当 near_map 在到期日前仍指向当月合约时，强制换入严格更远合约，绝不静默失联。"""
+    dates = ["2025-04-16", "2025-04-17", "2025-04-18", "2025-04-21", "2025-04-22"]
+    fut = {
+        "IC2504": {"2025-04-16": 5000.0, "2025-04-17": 5020.0},  # 到期日 2025-04-18，此后无报价
+        "IC2505": {"2025-04-16": 4980.0, "2025-04-17": 5000.0, "2025-04-18": 5050.0,
+                   "2025-04-21": 5100.0, "2025-04-22": 5150.0},
+    }
+    spot = {d: 5050.0 for d in dates}
+    meta = {"IC2504": datetime.date(2025, 4, 18), "IC2505": datetime.date(2025, 5, 16)}
+    # 故意让 near_map 在 2025-04-17（T-1 换月日）仍指向 IC2504（复现历史 Bug 场景）
+    near = {"2025-04-16": "IC2504", "2025-04-17": "IC2504", "2025-04-18": "IC2505",
+            "2025-04-21": "IC2505", "2025-04-22": "IC2505"}
+    far = dict(near)
+    qmap = {d: 0.2 for d in dates}
+    pnav = {c: {d: 1.0 for d in dates} for c in dp.PERM_CODES}
+    r = dp.simulate_dual_pool("IC", fut, spot, meta, pnav, dates, near, far, qmap,
+                              capital_ratio=1.0, use_bridge=False, dynamic_target=False, use_iv_linkage=False)
+    assert r["n_rolls"] == 1, f"expected 1 forced roll, got {r['n_rolls']}"
+    assert r["stale_pos_days"] == 0, f"contract went stale: {r['stale_pos_days']}"
+    assert r["nav"][-1] > 102.0, f"post-roll futures PnL missing: {r['nav']}"
+    print("  [PASS] UNIT-DUALPOOL-ROLL-NO-STALE-CONTRACT")
+
+
 if __name__ == "__main__":
     print("=== 双池 Return Stacking 第一性原理单元测试 ===")
     test_waterfall_order()
     test_t1_settlement_and_bridge_t0()
     test_l3_no_resurrection()
     test_zero_lookahead()
+    test_roll_no_stale_contract()
     print("=== 闸门结论 === PASS")

@@ -222,6 +222,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
     recycles = 0
     n_rolls = 0
     low_basis_days = 0
+    stale_pos_days = 0
     min_perm_ratio = 1.0
 
     for i, d in enumerate(dates):
@@ -337,7 +338,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                                 recycles += 1
                                 last_recycle_idx = i
 
-                    # Step F: T-1 提前换月（取前一日 q_map，零未来函数）
+                    # Step F: T-1 提前换月（取前一日 q_map，零未来函数；严格过滤 exp > cur_exp 杜绝到期滞留失联）
                     if dd >= cur_exp - lead_td:
                         q_sig = q_map.get(prev_d)
                         if q_sig is None:
@@ -345,7 +346,13 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                         is_far = (q_sig is not None and q_sig >= fe.HI)
                         nxt = far_map.get(d) if is_far else near_map.get(d)
                         nxt_px = fe._close_of(fut.get(nxt, {}).get(d)) if nxt else None
-                        if nxt and nxt != pos and nxt_px is not None:
+                        if (not nxt) or (nxt == pos) or (meta.get(nxt, cur_exp) <= cur_exp) or (nxt_px is None):
+                            cands = [c for c in fe.candidates(fut, spot, meta, d, dd) if c["exp"] > cur_exp]
+                            if cands:
+                                cands.sort(key=lambda c: c["exp"])
+                                picked = cands[-1] if is_far else cands[0]
+                                nxt, nxt_px = picked["code"], picked["fut"]
+                        if nxt and nxt != pos and meta.get(nxt, cur_exp) > cur_exp and nxt_px is not None:
                             roll_fee = (px_pos + nxt_px) * mult * fe.FEE_RATE + 2.0 * fe.SLIPPAGE_PTS * mult
                             fut_cash -= roll_fee
                             fut_fee_total += roll_fee
@@ -354,6 +361,8 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
 
                 # 更新严格历史日收益（供明日 >= i+1 计算 sigma_20d）
                 fut_rets_hist.append(daily_ret)
+            else:
+                stale_pos_days += 1
 
         # Step G: 汇总当日双池总净值（含在途资金 pending_etf_cash）
         perm_val = sum(perm_shares[c] * nav_t[c] for c in PERM_CODES)
@@ -386,6 +395,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
         "bridge_interest": round(bridge_interest_total, 0),
         "low_basis_pct": round(low_basis_days / max(1, len(dates) - 1) * 100.0, 1),
         "min_perm_ratio": round(min_perm_ratio * 100.0, 1),
+        "stale_pos_days": stale_pos_days,
     }
 
 
