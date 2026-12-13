@@ -61,7 +61,7 @@ def _run_tests():
         }
         ops1 = oc.build_ops(results=results_ok, threshold=10.0, mgr=mgr_ok,
                             rf=rf_ok, perm=perm_ok, iv_series=iv_ok, div=div_ok,
-                            history_file=hfile)
+                            history_file=hfile, today="2026-12-11")
         assert ops1["action_count"] == 0, f"expected 0 actions, got {ops1['action_count']}"
         assert len(ops1["history"]) == 1, f"expected 1 backfilled roll history, got {len(ops1['history'])}"
         assert "今日无待执行操作" in oc.render_banner(ops1)
@@ -129,7 +129,7 @@ def _run_tests():
         }
         ops2 = oc.build_ops(results=results_act, threshold=10.0, mgr=mgr_act,
                             rf=rf_act, perm=perm_act, iv_series=iv_act, div=div_act,
-                            history_file=hfile)
+                            history_file=hfile, today="2026-12-18")
         assert ops2["action_count"] == 5, f"expected 5 actions, got {ops2['action_count']}"
         html = oc.render_banner(ops2)
         assert "全站操作指令汇总" in html
@@ -145,7 +145,7 @@ def _run_tests():
         n_before = len(ops2["history"])
         ops3 = oc.build_ops(results=results_act, threshold=10.0, mgr=mgr_act,
                             rf=rf_act, perm=perm_act, iv_series=iv_act, div=div_act,
-                            history_file=hfile)
+                            history_file=hfile, today="2026-12-18")
         assert len(ops3["history"]) == n_before, "history dedup failed"
         assert os.path.exists(hfile), "history file not persisted"
         # 验证降序排序
@@ -160,6 +160,40 @@ def _run_tests():
         assert 'id="opsHist"' in page
         assert "全站操作指令汇总" in page
         print("  [PASS] UNIT-OPS-SERVER-INTEGRATION")
+
+        # 5. 交割周二盘前/盘中换月预警验证（日K仍停在周一 dl=4，按真实自然日周二 dl=3 必须立即触发 action）
+        rf_preclose = {
+            "end": "2026-12-14", "early_days": 3, "slope_thresh": 0.0, "order": ["IC", "IF"],
+            "lines": {
+                "IC": {
+                    "ev": [],
+                    "latest": {
+                        "date": "2026-12-14", "holding": "IC2612", "expiry": "2026-12-18",
+                        "days_left": 4, "near": "IC2701", "far": "IC2703",
+                        "near_ann": 10.5, "far_ann": 11.2, "slope": 0.7,
+                        "target_side": "far", "target": "IC2703", "rolled_today": None,
+                    },
+                },
+                "IF": {
+                    "ev": [],
+                    "latest": {
+                        "date": "2026-12-14", "holding": "IF2612", "expiry": "2026-12-18",
+                        "days_left": 4, "near": "IF2701", "far": "IF2703",
+                        "near_ann": 9.8, "far_ann": 8.9, "slope": -0.9,
+                        "target_side": "near", "target": "IF2701", "rolled_today": None,
+                    },
+                },
+            },
+        }
+        ops_pre = oc.build_ops(results=results_ok, threshold=10.0, mgr=mgr_ok,
+                               rf=rf_preclose, perm=perm_ok, iv_series=iv_ok, div=div_ok,
+                               history_file=hfile, today="2026-12-15")
+        assert ops_pre["action_count"] == 1, f"expected 1 pre-close action, got {ops_pre['action_count']}"
+        ic_item = [x for x in ops_pre["items"] if x["key"] == "ic_roll"][0]
+        assert ic_item["level"] == "action", f"expected action level, got {ic_item['level']}"
+        assert "收盘前执行" in ic_item["title"], f"missing pre-close title: {ic_item['title']}"
+        assert "14:45" in ic_item["detail"] and "IF 今日收盘前平 IF2612 开 IF2701" in ic_item["detail"], ic_item["detail"]
+        print("  [PASS] UNIT-OPS-PRECLOSE-ROLL-ALERT")
 
     print("=== ops_center 验证 === PASS")
 

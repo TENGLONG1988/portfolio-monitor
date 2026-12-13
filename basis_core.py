@@ -15,7 +15,7 @@
      与无套利定价 (F_near - F_far)/F_near ≈ (q - r)(T_far - T_near) 量纲一致。
 3. 图表清晰可用：
    - 跨期价差曲线统一为「近 − 远」（正 = 远月贴水），与顶部 KPI 同号，保留右轴现货/近月/远月细线与 ±1σ 通道；
-   - 新增「500 日分位信号」历史曲线与「当日 4 合约期限结构快照」；
+   - 新增「期限结构斜率信号」历史曲线与「当日 4 合约期限结构快照」（与 /dual 滚期指严格同源）；
    - 贴水时序展示季月原始年化贴水率（去除常数平移 0.2% 的伪双线）；
    - 持仓量迁移同时展示当月/下月/当季/隔季四腿，直观观察主力换月；
    - 当月基差曲线在到期前 5 天内不强算右轴年化贴水，消除临期极端尖峰。
@@ -252,12 +252,13 @@ def _term_structure(bars, spot, dates):
 
 
 def _cross_product_snapshot(ic_row, ic_sig):
-    """从滚期指缓存读取 IF/IH/IM 最新同日贴水与 500 日分位，与 IC 组成四品种横向快照（零额外请求）。"""
+    """从滚期指缓存读取 IF/IH/IM 最新同日贴水与期限结构斜率，与 IC 组成四品种横向快照（零额外请求）。"""
     out = [{
         "code": "IC", "name": fe.SPECS["IC"]["name"], "date": ic_row["d"],
         "near": ic_sig["near"], "far": ic_sig["far"],
-        "gap_pts": ic_sig["gap_pts"], "gap_pct": ic_sig["gap_pct"],
-        "ann_far": ic_row["ann_raw"], "q": ic_sig["q"],
+        "near_ann": ic_sig["near_ann"], "far_ann": ic_sig["far_ann"],
+        "slope": ic_sig["slope"], "side": ic_sig["side"],
+        "gap_pts": ic_sig["gap_pts"],
     }]
     cached = read_json(ROLL_CACHE_FILE)
     if not isinstance(cached, dict):
@@ -279,22 +280,25 @@ def _cross_product_snapshot(ic_row, ic_sig):
         if len(dates) < 20:
             continue
         last_d = dates[-1]
-        near_m, far_m, gap_m, q_m = fe.gap_signals(fut, spot, meta, dates, fe.WINDOW)
-        nc, fc = near_m.get(last_d), far_m.get(last_d)
-        if not nc or not fc:
+        last_dd = datetime.date.fromisoformat(last_d)
+        cands = fe.candidates(fut, spot, meta, last_d, last_dd)
+        if not cands:
             continue
+        front = min(cands, key=lambda x: (x["exp"], x["code"]))["code"]
+        res = fe.pick_term_slope(fut, spot, meta, last_d, last_dd,
+                                 cur_code=front, slope_thresh=fe.SLOPE_THRESH)
+        if not res:
+            continue
+        nc, fc = res["near"], res["far"]
         np_px = fe._close_of(fut.get(nc, {}).get(last_d))
         fp_px = fe._close_of(fut.get(fc, {}).get(last_d))
-        sp = spot.get(last_d)
-        if np_px is None or fp_px is None or not sp:
-            continue
-        f_days = max((meta[fc] - datetime.date.fromisoformat(last_d)).days, 1)
+        gap_pts = (np_px - fp_px) if (np_px is not None and fp_px is not None) else 0.0
         out.append({
             "code": prod_code, "name": fe.SPECS[prod_code]["name"], "date": last_d,
             "near": nc, "far": fc,
-            "gap_pts": np_px - fp_px, "gap_pct": gap_m.get(last_d, 0.0),
-            "ann_far": fe.ann_discount(sp, fp_px, f_days),
-            "q": q_m.get(last_d),
+            "near_ann": res["near_ann"], "far_ann": res["far_ann"],
+            "slope": res["slope"], "side": res["side"],
+            "gap_pts": gap_pts,
         })
     return out
 
@@ -314,30 +318,46 @@ def _compute_uncached():
     valid_1m = [r["ann_1m"] for r in normal if r["ann_1m"] is not None]
     valid_q = [r["ann_q"] for r in normal if r["ann_q"] is not None]
 
-    # 实时与全历史策略信号（与 /dual 滚期指共用同一 fe.gap_signals 500日点差分位内核）
+    # 实时与全历史策略信号（与 /dual 滚期指共用同一 fe.pick_term_slope 期限结构斜率内核）
     meta_ic = fe.build_meta("IC", bars)
-    sig_dates = [r["d"] for r in struct_rows]
-    near_m, far_m, gap_m, q_m = fe.gap_signals(bars, spot, meta_ic, sig_dates, fe.WINDOW)
     for r in struct_rows:
         d = r["d"]
-        r["sig_q"] = q_m.get(d)
-        r["sig_gap_pct"] = gap_m.get(d)
-        r["sig_near"] = near_m.get(d)
-        r["sig_far"] = far_m.get(d)
+        dd = datetime.date.fromisoformat(d)
+        res = fe.pick_term_slope(bars, spot, meta_ic, d, dd,
+                                 cur_code=r["near"], slope_thresh=fe.SLOPE_THRESH)
+        if res:
+            r["sig_slope"] = res["slope"]
+            r["sig_near_ann"] = res["near_ann"]
+            r["sig_far_ann"] = res["far_ann"]
+            r["sig_near"] = res["near"]
+            r["sig_far"] = res["far"]
+            r["sig_side"] = res["side"]
+        else:
+            r["sig_slope"] = None
+            r["sig_near_ann"] = None
+            r["sig_far_ann"] = None
+            r["sig_near"] = r.get("next") or r["near"]
+            r["sig_far"] = r.get("season") or r["near"]
+            r["sig_side"] = "near"
 
     last_row = struct_rows[-1]
     last_d = last_row["d"]
-    sig_q = q_m.get(last_d)
-    sig_near = near_m.get(last_d, last_row["near"])
-    sig_far = far_m.get(last_d, last_row.get("season") or last_row["near"])
-    sig_gap_pct = gap_m.get(last_d, 0.0)
+    sig_slope = last_row.get("sig_slope")
+    sig_near_ann = last_row.get("sig_near_ann")
+    sig_far_ann = last_row.get("sig_far_ann")
+    sig_side = last_row.get("sig_side", "near")
+    sig_near = last_row.get("sig_near") or last_row["near"]
+    sig_far = last_row.get("sig_far") or last_row.get("season") or last_row["near"]
     near_px = bars.get(sig_near, {}).get(last_d, {}).get("c")
     far_px = bars.get(sig_far, {}).get(last_d, {}).get("c")
     sig_gap_pts = (near_px - far_px) if (near_px is not None and far_px is not None) else 0.0
+    sig_gap_pct = (sig_gap_pts / last_row["spot"] * 100.0) if last_row.get("spot") else 0.0
 
     cross = _cross_product_snapshot(last_row, {
-        "near": sig_near, "far": sig_far, "gap_pts": sig_gap_pts,
-        "gap_pct": sig_gap_pct, "q": sig_q,
+        "near": sig_near, "far": sig_far,
+        "near_ann": sig_near_ann, "far_ann": sig_far_ann,
+        "slope": sig_slope, "side": sig_side,
+        "gap_pts": sig_gap_pts,
     })
 
     return {
@@ -368,8 +388,12 @@ def _compute_uncached():
         "latest_days_left": last_row["days_left"],
         "latest_legs": [x for x in last_row.get("legs", []) if x],
         "latest_spot": last_row["spot"],
-        "signal_q": sig_q,
-        "signal_hi": fe.HI,
+        "signal_slope": sig_slope,
+        "signal_near_ann": sig_near_ann,
+        "signal_far_ann": sig_far_ann,
+        "signal_side": sig_side,
+        "signal_thresh": fe.SLOPE_THRESH,
+        "signal_early_days": fe.EARLY_DAYS,
         "signal_near": sig_near,
         "signal_far": sig_far,
         "signal_gap_pts": sig_gap_pts,
@@ -441,11 +465,13 @@ def _structure_payload(st):
         "d": dates,
         "spot": seq("spot", 2),
         "raw": seq("ann_raw", 3),
-        "sig_q": [round(r["sig_q"] * 100.0, 2) if r.get("sig_q") is not None else None for r in rows],
-        "sig_gap": seq("sig_gap_pct", 3),
+        "sig_slope": seq("sig_slope", 2),
+        "sig_na": seq("sig_near_ann", 2),
+        "sig_fa": seq("sig_far_ann", 2),
         "sig_near": [r.get("sig_near") for r in rows],
         "sig_far": [r.get("sig_far") for r in rows],
-        "hi": round(st.get("signal_hi", fe.HI) * 100.0, 1),
+        "th": round(st.get("signal_thresh", fe.SLOPE_THRESH), 2),
+        "ed": int(st.get("signal_early_days", fe.EARLY_DAYS)),
         "oi": seq("oi", 0),
         "oi_n": seq("oi_next", 0),
         "oi_s": seq("oi_season", 0),
@@ -541,7 +567,7 @@ STRUCT_JS = r"""
   }
   function series() {
     if (mode === 'sig') return [
-      { k: 'sig_q', label: '500日点差分位', color: C.cv(host, '--futu') || '#002fa7', w: 2.1 }
+      { k: 'sig_slope', label: '期限结构斜率', color: C.cv(host, '--futu') || '#002fa7', w: 2.1 }
     ];
     if (mode === 'disc') return [
       { k: 'raw', label: '季月年化贴水', color: C.cv(host, '--brand') || '#3b6fd4', w: 2.1 }
@@ -565,11 +591,9 @@ STRUCT_JS = r"""
     var i0 = Math.max(0, Math.floor(view.a)), i1 = Math.min(hi, Math.ceil(view.b));
     var refVals = null;
     if (mode === 'spread' && D._ref) refVals = [D._ref.mean, D._ref.mean + D._ref.std, D._ref.mean - D._ref.std];
-    if (mode === 'sig') refVals = [0, D.hi || 60, 100];
+    if (mode === 'sig') refVals = [D.th || 0];
     var SS = series();
-    var bd = mode === 'sig'
-      ? { min: 0, max: 100, step: 20 }
-      : C.bounds(SS.map(function (S) { return D[S.k]; }), i0, i1, refVals, 5);
+    var bd = C.bounds(SS.map(function (S) { return D[S.k]; }), i0, i1, refVals, 5);
     var X = function (i) { return padL + pw * (i - view.a) / Math.max(0.0001, view.b - view.a); };
     var Y = function (v) { return padT + ph * (1 - (v - bd.min) / Math.max(0.0001, bd.max - bd.min)); };
     var PY = null, pbd = null, PL = null;
@@ -610,11 +634,11 @@ STRUCT_JS = r"""
       }
     }
     if (mode === 'sig') {
-      var yHi = Y(D.hi || 60);
+      var yTh = Y(D.th || 0);
       ctx.fillStyle = C.withAlpha(C.cv(host, '--futu') || '#002fa7', 0.065);
-      ctx.fillRect(padL, padT, pw, Math.max(0, yHi - padT));
+      ctx.fillRect(padL, padT, pw, Math.max(0, Math.min(ph, yTh - padT)));
     }
-    var stepN = mode === 'sig' ? 5 : Math.min(6, Math.round((bd.max - bd.min) / bd.step) + 1);
+    var stepN = Math.min(6, Math.round((bd.max - bd.min) / bd.step) + 1);
     for (var g = 0; g <= stepN; g++) {
       var v = bd.min + (bd.max - bd.min) * g / stepN, gy = Y(v);
       C.drawGridY(ctx, host, gy, padL, w, padR, Math.abs(v) < 0.01);
@@ -650,12 +674,12 @@ STRUCT_JS = r"""
       ctx.setLineDash([]);
     }
     if (mode === 'sig') {
-      var th = D.hi || 60, ty = Y(th), thCol = C.cv(host, '--over') || '#d64545';
+      var th = D.th || 0, ty = Y(th), thCol = C.cv(host, '--over') || '#d64545';
       ctx.setLineDash([5, 4]); ctx.lineWidth = 1.3; ctx.strokeStyle = thCol;
       ctx.beginPath(); ctx.moveTo(padL, ty); ctx.lineTo(w - padR, ty); ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = thCol; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
-      ctx.fillText('季月阈值 ' + th + '%', padL + 6, ty - 4);
+      ctx.fillText('季月阈值 ' + C.fmt(th, 1) + '%', padL + 6, ty - 4);
     }
     if (PL) {
       ctx.globalAlpha = 0.58;
@@ -666,7 +690,7 @@ STRUCT_JS = r"""
     }
     SS.forEach(function (S) {
       var segs = segmentsOf(D[S.k], Y);
-      var isPrimary = (S.k === '_sp' || S.k === 'raw' || S.k === 'sig_q');
+      var isPrimary = (S.k === '_sp' || S.k === 'raw' || S.k === 'sig_slope');
       if (isPrimary) {
         segs.forEach(function (seg) { C.fillArea(ctx, seg, padT + ph, padT, S.color, mode === 'spread' ? 0.15 : 0.12); });
       }
@@ -732,11 +756,11 @@ STRUCT_JS = r"""
         if (D._ref) rows.push('<div>该对均值 / ±1σ<em>' + D._ref.mean.toFixed(1) + ' (' + (D._ref.mean - D._ref.std).toFixed(0) + '~' + (D._ref.mean + D._ref.std).toFixed(0) + ')</em></div>');
         if (meta && meta.days) rows.push('<div>远腿剩余 / 期限差<em>' + meta.days + '天 / ' + meta.span + '天</em></div>');
       } else if (mode === 'sig') {
-        var qv = D.sig_q[idx], gp = D.sig_gap[idx];
-        var side = (qv !== null && qv >= (D.hi || 60)) ? '偏向季月' : '偏向近月';
-        rows.push('<div><i style="background:' + SS[0].color + '"></i>500日分位 <em>' + (qv === null ? '—' : qv.toFixed(1) + '%（' + side + '）') + '</em></div>');
-        rows.push('<div>近−季点差率 <em>' + (gp === null ? '—' : C.fmt(gp, 2) + '%') + '</em></div>');
-        rows.push('<div>标尺合约对 <em>' + (D.sig_near[idx] || '—') + ' / ' + (D.sig_far[idx] || '—') + '</em></div>');
+        var sv = D.sig_slope[idx], na = D.sig_na[idx], fa = D.sig_fa[idx];
+        var side = (sv !== null && sv >= (D.th || 0)) ? '偏向季月' : '偏向下月';
+        rows.push('<div><i style="background:' + SS[0].color + '"></i>期限结构斜率 <em>' + (sv === null ? '—' : C.fmt(sv, 2) + 'pp（' + side + '）') + '</em></div>');
+        rows.push('<div>季月 / 下月年化 <em>' + (fa === null ? '—' : C.fmt(fa, 2) + '%') + ' / ' + (na === null ? '—' : C.fmt(na, 2) + '%') + '</em></div>');
+        rows.push('<div>候选合约对 <em>' + (D.sig_near[idx] || '—') + ' / ' + (D.sig_far[idx] || '—') + '</em></div>');
       } else if (mode === 'disc') {
         var rv = D.raw[idx];
         rows.push('<div><i style="background:' + SS[0].color + '"></i>季月年化贴水 <em>' + (rv === null ? '—' : C.fmt(rv, 2) + '%') + '</em></div>');
@@ -788,8 +812,8 @@ STRUCT_JS = r"""
         '<span><i style="background:var(--under)"></i>近月 <b id="stLegendNear">' + legA + '</b></span>' +
         '<span><i style="background:var(--over)"></i>远月 <b id="stLegendFar">' + legB + '</b></span>';
     } else if (mode === 'sig') {
-      lg.innerHTML = '<span><i style="background:var(--futu);height:3px"></i><b>500日滚动点差分位（0%–100%）</b></span>' +
-        '<span><i style="background:var(--over)"></i>季月触发阈值 ' + (D.hi || 60) + '%（上方偏向季月）</span>';
+      lg.innerHTML = '<span><i style="background:var(--futu);height:3px"></i><b>期限结构斜率（季月年化 − 下月年化，pp）</b></span>' +
+        '<span><i style="background:var(--over)"></i>季月阈值 ' + C.fmt(D.th || 0, 1) + '%（上方偏向季月 · 提前 ' + (D.ed || 3) + ' 天换月）</span>';
     } else if (mode === 'disc') {
       lg.innerHTML = '<span><i style="background:var(--brand);height:3px"></i><b>季月同合约原始年化贴水率（%）</b></span>';
     } else {
@@ -808,7 +832,7 @@ STRUCT_JS = r"""
       syncStructLegend();
       var hint = document.getElementById('stHint');
       if (hint) hint.textContent = (mode === 'sig' ?
-        '近−季点差率的 500 日滚动历史分位 · 高于 ' + (D.hi || 60) + '% 蓝底区为偏向季月，仅在持仓到期日收盘触发换月' :
+        '候选季月年化贴水 − 下月年化贴水 · 高于 ' + C.fmt(D.th || 0, 1) + '% 蓝底区为偏向季月，距交割日 ≤ ' + (D.ed || 3) + ' 天收盘同步换月' :
         mode === 'disc' ?
         '季月同合约原始年化贴水率 · 灰点为到期前 5 天换月窗口 · 暖底为 5–7 月分红季' :
         mode === 'spread' ?
@@ -1119,30 +1143,35 @@ def _render_snapshots(st):
     ).format(sp=st.get("latest_spot", 0.0), dt=st["struct_end"], rows="".join(leg_rows))
 
     cross = st.get("cross") or []
-    hi = st.get("signal_hi", fe.HI)
+    th = st.get("signal_thresh", fe.SLOPE_THRESH)
+    ed = st.get("signal_early_days", fe.EARLY_DAYS)
     cross_rows = []
     for x in cross:
-        q = x.get("q")
-        is_far = (q is not None and q >= hi)
-        q_txt = "{:.0%} ({})".format(q, "季月" if is_far else "近月") if q is not None else "—"
+        sl = x.get("slope")
+        is_far = (x.get("side") == "far") if x.get("side") else (sl is not None and sl >= th)
+        na = x.get("near_ann")
+        fa = x.get("far_ann")
+        sl_txt = "{:+.2f}pp ({})".format(sl, "季月" if is_far else "下月") if sl is not None else "—"
+        na_txt = "{:+.2f}%".format(na) if na is not None else "—"
+        fa_txt = "{:+.2f}%".format(fa) if fa is not None else "—"
         cross_rows.append(
             '<tr><td><b>{code}</b> {name}</td><td>{near}/{far}</td>'
-            '<td class="{acls}">{ann:+.2f}%</td><td>{gp:+.1f}点</td>'
-            '<td class="{qcls}">{qtxt}</td></tr>'.format(
+            '<td>{natxt}</td><td class="{acls}">{fatxt}</td>'
+            '<td class="{qcls}">{sltxt}</td></tr>'.format(
                 code=x["code"], name=x["name"],
                 near=x["near"][-4:], far=x["far"][-4:],
-                acls="is-pos" if x["ann_far"] > 0 else "is-neg",
-                ann=x["ann_far"], gp=x["gap_pts"],
-                qcls="is-hi" if is_far else "", qtxt=q_txt,
+                natxt=na_txt, fatxt=fa_txt,
+                acls="is-pos" if (fa is not None and fa > 0) else "is-neg",
+                qcls="is-hi" if is_far else "", sltxt=sl_txt,
             )
         )
     cross_box = (
         '<div class="st-tbl-box">'
-        '<div class="st-tbl-title"><b>四大期指贴水与分位</b><span>阈值 {hi:.0%} · 同步滚期指口径</span></div>'
+        '<div class="st-tbl-title"><b>四大期指贴水与斜率</b><span>阈值 ≥ {th:+.1f}% · 提前 {ed} 天 · 同步滚期指口径</span></div>'
         '<table class="st-tbl"><thead><tr>'
-        '<th>品种</th><th>近/季</th><th>季月年化</th><th>近−季差</th><th>500日分位</th>'
+        '<th>品种</th><th>下/季</th><th>下月年化</th><th>季月年化</th><th>斜率(季−下)</th>'
         '</tr></thead><tbody>{rows}</tbody></table></div>'
-    ).format(hi=hi, rows="".join(cross_rows))
+    ).format(th=th, ed=ed, rows="".join(cross_rows))
 
     return '<div class="st-snap-grid">' + legs_box + cross_box + '</div>'
 
@@ -1165,11 +1194,12 @@ def render_structure_block(st):
     near0 = st.get("signal_near") if st.get("signal_near") in contracts else (recent[0] if recent else "")
     far0 = st.get("signal_far") if (st.get("signal_far") in contracts and st.get("signal_far") != near0) else (recent[-1] if len(recent) >= 2 else "")
 
-    sig_q = st.get("signal_q")
-    sig_hi = st.get("signal_hi", fe.HI)
-    is_far = (sig_q is not None and sig_q >= sig_hi)
-    sig_label = ("偏向季月 · {:.0%}".format(sig_q) if is_far else
-                 ("偏向近月 · {:.0%}".format(sig_q) if sig_q is not None else "—"))
+    sig_slope = st.get("signal_slope")
+    sig_th = st.get("signal_thresh", fe.SLOPE_THRESH)
+    sig_ed = st.get("signal_early_days", fe.EARLY_DAYS)
+    is_far = (st.get("signal_side") == "far") if st.get("signal_side") else (sig_slope is not None and sig_slope >= sig_th)
+    sig_label = ("偏向季月 · {:+.2f}pp".format(sig_slope) if is_far and sig_slope is not None else
+                 ("偏向下月 · {:+.2f}pp".format(sig_slope) if sig_slope is not None else "—"))
     rw_badge = '<span class="st-rw-badge">换月窗口（剩 {} 天）</span>'.format(
         st["latest_days_left"]) if st.get("latest_rw") else ""
 
@@ -1177,7 +1207,7 @@ def render_structure_block(st):
         '<div class="st-ctrl">'
         '<div class="st-tabs">'
         '<button type="button" data-st-mode="spread" class="on">跨期价差曲线</button>'
-        '<button type="button" data-st-mode="sig">500日分位信号</button>'
+        '<button type="button" data-st-mode="sig">期限结构斜率</button>'
         '<button type="button" data-st-mode="disc">季月年化贴水</button>'
         '<button type="button" data-st-mode="oi">持仓量迁移</button></div>'
         '<div class="st-sub" id="stSpreadSel">'
@@ -1211,7 +1241,7 @@ def render_structure_block(st):
         '<section class="st-panel">'
         '<div class="st-head"><div><b>IC 跨期结构</b> <span>真实月合约 · 逐日自算 · {start} → {end}</span></div>{rw_badge}</div>'
         '<div class="st-stats">'
-        '<div class="st-kpi{far_cls}"><span>500日点差分位信号</span><b>{sig}</b><small>阈值 {hi:.0%} · 仅到期日触发</small></div>'
+        '<div class="st-kpi{far_cls}"><span>期限结构斜率信号</span><b>{sig}</b><small>阈值 ≥ {th:+.1f}% · 提前 {ed} 天换月</small></div>'
         '<div class="st-kpi"><span>最新季月年化贴水</span><b style="color:var(--brand)">{lraw:+.2f}%</b><small>{lref} · 均值 {rawm:+.2f}%</small></div>'
         '<div class="st-kpi"><span>近−季贴水差</span><b>{gpts:+.1f} 点</b><small>{snear}−{sfar} · 正=远月便宜</small></div>'
         '<div class="st-kpi"><span>当月−下月年化均值</span><b>{a1:+.2f}%</b><small>期限差折算 · 常态 {nd} 天</small></div>'
@@ -1224,7 +1254,7 @@ def render_structure_block(st):
         '</section>'
     ).format(
         rw_badge=rw_badge, far_cls=" is-far" if is_far else "",
-        sig=sig_label, hi=sig_hi,
+        sig=sig_label, th=sig_th, ed=sig_ed,
         lraw=st["latest_raw"], lref=st["latest_ref"], rawm=st["raw_mean"],
         gpts=st["signal_gap_pts"], snear=st["signal_near"], sfar=st["signal_far"],
         a1=st["ann_1m_mean"], aq=st["ann_q_mean"],

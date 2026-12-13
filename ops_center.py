@@ -167,7 +167,35 @@ def _eval_managers(mgr):
     return items, hist
 
 
-def _eval_roll_futures(rf):
+def _parse_iso_date(s):
+    if isinstance(s, datetime.date):
+        return s
+    if not s:
+        return None
+    try:
+        return datetime.date.fromisoformat(str(s)[:10])
+    except ValueError:
+        return None
+
+
+def _effective_days_left(days_left, expiry_str, last_date_str, today_d, early_days):
+    """结合最新已收盘日与真实自然日，识别“今日进入提前换月窗口但日K尚未收盘”的盘前/盘中场景。
+
+    仅当最新行情日期距 today_d 在 1~10 自然日内（覆盖周末与长假）且距交割日 0 <= dl_today <= early_days 时
+    触发盘前/盘中换月预警，避免历史离线快照被当前日期误触发。
+    """
+    exp_d = _parse_iso_date(expiry_str)
+    last_d = _parse_iso_date(last_date_str)
+    if exp_d and last_d and today_d:
+        gap = (today_d - last_d).days
+        if 0 < gap <= 10:
+            dl_today = (exp_d - today_d).days
+            if 0 <= dl_today <= early_days:
+                return dl_today, True
+    return days_left, False
+
+
+def _eval_roll_futures(rf, today=None):
     items = []
     hist = []
     if not rf or not isinstance(rf.get("lines"), dict):
@@ -182,6 +210,7 @@ def _eval_roll_futures(rf):
     early_days = int(rf.get("early_days", 3))
     slope_thresh = float(rf.get("slope_thresh", 0.0))
     as_of = rf.get("end") or ""
+    today_d = _parse_iso_date(today) or datetime.date.today()
 
     # 采集近期换月历史（优先 IC 及其他品种最新换月记录）
     for code in rf.get("order") or ("IC",):
@@ -230,6 +259,8 @@ def _eval_roll_futures(rf):
         q_txt = "{:.1f}%".format(q_pct) if q_pct is not None else "—"
         sig_desc = "500 日点差分位 {}（阈值 {:.0f}%）".format(q_txt, hi_pct)
 
+    eff_dl, is_preclose = _effective_days_left(dl, exp, d, today_d, early_days)
+
     other_rolls = []
     for code in rf.get("order") or ():
         if code == "IC":
@@ -238,9 +269,18 @@ def _eval_roll_futures(rf):
         if lt.get("rolled_today"):
             r = lt["rolled_today"]
             other_rolls.append("{} 平 {} 开 {}".format(code, r["from"], r["to"]))
-        elif lt.get("days_left") is not None and lt["days_left"] <= early_days:
-            other_rolls.append("{} 持仓 {} 进入提前{}天换月窗口，切至 {}".format(
-                code, lt.get("holding") or "—", early_days, lt.get("target") or "—"))
+        else:
+            o_dl, o_pre = _effective_days_left(
+                lt.get("days_left"), lt.get("expiry"), lt.get("date") or as_of, today_d, early_days
+            )
+            if o_dl is not None and o_dl <= early_days:
+                prefix_txt = "今日收盘前平" if o_pre else "进入提前{}天换月窗口，切至".format(early_days)
+                if o_pre:
+                    other_rolls.append("{} {} {} 开 {}（暂指）".format(
+                        code, prefix_txt, lt.get("holding") or "—", lt.get("target") or "—"))
+                else:
+                    other_rolls.append("{} 持仓 {} {} {}".format(
+                        code, lt.get("holding") or "—", prefix_txt, lt.get("target") or "—"))
 
     if rolled:
         r_side = "季月" if rolled.get("side") == "far" else "下月"
@@ -256,17 +296,25 @@ def _eval_roll_futures(rf):
             float(rolled.get("old") or 0), float(rolled.get("new") or 0),
             float(rolled.get("spread") or 0))
         level = "action"
-    elif dl is not None and dl <= early_days:
-        title = "滚 IC 今日换月窗口：收盘平 {}、开 {}（{}）".format(hold, tgt, side_txt)
-        detail = "持仓 {} 距交割日（{}）仅剩 {} 天（≤ 提前 {} 天窗口），{}，收盘同步切至{} {}。".format(
-            hold, exp, dl, early_days, sig_desc, side_txt, tgt)
+    elif eff_dl is not None and eff_dl <= early_days:
+        if is_preclose:
+            action_d = today_d.isoformat()
+            title = "滚 IC 今日换月日（收盘前执行）：平 {}、同步开 {}（暂指{}）".format(hold, tgt, side_txt)
+            detail = ("持仓 {} 距交割日（{}）按今日（{}）计仅剩 {} 天（≤ 提前 {} 天窗口）；"
+                      "截至上一收盘（{}）{}，请在 14:45–14:55 按实时盘口复核后同步切至{} {}。").format(
+                hold, exp, action_d, eff_dl, early_days, d, sig_desc, side_txt, tgt)
+        else:
+            action_d = d
+            title = "滚 IC 今日换月窗口：收盘平 {}、开 {}（{}）".format(hold, tgt, side_txt)
+            detail = "持仓 {} 距交割日（{}）仅剩 {} 天（≤ 提前 {} 天窗口），{}，收盘同步切至{} {}。".format(
+                hold, exp, eff_dl, early_days, sig_desc, side_txt, tgt)
         level = "action"
         hist.append({
-            "id": "{}|roll|IC|{}->{}".format(d, hold, tgt),
-            "date": d, "cat": "futures", "module": "滚期指", "link": "/dual",
+            "id": "{}|roll|IC|{}->{}".format(action_d, hold, tgt),
+            "date": action_d, "cat": "futures", "module": "滚期指", "link": "/dual",
             "level": "action", "title": title, "detail": detail,
         })
-    elif dl is not None and dl <= early_days + 3:
+    elif eff_dl is not None and eff_dl <= early_days + 3:
         title = "滚 IC 临近换月（{} 距到期 {} 天），今日无需操作".format(hold, dl)
         detail = "到期日 {}（提前 {} 天换月）；当前 {}，暂指向 {} {}。".format(
             exp, early_days, sig_desc, side_txt, tgt)
@@ -545,14 +593,14 @@ def merge_history(new_records, history_file=HISTORY_FILE, max_items=MAX_HISTORY)
 
 def build_ops(results=None, threshold=10.0, mgr=None, rf=None,
               perm=None, iv_series=None, div=None, ubd=None,
-              history_file=HISTORY_FILE):
+              history_file=HISTORY_FILE, today=None):
     """汇总全站各监控模块的操作指令与持久化历史记录。"""
     items = []
     hist_new = []
     for fn, args in (
         (_eval_combos, (results, threshold)),
         (_eval_managers, (mgr,)),
-        (_eval_roll_futures, (rf,)),
+        (_eval_roll_futures, (rf, today)),
         (_eval_permanent, (perm, iv_series)),
         (_eval_dividend, (div,)),
         (_eval_usd_bond, (ubd,)),
