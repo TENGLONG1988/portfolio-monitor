@@ -2,18 +2,19 @@
 # -*- coding: utf-8 -*-
 """四大股指期货滚期指对比引擎（IC / IF / IH / IM，单一回测内核 + 单一图表内核）。
 
-口径（第一性原理修正版）：
-- 品种：IC(中证500, 200元/点)、IF(沪深300, 300元/点)、IH(上证50, 300元/点)、IM(中证1000, 200元/点)，各滚 1 手真实月合约。
-- 资金：每品种期货账户初始现金 254291 元；净值 = (现金 + 累计盯市 − 累计手续费) / 现金 × 100。
+口径（第一性原理 1.0× 全额保证金物理 1 手基准）：
+- 品种：IC(中证500, 200元/点)、IF(沪深300, 300元/点)、IH(上证50, 300元/点)、IM(中证1000, 200元/点)，各滚物理 1 手真实月合约。
+- 资金：各品种按共同窗口首日 1 手合约名义价值（px0 × 乘数）配足 1.0× 全额现金，不叠加闲置保证金利息；
+  净值 = (初始名义现金 + 累计盯市 − 累计手续费) / 初始名义现金 × 100，四品种起点严格拉齐至 1.0× 等杠杆同图对比且零强平。
 - 策略与物理时序：期限结构斜率择时 + 提前 3 自然日换月（零历史窗口、零未来函数）。
   当持仓距交割日 ≤ 3 自然日（通常为交割周二~周四收盘，避开交割周五结算/流动性风险），
   直接对比候选下月与季月合约当日年化贴水率：季月年化贴水 ≥ 下月年化贴水选季月，否则选下月，
   同日收盘平旧开新（2 腿手续费万 0.24 单边 + 每腿 1.0 点滑点），次日无缝衔接新合约盯市；
-  逐日按 12% 维持保证金检查，穿仓即强平冻结权益，杜绝「死而复生」。
+  逐日仍保留 12% 维持保证金强平检查，杜绝穿仓「死而复生」。
 - 统计口径（统一调用 metrics.futures_stats）：
   - 累计/年化均以初始基准 100.0 为分母（真实计入首日建仓费），年化按真实日历天 CAGR；
-  - 波动率与夏普按固定初始现金日盈亏率 (Δ权益 / 初始现金) × √252 计算，杜绝穿仓负分母反转与除零崩溃；
-  - 账户权益曾跌破 0（理论穿仓）时卡玛比率标「—」，且页面动态派生所有穿仓品种与日期，不写死。
+  - 波动率与夏普按固定初始本金日盈亏率 (Δ权益 / 初始本金) × √252 计算，杜绝穿仓负分母反转与除零崩溃；
+  - 账户权益曾跌破 0（理论穿仓）或强平时卡玛比率标「—」，且页面动态派生所有穿仓品种与日期，不写死。
 - 缓存保鲜：复用 futures_engine.fetch_product（覆盖 today + 7 个月，所有未到期活跃合约持续增量更新），
   线程安全 Singleflight TTL 缓存 + 原子写盘。
 """
@@ -32,7 +33,7 @@ from metrics import RF, futures_stats
 
 SPECS = fe.SPECS
 ORDER = fe.ORDER
-CASH = 254291.0
+CASH_MODE = "notional_1x"
 FEE_RATE = fe.FEE_RATE
 WINDOW = fe.WINDOW
 HI = fe.HI
@@ -105,8 +106,11 @@ transition:color .16s var(--ease),border-color .16s var(--ease),background-color
 .rf-note b{color:var(--strong);font-weight:620}
 .rf-risk{background:var(--soft-bad);border:1px solid var(--alert-line);border-left:3.5px solid var(--over);border-radius:7px;padding:12px 16px;
 font-size:var(--text-sm);color:var(--strong);line-height:1.68}
+.rf-risk.is-safe{background:var(--surface);border-color:var(--line);border-left-color:var(--under)}
 .rf-risk>b{display:block;color:var(--over);font-size:var(--text-body);font-weight:700;margin-bottom:4px}
+.rf-risk.is-safe>b{color:var(--ink)}
 .rf-risk .warn{color:var(--over);font-weight:600;margin-top:4px}
+.rf-risk.is-safe .warn{color:var(--muted);font-weight:500}
 @media(max-width:720px){.rf-panel{padding:14px 12px}.rf-metrics{grid-template-columns:1fr;gap:10px}
 .rf-chart canvas{height:240px}.pm-range{margin-left:0}}
 </style>
@@ -162,22 +166,32 @@ def _compute_uncached():
     if len(dates) < 250:
         return None
 
+    d0 = dates[0]
+    dd0 = datetime.date.fromisoformat(d0)
     lines = {}
     blowups = []
     for code in ORDER:
         spec = SPECS[code]
         fut, spot, meta = data[code]["fut"], data[code]["spot"], metas[code]
+        # 按各自起点 1 手合约名义价值配足 1.0× 全额现金（等杠杆同图对比、零强平）
+        sig0 = fe.pick_term_slope(fut, spot, meta, d0, dd0, cur_code=None, slope_thresh=SLOPE_THRESH)
+        c0_init = sig0["pick"] if sig0 else None
+        px0_init = fe._close_of(fut.get(c0_init, {}).get(d0)) if c0_init else None
+        if not px0_init or px0_init <= 0:
+            return None
+        cash0 = px0_init * spec["mult"]
+
         sim = fe.simulate_roll(fut, meta, dates,
                                mult=spec["mult"], fee_rate=FEE_RATE,
                                mode="term_slope", spot=spot,
                                early_days=EARLY_DAYS, slope_thresh=SLOPE_THRESH,
                                slippage_pts=fe.SLIPPAGE_PTS,
-                               initial_cash=CASH,
+                               initial_cash=cash0,
                                maint_margin_rate=MARGIN_RATE)
         daily = sim["daily_pnl"]
         fees = sim["cum_fee"]
-        acct = [CASH + daily[i] - fees[i] for i in range(len(dates))]
-        vals = [a / CASH * 100.0 for a in acct]
+        acct = [cash0 + daily[i] - fees[i] for i in range(len(dates))]
+        vals = [a / cash0 * 100.0 for a in acct]
         st = futures_stats(vals, dates, rf=RF, base=100.0)
         liq = bool(sim.get("liquidated"))
         liq_d = sim.get("liquidated_date")
@@ -186,10 +200,8 @@ def _compute_uncached():
         if st.get("ever_negative") or liq:
             blowups.append({"code": code, "date": liq_d or st["min_date"],
                             "min_val": st["min_val"], "liquidated": liq})
-        c0 = sim["holdings"].get(dates[0])
-        px0 = fut.get(c0, {}).get(dates[0]) if c0 else None
-        notional0 = (px0 * spec["mult"]) if px0 else 0.0
-        lev0 = notional0 / CASH if CASH else 0.0
+        notional0 = cash0
+        lev0 = notional0 / cash0 if cash0 else 0.0
         last_d = dates[-1]
         last_dd = datetime.date.fromisoformat(last_d)
         cur_hold = sim["holdings"].get(last_d)
@@ -222,7 +234,7 @@ def _compute_uncached():
             "vol": st["vol"], "sharpe": st["sharpe"], "calmar": st["calmar"],
             "ever_negative": st["ever_negative"], "liquidated": liq, "liquidated_date": liq_d,
             "min_val": st["min_val"], "min_date": st["min_date"],
-            "notional0": notional0, "lev0": lev0,
+            "cash": cash0, "notional0": notional0, "lev0": lev0,
             "n_rolls": len(sim["rolls"]),
             "fee_total": fees[-1] if fees else 0.0,
             "pnl": daily[-1],
@@ -231,7 +243,9 @@ def _compute_uncached():
     return {
         "name": "滚期指", "dates": dates, "lines": lines,
         "start": dates[0], "end": dates[-1], "points": len(dates),
-        "cash": CASH, "fee_rate": FEE_RATE, "strategy": "term_slope",
+        "cash_mode": CASH_MODE,
+        "cash_by_code": {k: lines[k]["cash"] for k in ORDER},
+        "fee_rate": FEE_RATE, "strategy": "term_slope",
         "early_days": EARLY_DAYS, "slope_thresh": SLOPE_THRESH,
         "window": WINDOW, "hi": HI,
         "mult": {k: SPECS[k]["mult"] for k in ORDER},
@@ -293,15 +307,14 @@ def _metric_cards(series):
             badge = '<span class="rf-badge is-blow" title="{} 净值最低 {:.1f}">曾穿仓</span>'.format(
                 L["min_date"], L["min_val"])
         else:
-            badge = '<span class="rf-badge is-safe">未穿仓</span>'
+            badge = '<span class="rf-badge is-safe">1.0× 全额 · 零强平</span>'
         cards.append(
             '<div class="rf-mcard" data-key="{k}" style="--sw:{c}">'
             '<div class="rf-mhead"><i></i><b>{k} {name}</b>{badge}</div>'
-            '<div class="rf-msub">1 手 · {mult:g} 元/点 · 起点名义 ¥{notional:,.0f} · 起点杠杆 {lev:.1f}×</div>'
+            '<div class="rf-msub">物理 1 手 · {mult:g} 元/点 · 1.0× 全额本金 ¥{notional:,.0f}</div>'
             '<div class="rf-mgrid">{body}</div></div>'.format(
                 k=k, c=COLORS[k], name=SPECS[k]["name"], badge=badge,
-                mult=SPECS[k]["mult"], notional=L.get("notional0", 0.0),
-                lev=L.get("lev0", 0.0), body=body))
+                mult=SPECS[k]["mult"], notional=L.get("notional0", 0.0), body=body))
     return '<div class="rf-metrics" id="rfMetrics">' + "".join(cards) + '</div>'
 
 
@@ -433,28 +446,36 @@ def render_block(series):
             k=k, c=COLORS[k], label=series["lines"][k]["label"], s=series["lines"][k]["ret"])
         for k in series["order"])
 
+    cash_desc = " / ".join(
+        "{} ¥{:,.0f}".format(k, series["lines"][k].get("notional0", 0.0))
+        for k in series["order"]
+    )
     blowups = series.get("blowups") or []
     if blowups:
         b_txt = "、".join("{} 于 {} 最低跌至 {:.1f}".format(
             b["code"], b["date"], b["min_val"]) for b in blowups)
-        blowup_line = (
-            "历史窗口内 {} 曾触发 12% 维持保证金强平或权益转负，账户强平后冻结权益不再复活；"
-            "实盘需按至少 100% 名义价值配足备用金（≤1×杠杆），切勿按固定低保证金裸滚。"
+        risk_cls = "rf-risk"
+        risk = (
+            "<b>保证金与穿仓警示</b>"
+            "<div>历史窗口内 {} 曾触发 12% 维持保证金强平或权益转负，账户强平后冻结权益不再复活。</div>"
+            "<div class=\"warn\">已计每腿 1.0 点滑点与 12% 维持保证金强平，未模拟盘中瞬时穿仓与大资金冲击。</div>"
         ).format(b_txt)
     else:
-        blowup_line = "历史窗口内四品种未触发 12% 维持保证金强平，但回测未模拟盘中瞬时穿仓与大资金冲击，极端行情仍可能击穿保证金。"
+        risk_cls = "rf-risk is-safe"
+        risk = (
+            "<b>等杠杆全额基准说明（起点 1.0× · 物理 1 手 · 零强平）</b>"
+            "<div>四品种均按各自共同起点 1 手合约名义价值配足 1.0× 全额本金（{}），净值统一以 100 起点同图对比；"
+            "全周期零强平、不叠加闲置保证金利息，纯粹反映「指数涨跌 + 贴水展期 Alpha − 换月摩擦」。</div>"
+            "<div class=\"warn\">注：若实盘额外加杠杆或叠配 ETF（Return Stacking），请参考「永久低谷」页的双池与 18% 提保风控测算。</div>"
+        ).format(cash_desc)
 
     note = ("共同窗口 {start} → {end}（{pts} 个交易日，受 IM 2022-07-22 上市限制）· "
-            "每品种 1 手真实月合约，初始现金 ¥{cash:,.0f}，单边手续费万 {fee:.2f}（IC/IM 乘数 200、IF/IH 300）· "
-            "期限结构斜率择时 + 提前 {ed} 自然日换月（距到期 ≤ {ed} 天收盘平旧开新；候选季月年化贴水 − 下月年化贴水 ≥ {st:+.1f}% 选季月，否则选下月，零历史窗口、无未来函数；每腿 1.0 点滑点 + 12% 维持保证金强平）· "
-            "年化按日历天 CAGR；波动率与夏普按固定初始现金日盈亏率（无风险利率 {rf:.0f}%）计。").format(
-                start=dates[0], end=dates[-1], pts=len(dates), cash=series["cash"],
+            "每品种物理 1 手真实月合约，各自按起点名义价值配足 1.0× 全额现金（{cash_desc}），单边手续费万 {fee:.2f}（IC/IM 乘数 200、IF/IH 300）· "
+            "期限结构斜率择时 + 提前 {ed} 自然日换月（距到期 ≤ {ed} 天收盘平旧开新；候选季月年化贴水 − 下月年化贴水 ≥ {st:+.1f}% 选季月，否则选下月，零历史窗口、无未来函数；每腿 1.0 点滑点 + 12% 维持保证金强平校验）· "
+            "不叠加闲置资金利息；年化按日历天 CAGR；波动率与夏普按固定初始本金日盈亏率（无风险利率 {rf:.0f}%）计。").format(
+                start=dates[0], end=dates[-1], pts=len(dates), cash_desc=cash_desc,
                 ed=series.get("early_days", EARLY_DAYS), st=series.get("slope_thresh", SLOPE_THRESH),
                 fee=series["fee_rate"] * 10000, rf=series["rf"])
-    risk = ("<b>高杠杆与穿仓警示</b>"
-            "<div>四品种均按 ¥{cash:,.0f} 现金滚 1 手，实际杠杆不同。{blowup}</div>"
-            "<div class=\"warn\">已计每腿 1.0 点滑点与 12% 维持保证金强平，但未模拟盘中瞬时穿仓与大资金冲击，极端回撤远大于现货。</div>").format(
-                cash=series["cash"], blowup=blowup_line)
     chart = (
         '<div class="rf-chart" id="rfChart">'
         '<canvas id="rfCanvas" role="img" aria-label="四品种滚期指净值对比：滚轮或双指缩放，点击曲线锁定当日读数"></canvas>'
@@ -469,7 +490,7 @@ def render_block(series):
         '<script type="application/json" id="rfData">' + _chart_payload(series) + '</script>'
         '<script>' + RF_CHART_JS + '</script>'
     )
-    head = '<div class="rf-head"><b>滚期指四品种对比</b><span>IC / IF / IH / IM 同现金 1 手滚动 · {} → {}</span></div>'.format(
+    head = '<div class="rf-head"><b>滚期指四品种对比</b><span>IC / IF / IH / IM 起点 1.0× 全额本金（物理 1 手）· {} → {}</span></div>'.format(
         dates[0], dates[-1])
     range_bar = (
         '<div class="pm-range" id="rfRange" role="group" aria-label="时间区间">'
@@ -485,7 +506,7 @@ def render_block(series):
         + range_bar + '</div>'
         + chart
         + _metric_cards(series) +
-        '<div class="rf-risk">' + risk + '</div>'
+        '<div class="' + risk_cls + '">' + risk + '</div>'
         '<div class="rf-note"><b>回测口径：</b>' + note + '</div>'
         '</section>'
     )
@@ -499,5 +520,5 @@ if __name__ == "__main__":
     print("共同窗口 {} → {} ({} 点)".format(s["start"], s["end"], s["points"]))
     for k in ORDER:
         L = s["lines"][k]
-        print("{:<3} 累计 {:>8.2f}%  年化 {:>8s}  回撤 {:>7.2f}%  波动 {:>6.2f}%  夏普 {:>5.2f}  换手 {:>3d}  费 {:>8.0f}".format(
-            k, L["ret"], _fmt_pct(L["ann"]), L["mdd"], L["vol"], L["sharpe"], L["n_rolls"], L["fee_total"]))
+        print("{:<3} 本金 ¥{:>9,.0f}  累计 {:>8.2f}%  年化 {:>8s}  回撤 {:>7.2f}%  波动 {:>6.2f}%  夏普 {:>5.2f}  换手 {:>3d}  费 {:>8.0f}  强平={}".format(
+            k, L["notional0"], L["ret"], _fmt_pct(L["ann"]), L["mdd"], L["vol"], L["sharpe"], L["n_rolls"], L["fee_total"], L["liquidated"]))

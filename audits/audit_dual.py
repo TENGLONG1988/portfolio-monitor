@@ -4,12 +4,12 @@
 
 验证项（独立复算，不复用被审计回测函数）：
 1. 页面 rfData、四品种互异色、统一图表内核 PMChart、无已移除旧双擎文案；
-2. 独立复算「提前 3 自然日收盘同步平旧开新 + 期限结构斜率择时」的逐日盯市、手续费、累计收益、
-   CAGR、最大回撤、固定初始现金波动率与夏普、卡玛比率，与页面逐点逐指标核对；
+2. 独立复算「各品种起点 1.0× 全额本金（物理 1 手）+ 提前 3 自然日收盘同步平旧开新 + 期限结构斜率择时」
+   的逐日盯市、手续费、累计收益、CAGR、最大回撤、固定初始本金波动率与夏普、卡玛比率，与页面逐点逐指标核对；
 3. 无未来函数验证：截断历史至前 600 个交易日，前 600 日的净值/信号必须逐点完全一致；
 4. 活跃/远月季月合约保鲜检查：确认远月（> 30 天）合约已进入缓存；
-5. 动态穿仓风控校验：页面必须如实标注全部权益曾转负的品种与日期；
-6. 14 组故障注入全报红（验证器可证伪）。
+5. 等杠杆与零强平风控校验：四品种起点杠杆必须为 1.0× 且零强平，如有穿仓则页面必须如实标注；
+6. 13 组故障注入全报红（验证器可证伪）。
 """
 import copy
 import datetime
@@ -27,7 +27,6 @@ import server
 
 CACHE_PATH = os.path.join(PROJ, ".roll_futures_cache.json")
 FEE = rfc.FEE_RATE
-CASH = rfc.CASH
 ORDER = list(rfc.ORDER)
 METRICS = ("ret", "ann", "mdd", "sharpe", "vol", "calmar", "n_rolls", "fee_total")
 
@@ -50,7 +49,7 @@ def _num(s):
 
 
 def _indep_stats(vals, dates):
-    """独立复算统计指标（固定基准 100.0 + 固定初始现金日盈亏率口径）。"""
+    """独立复算统计指标（固定基准 100.0 + 固定初始本金日盈亏率口径）。"""
     base = 100.0
     days = (datetime.date.fromisoformat(dates[-1]) - datetime.date.fromisoformat(dates[0])).days
     ret = (vals[-1] / base - 1.0) * 100.0
@@ -70,7 +69,7 @@ def _indep_stats(vals, dates):
 
 
 def _indep_simulate(cache_k, prefix, dates):
-    """完全独立的同步换月复算（不调用 fe.pick_term_slope / fe.simulate_roll）。"""
+    """完全独立的同步换月复算（不调用 fe.pick_term_slope / fe.simulate_roll），起点 1.0× 全额名义本金。"""
     fut, spot = cache_k["fut"], cache_k["spot"]
     mult = rfc.SPECS[prefix]["mult"]
     early_days = rfc.EARLY_DAYS
@@ -111,11 +110,12 @@ def _indep_simulate(cache_k, prefix, dates):
     mrate = rfc.MARGIN_RATE
     cum, fee_total, n_rolls = 0.0, 0.0, 0
     pos, cur_exp, prev_close = None, None, None
+    cash0 = None
     liquidated = False
     vals = []
     for day in dates:
         if liquidated:
-            vals.append((CASH + cum - fee_total) / CASH * 100.0)
+            vals.append((cash0 + cum - fee_total) / cash0 * 100.0)
             continue
         dd = datetime.date.fromisoformat(day)
         if pos is None:
@@ -123,18 +123,19 @@ def _indep_simulate(cache_k, prefix, dates):
             px = fut.get(pick, {}).get(day) if pick else None
             if pick and px is not None:
                 pos, cur_exp, prev_close = pick, meta[pick], px
+                cash0 = px * mult
                 fee_total += px * mult * FEE + slip * mult
         else:
             px = fut.get(pos, {}).get(day)
             if px is not None:
                 cum += (px - prev_close) * mult
                 prev_close = px
-                eq = CASH + cum - fee_total
+                eq = cash0 + cum - fee_total
                 if eq <= px * mult * mrate or eq <= 0.0:
                     fee_total += px * mult * FEE + slip * mult
                     liquidated = True
                     pos, cur_exp = None, None
-                    vals.append((CASH + cum - fee_total) / CASH * 100.0)
+                    vals.append((cash0 + cum - fee_total) / cash0 * 100.0)
                     continue
                 if (cur_exp - dd).days <= early_days:
                     nxt = pick_slope(day, pos)
@@ -150,7 +151,7 @@ def _indep_simulate(cache_k, prefix, dates):
                     fee_total += (prev_close + npx) * mult * FEE + 2.0 * slip * mult
                     n_rolls += 1
                     pos, cur_exp, prev_close = nxt, meta[nxt], npx
-        vals.append((CASH + cum - fee_total) / CASH * 100.0)
+        vals.append((cash0 + cum - fee_total) / cash0 * 100.0)
     return vals, fee_total, n_rolls
 
 
@@ -192,6 +193,10 @@ def _audit_page(d, html):
         start = lines[k]["v"][0]
         if not (99.0 < start < 100.0):
             bad("BASE", "%s 起点 %.3f 不在含首日费的区间 (99,100)" % (k, start))
+        if abs(d["lines"][k].get("lev0", 0.0) - 1.0) > 1e-6:
+            bad("LEV", "%s 起点杠杆 %.3f != 1.0×" % (k, d["lines"][k].get("lev0", 0.0)))
+        if d["lines"][k].get("liquidated") or d["lines"][k].get("ever_negative"):
+            bad("LIQ", "%s 在 1.0× 全额口径下不应强平或穿仓" % k)
 
     for k in ORDER:
         st = _indep_stats(d["lines"][k]["v"], dates)
@@ -276,7 +281,7 @@ def audit(d, html, deep=True):
 if __name__ == "__main__":
     d, html = build()
     F = audit(d, html)
-    print("=== 正常审计（滚期指四品种 + 无未来函数 + 活跃季月保鲜） ===")
+    print("=== 正常审计（滚期指四品种 1.0× 全额 + 无未来函数 + 活跃季月保鲜） ===")
     if F:
         for f in F:
             print("  FAIL", f)
@@ -311,10 +316,8 @@ if __name__ == "__main__":
     ok &= expect("BASE", audit(d, with_payload(p4), deep=False))
     h5 = html.replace("<b>滚期指四品种对比</b>", "<b>滚期指四品种对比</b> 双擎组合 ")
     ok &= expect("REMOVE", audit(d, h5, deep=False))
-    if d.get("blowups"):
-        b0 = d["blowups"][0]
-        h6 = html.replace(b0["date"], "2099-01-01")
-        ok &= expect("RISK", audit(d, h6, deep=False))
+    d6 = copy.deepcopy(d); d6["lines"]["IC"]["lev0"] = 2.0
+    ok &= expect("LEV", audit(d6, html, deep=False))
     d7 = copy.deepcopy(d); d7["lines"]["IF"]["v"][-1] += 20
     ok &= expect("RECALC", audit(d7, html))
     d8 = copy.deepcopy(d); d8["lines"]["IC"]["fee_total"] += 500
