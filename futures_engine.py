@@ -22,8 +22,8 @@ from cache_io import http_get_text
 
 FUT_URL = ("https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_x="
            "/InnerFuturesNewService.getDailyKLine?symbol={code}")
-IDX_URL = ("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
-           "?symbol={index}&scale=240&datalen=1800")
+IDX_URL = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+           "?param={symbol},day,{beg},{end},{count},qfq")
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
     "Referer": "https://finance.sina.com.cn/",
@@ -48,6 +48,16 @@ QUARTER_LO, QUARTER_HI = 60, 130
 MAX_TERM_DAYS = 200
 FORWARD_MONTHS = 7      # 向前覆盖 7 个月，保证当月/下月/当季/隔季全在缓存内
 ACTIVE_GRACE_DAYS = 10  # 到期前及到期后 10 天内的合约每次增量均刷新（覆盖节假日顺延）
+
+
+def anchor_date(prefix):
+    """回测固定锚点 = 该品种 SPECS["start"] 月的第一天。
+
+    锚点只由 SPECS 派生，不随抓取时点或缓存新旧变化：现货按 beg=锚点 拉取并裁掉更早的 bar，
+    期货合约同样裁剪，因此全周期回测起点在任何环境下都从同一日开始，产出可复现。
+    """
+    y, m = SPECS[prefix]["start"]
+    return datetime.date(y, m, 1)
 
 
 def third_friday(y, m):
@@ -139,22 +149,33 @@ def fetch_contract(code, full=False):
     return {d: rec["c"] for d, rec in parsed.items()}
 
 
-def fetch_index(index_code):
-    raw = http_get_text(IDX_URL.format(index=index_code), headers=HEADERS, timeout=20, retries=3)
+def fetch_index(index_code, anchor):
+    """按固定起始日抓现货指数日线（腾讯 fqkline：param=代码,day,起,止,条数,qfq）。
+
+    该接口支持显式起始日，回测锚点因此可长期固定，不受新浪 datalen=1800 上限影响
+    （新浪 datalen 超过 1800 返回 null；东财 push2his 连续访问会被封禁，均不可用于锚定）。
+    单次条数上限 2000，锚点距今日超过 2000 个交易日时由上层锚点断言 fail-closed 报出。
+    返回 {date: close}，仅保留 >= anchor 的 bar。
+    """
+    url = IDX_URL.format(symbol=index_code, beg=anchor.isoformat(),
+                         end=datetime.date.today().isoformat(), count=2000)
+    raw = http_get_text(url, headers=HEADERS, timeout=20, retries=3)
     if not raw:
         return None
     try:
-        rows = json.loads(raw)
+        node = json.loads(raw)["data"][index_code]
     except Exception:
         return None
+    rows = node.get("qfqday") or node.get("day") or []
+    atxt = anchor.isoformat()
     out = {}
     for r in rows:
-        d, c = r.get("day"), r.get("close")
-        if d and c:
-            try:
-                out[d] = float(c)
-            except (TypeError, ValueError):
-                continue
+        if len(r) < 3 or r[0] < atxt:
+            continue
+        try:
+            out[r[0]] = float(r[2])
+        except (TypeError, ValueError):
+            continue
     return out or None
 
 
@@ -190,6 +211,8 @@ def fetch_product(prefix, cached_fut=None, cached_spot=None, full=False, today=N
     """
     spec = SPECS[prefix]
     today = today or datetime.date.today()
+    anchor = anchor_date(prefix)
+    atxt = anchor.isoformat()
     to_ym = add_months(today.year, today.month, FORWARD_MONTHS)
     all_contracts = contract_codes(prefix, spec["start"], to_ym)
     grace_cutoff = today - datetime.timedelta(days=ACTIVE_GRACE_DAYS)
@@ -207,7 +230,7 @@ def fetch_product(prefix, cached_fut=None, cached_spot=None, full=False, today=N
 
     workers = min(max(max_workers, 2), len(to_fetch) + 1)
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        spot_f = ex.submit(fetch_index, spec["index"])
+        spot_f = ex.submit(fetch_index, spec["index"], anchor)
         fut_fs = [(c, ex.submit(fetch_contract, c, full)) for c in to_fetch]
         for code, f_obj in fut_fs:
             val = f_obj.result()
@@ -217,7 +240,17 @@ def fetch_product(prefix, cached_fut=None, cached_spot=None, full=False, today=N
         if got_spot:
             spot.update(got_spot)
 
+    # 锚点对齐：现货与合约统一裁到 >= anchor，使回测起点固定、跨环境可复现
+    spot = {d: v for d, v in spot.items() if d >= atxt}
+    fut = {c: {d: v for d, v in rows.items() if d >= atxt} for c, rows in fut.items()}
+    fut = {c: rows for c, rows in fut.items() if rows}
+
     if not fut or not spot:
+        return None
+    # 取不到锚点当日或更早的现货即判失败（禁止静默缩短样本、换一个起点继续算）
+    if min(spot) > atxt:
+        print("[futures_engine] 现货未覆盖回测锚点 {} {}：最早 {}，拒绝缩短样本".format(
+            prefix, atxt, min(spot)), flush=True)
         return None
     return {"fut": fut, "spot": spot}
 
