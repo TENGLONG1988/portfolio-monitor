@@ -161,6 +161,40 @@ def _run_tests():
         assert "全站操作指令汇总" in page
         print("  [PASS] UNIT-OPS-SERVER-INTEGRATION")
 
+        # 5. 强平告警、IV 滞后阻断（fail-closed）与永久组合 T+1 执行日提醒
+        rf_liq = {
+            "end": "2026-12-18", "hi": 0.60, "order": ["IC"],
+            "lines": {"IC": {"ev": [], "liquidated": True, "liquidated_date": "2024-02-05",
+                             "latest": {"date": "2026-12-18", "holding": None}}},
+        }
+        perm_t1 = {
+            "end": "2026-12-19", "all_events": [],
+            "runs": {
+                "native": {"events": [{"date": "2026-12-18", "exec_date": "2026-12-19",
+                                       "mode": "rel", "dev": 41.2, "leg": "黄金ETF",
+                                       "weight": 35.3, "target": 25.0}],
+                           "latest": {"date": "2026-12-19", "dev": 1.0, "worst_leg": "黄金ETF", "weights": []}},
+                "rb10": {"events": [], "latest": {"date": "2026-12-19", "dev": 1.0}},
+                "rb8": {"events": [], "latest": {"date": "2026-12-19", "dev": 1.0}},
+            },
+        }
+        iv_blocked = {
+            "events": [{"date": "2026-12-19", "exec_date": None, "cat": "美股",
+                        "leg": "513500", "action": "降权", "iv": 35.0, "mom": -5.0}],
+            "iv_stale": True, "signal_blocked": True,
+            "latest_state": {"state": {"美股": "normal", "黄金": "normal", "长债": "normal"}},
+        }
+        ops4 = oc.build_ops(results=results_ok, threshold=10.0, mgr=mgr_ok,
+                            rf=rf_liq, perm=perm_t1, iv_series=iv_blocked, div=div_ok,
+                            history_file=hfile)
+        by_key = {x["key"]: x for x in ops4["items"]}
+        assert "触发 12% 保证金强平" in by_key["ic_roll"]["title"]
+        assert by_key["ic_roll"]["level"] == "warn"
+        assert "今日收盘执行 原生±40%" in by_key["permanent"]["detail"]
+        assert "已阻断 IV 调仓信号" in by_key["permanent"]["detail"]
+        assert "今日触发【美股 降权】" not in by_key["permanent"]["detail"]
+        print("  [PASS] UNIT-OPS-HARDENING-LINKAGE")
+
     print("=== ops_center 验证 === PASS")
 
 

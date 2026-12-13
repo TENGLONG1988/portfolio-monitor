@@ -29,7 +29,7 @@ def live_common_end():
             req = urllib.request.Request(u, headers=HDR)
             d = json.loads(urllib.request.urlopen(req, timeout=12).read().decode("utf-8", "ignore"))
             rows = (d.get("Data") or {}).get("LSJZList") or []
-            one = set(x["FSRQ"] for x in rows if x.get("FSRQ") and x.get("DWJZ"))
+            one = set(x["FSRQ"] for x in rows if x.get("FSRQ") and x.get("LJJZ"))
             if not one:
                 return ""
             sets.append(one)
