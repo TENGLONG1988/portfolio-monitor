@@ -81,13 +81,13 @@ def independent_replay(navs, dates, iv_raw, mom_days=20, iv_ma=None, cooldown=No
     else:
         ends = set(range(n))
 
-    def q_at(sig, day, q, fb):
+    def q_at(sig, day, q, fb=None):
         ds, vs = ivt[sig]
         cnt = bisect.bisect_left(ds, day)
         if cnt < iv.MIN_QUANTILE_SAMPLES:
-            return fb[sig]
+            return None
         arr = sorted(v for v in vs[:cnt] if v > 0)
-        return _indep_quantile(arr, q) if len(arr) >= iv.MIN_QUANTILE_SAMPLES else fb[sig]
+        return _indep_quantile(arr, q) if len(arr) >= iv.MIN_QUANTILE_SAMPLES else None
 
     def iv_val(sig, day):
         ds, vs = ivt[sig]
@@ -114,14 +114,16 @@ def independent_replay(navs, dates, iv_raw, mom_days=20, iv_ma=None, cooldown=No
                     sc = tgt_mv / cur_mv
                     for lg in legs:
                         nm[codes.index(lg)] *= sc
-                    nm[cash_j] += diff
+                    cost = diff * 2.0 * iv.TRADE_COST_RATE
+                    nm[cash_j] += max(0.0, diff - cost)
             else:
                 tgt_mv = cbase[c] * tot
                 if cur_mv < tgt_mv:
-                    need = min(tgt_mv - cur_mv, max(0.0, nm[cash_j] - iv.CASH_MIN_FLOOR * tot))
+                    avail = max(0.0, nm[cash_j] - iv.CASH_MIN_FLOOR * tot)
+                    need = min(tgt_mv - cur_mv, avail / (1.0 + 2.0 * iv.TRADE_COST_RATE))
                     for lg in legs:
                         nm[codes.index(lg)] += need * (by_code[lg] / cbase[c])
-                    nm[cash_j] -= need
+                    nm[cash_j] -= need * (1.0 + 2.0 * iv.TRADE_COST_RATE)
         return nm
 
     st = {c: "normal" for c in order}
@@ -150,8 +152,10 @@ def independent_replay(navs, dates, iv_raw, mom_days=20, iv_ma=None, cooldown=No
             m = mom_of(c, i)
             if v is None or m is None or v <= 0:
                 continue
-            hi_thr = high_override[sig] if high_override else q_at(sig, d, iv.HIGH_Q, iv.HIGH_FALLBACK)
-            rec_thr = q_at(sig, d, iv.RECOVER_Q, iv.RECOVER_FALLBACK)
+            hi_thr = high_override[sig] if high_override else q_at(sig, d, iv.HIGH_Q)
+            rec_thr = q_at(sig, d, iv.RECOVER_Q)
+            if hi_thr is None or rec_thr is None:
+                continue
             if st[c] == "normal" and v > hi_thr and m < 0:
                 st[c] = "stress"
                 last_sw[c] = i
@@ -218,7 +222,10 @@ def run_first_principle_unit_checks(iv_raw):
     # E. 局部泊车守恒：黄金降权至 12.5% 时，美股与长债市值纹丝不动，释放资金全额进入短债现金且总值守恒
     codes = [l["code"] for l in pc.LEGS]
     mkt0 = [18.0, 18.0, 26.0, 24.0, 14.0]  # 美股已漂移至 36%，黄金 24%，长债 26%，现金 14%
-    mkt1 = iv._apply_local_park(mkt0, codes, [("黄金", "降权")], by_code, cbase)
+    mkt1 = iv._apply_local_park(mkt0, codes, [("黄金", "降权")], by_code, cbase, cost_rate=0.0)
+    mkt1_cost = iv._apply_local_park(mkt0, codes, [("黄金", "降权")], by_code, cbase)
+    expect("UNIT-LOCAL-PARK-COST", sum(mkt1_cost) < sum(mkt0) and abs((sum(mkt0) - sum(mkt1_cost)) - 11.5 * 2 * iv.TRADE_COST_RATE) < 1e-6)
+    expect("UNIT-NO-FALLBACK-LOOKAHEAD", iv._high_threshold_at((["2020-01-01"], [20.0]), "vix", "2020-01-02") is None)
     expect("UNIT-LOCAL-PARK-CONS",
            abs(sum(mkt1) - sum(mkt0)) < 1e-9
            and abs(mkt1[codes.index("513500")] - 18.0) < 1e-9

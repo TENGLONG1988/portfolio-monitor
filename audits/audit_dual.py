@@ -61,7 +61,7 @@ def _indep_stats(vals, dates):
         mdd = min(mdd, (v / peak - 1.0) * 100.0)
     ever_neg = min(vals) <= 0.0
     pnl_rets = [(vals[i] - vals[i - 1]) / base for i in range(1, len(vals))]
-    sd = statistics.pstdev(pnl_rets) if len(pnl_rets) > 1 else 0.0
+    sd = statistics.stdev(pnl_rets) if len(pnl_rets) > 1 else 0.0
     vol = sd * (252.0 ** 0.5) * 100.0
     sharpe = (statistics.mean(pnl_rets) * 252.0 - 0.02) / (sd * (252.0 ** 0.5)) if sd > 0 else 0.0
     calmar = (ann / abs(mdd)) if (ann is not None and not ever_neg and -100.0 < mdd < -0.01) else None
@@ -124,37 +124,58 @@ def _indep_simulate(cache_k, prefix, dates):
         hist = [x for x in gaps[max(0, i - 499): i + 1] if x is not None]
         qmap[day] = sum(1 for x in hist if x <= g) / len(hist)
 
+    slip = fe.SLIPPAGE_PTS
+    lead_td = datetime.timedelta(days=fe.ROLL_LEAD_DAYS)
+    mrate = rfc.MARGIN_RATE
     cum, fee_total, n_rolls = 0.0, 0.0, 0
     pos, cur_exp, prev_close = None, None, None
+    liquidated = False
     vals = []
-    for day in dates:
+    for i, day in enumerate(dates):
+        if liquidated:
+            vals.append((CASH + cum - fee_total) / CASH * 100.0)
+            continue
         dd = datetime.date.fromisoformat(day)
+        prev_d = dates[i - 1] if i > 0 else day
         if pos is None:
-            q = qmap.get(day)
+            q = qmap.get(prev_d)
+            if q is None:
+                q = qmap.get(day)
             pick = (far_map if q is not None and q >= 0.60 else near_map).get(day)
             px = fut.get(pick, {}).get(day) if pick else None
             if pick and px is not None:
                 pos, cur_exp, prev_close = pick, meta[pick], px
-                fee_total += px * mult * FEE
+                fee_total += px * mult * FEE + slip * mult
         else:
             px = fut.get(pos, {}).get(day)
             if px is not None:
                 cum += (px - prev_close) * mult
                 prev_close = px
-                if dd >= cur_exp:
-                    q = qmap.get(day)
+                eq = CASH + cum - fee_total
+                if eq <= px * mult * mrate or eq <= 0.0:
+                    fee_total += px * mult * FEE + slip * mult
+                    liquidated = True
+                    pos, cur_exp = None, None
+                    vals.append((CASH + cum - fee_total) / CASH * 100.0)
+                    continue
+                if dd >= cur_exp - lead_td:
+                    q = qmap.get(prev_d)
+                    if q is None:
+                        q = qmap.get(day)
                     nxt = (far_map if q is not None and q >= 0.60 else near_map).get(day)
                     npx = fut.get(nxt, {}).get(day) if nxt else None
                     if nxt and nxt != pos and npx is not None:
-                        fee_total += (px + npx) * mult * FEE
+                        fee_total += (px + npx) * mult * FEE + 2.0 * slip * mult
                         n_rolls += 1
                         pos, cur_exp, prev_close = nxt, meta[nxt], npx
-            elif dd > cur_exp:
-                q = qmap.get(day)
+            elif dd >= cur_exp - lead_td:
+                q = qmap.get(prev_d)
+                if q is None:
+                    q = qmap.get(day)
                 nxt = (far_map if q is not None and q >= 0.60 else near_map).get(day)
                 npx = fut.get(nxt, {}).get(day) if nxt else None
                 if nxt and nxt != pos and npx is not None:
-                    fee_total += (prev_close + npx) * mult * FEE
+                    fee_total += (prev_close + npx) * mult * FEE + 2.0 * slip * mult
                     n_rolls += 1
                     pos, cur_exp, prev_close = nxt, meta[nxt], npx
         vals.append((CASH + cum - fee_total) / CASH * 100.0)
@@ -202,6 +223,8 @@ def _audit_page(d, html):
 
     for k in ORDER:
         st = _indep_stats(d["lines"][k]["v"], dates)
+        if d["lines"][k].get("liquidated"):
+            st["calmar"] = None
         expected = dict(st, n_rolls=d["lines"][k]["n_rolls"], fee_total=d["lines"][k]["fee_total"])
         for metric in METRICS:
             shown = _metric_text(html, k, metric)
