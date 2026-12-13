@@ -577,6 +577,119 @@ def _eval_usd_bond(ubd):
     }], []
 
 
+
+def _eval_perm_regime(pr):
+    """监控「永久低谷两档 2.0× 实盘方案」四态信号、MA60 5日计数、整数手定仓与节前提保风控。"""
+    if not pr or not isinstance(pr.get("latest"), dict):
+        return [], []
+    lt = pr["latest"]
+    hist = []
+    stage_cn = {"PERMANENT": "纯永久防守", "IC_1X": "左侧 1.0× 底仓", "IC_HIGH": "右侧 2.0× 满载"}
+    for ev in (pr.get("events") or [])[-4:]:
+        t = "永久低谷 2.0×：{} → {}".format(
+            stage_cn.get(ev.get("from"), ev.get("from")),
+            stage_cn.get(ev.get("to"), ev.get("to")),
+        )
+        det = "信号日 {} → T+1 执行日 {}；{}（中证500 {:.1f}，5Y分位 {:.1f}%）。".format(
+            ev.get("signal_date") or "", ev.get("exec_date") or "",
+            ev.get("reason") or "", float(ev.get("spot") or 0), float(ev.get("pct_5y") or 0),
+        )
+        hist.append({
+            "id": "{}|perm_regime|{}->{}".format(ev.get("exec_date") or "", ev.get("from"), ev.get("to")),
+            "date": ev.get("exec_date") or "", "cat": "perm_regime", "module": "永久低谷2×",
+            "link": "/perm-regime", "level": "action", "title": t, "detail": det,
+        })
+
+    dt = lt.get("date") or ""
+    st = lt.get("active_stage") or "PERMANENT"
+    pto = lt.get("pending_to")
+    prsn = lt.get("pending_reason") or ""
+    pct = float(lt.get("pct_5y") or 0.0)
+    sp = float(lt.get("spot") or 0.0)
+    ma = float(lt.get("ma60") or 0.0)
+    disc = lt.get("basis_med3")
+    disc_txt = "{:+.1f}%".format(float(disc)) if disc is not None else "—"
+    lot_w = float(lt.get("one_lot_wan") or 130.0)
+    mc_w = float(lt.get("min_capital_wan") or 150.0)
+    abv = int(lt.get("above_ma_streak") or 0)
+    blw = int(lt.get("below_ma_streak") or 0)
+    cd_d = int(lt.get("ma_confirm_days") or 5)
+    armed = bool(lt.get("armed_exit"))
+    cd_left = int(lt.get("cooldown_left") or 0)
+
+    if pto:
+        if pto == "IC_1X" and st == "PERMANENT":
+            title = "明日 T+1 切入左侧 1.0× 底仓（永久低谷 2.0× 实盘）"
+            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC，35% 现钱全放期货户 + 65% 去短债 3 资产永久。".format(
+                prsn, lot_w)
+        elif pto == "IC_HIGH":
+            title = "明日 T+1 升至右侧 2.0× 满载（永久低谷 2.0× 实盘）"
+            detail = "{}；按 floor(实时总权益×2.0/{:.1f}万) 定仓（严禁按初始本金翻倍，建议资金≥{:.0f}万），70% 现钱全放期货户抗 18% 提保。".format(
+                prsn, lot_w, mc_w)
+        elif pto == "IC_1X" and st == "IC_HIGH":
+            title = "明日 T+1 降杠杆回 1.0× 底仓（连续 {} 日破 MA60）".format(cd_d)
+            detail = "{}；按 floor(实时总权益×1.0/{:.1f}万) 减半 IC 手数，保留底仓防范 2012 级假突破。".format(
+                prsn, lot_w)
+        else:
+            title = "明日 T+1 全部退出 IC 回 100% 永久组合（止盈归防）"
+            detail = "{}；平掉全部 IC 合约并买回 4 资产永久投资组合，进入 60 交易日冷却期。".format(prsn)
+        item = {
+            "key": "perm_regime", "cat": "perm_regime", "module": "永久低谷2×", "link": "/perm-regime",
+            "level": "action", "date": dt, "title": title, "detail": detail,
+        }
+        hist.append({
+            "id": "{}|perm_regime_sig|{}->{}".format(dt, st, pto),
+            "date": dt, "cat": "perm_regime", "module": "永久低谷2×", "link": "/perm-regime",
+            "level": "action", "title": title, "detail": detail,
+        })
+        return [item], hist
+
+    # 临近状态预警
+    if st == "PERMANENT" and cd_left == 0 and pct <= 30.0:
+        return [{
+            "key": "perm_regime", "cat": "perm_regime", "module": "永久低谷2×", "link": "/perm-regime",
+            "level": "watch", "date": dt,
+            "title": "永久低谷临近左侧 1.0× 进场区（5Y分位 {:.1f}%）".format(pct),
+            "detail": "中证500 {:.1f}（MA60 {:.1f}），IC 3日中位贴水 {}（门槛 ≤25% 且 ≥+8.0%，或 ≤10% 兜底）；当前单手 IC ≈ {:.1f} 万。".format(
+                sp, ma, disc_txt, lot_w),
+        }], hist
+    if st == "IC_1X" and abv >= max(1, cd_d - 2):
+        return [{
+            "key": "perm_regime", "cat": "perm_regime", "module": "永久低谷2×", "link": "/perm-regime",
+            "level": "watch", "date": dt,
+            "title": "永久低谷已连续 {}/{} 日站上 MA60，临近升至 2.0×".format(abv, cd_d),
+            "detail": "提前核查账户实时权益能否按 floor(权益×2.0/{:.1f}万) 开出目标手数，并备足 70% 现钱直放期货户。".format(lot_w),
+        }], hist
+    if st == "IC_HIGH" and (armed or blw >= max(1, cd_d - 2)):
+        reason_w = "已过 65% 止盈开关（任意 1 日破 MA60 全退）" if armed else "已连续 {}/{} 日破 MA60（满 {} 日降回 1.0×）".format(blw, cd_d, cd_d)
+        return [{
+            "key": "perm_regime", "cat": "perm_regime", "module": "永久低谷2×", "link": "/perm-regime",
+            "level": "watch", "date": dt,
+            "title": "永久低谷 2.0× 临近风控/止盈动作",
+            "detail": "{}；中证500 {:.1f} vs MA60 {:.1f}（5Y分位 {:.1f}%）。节前或提保 +3% 时确保 70% 现钱全在期货户。".format(
+                reason_w, sp, ma, pct),
+        }], hist
+
+    # 正常持有
+    if st == "IC_HIGH":
+        title = "永久低谷右侧 2.0× 持有中，今日无调仓指令"
+        detail = "中证500 {:.1f}（MA60 {:.1f}，5Y分位 {:.1f}%）；保持 35% 名义现钱全放期货户（18% 提保下可抗盘中 -20.7%），连续 5 日破 MA60 降回 1.0×。".format(
+            sp, ma, pct)
+    elif st == "IC_1X":
+        title = "永久低谷左侧 1.0× 底仓持有中，今日无调仓指令"
+        detail = "中证500 {:.1f}（MA60 {:.1f}，5Y分位 {:.1f}%，站上 MA60 {}/{} 日）；满 {} 日后 T+1 升至 2.0×。".format(
+            sp, ma, pct, abv, cd_d, cd_d)
+    else:
+        cd_txt = "（冷却期剩 {} 日）".format(cd_left) if cd_left > 0 else ""
+        title = "永久低谷常态防守中（100% 永久组合），无需操作"
+        detail = "中证500 {:.1f}，真 5Y 分位 {:.1f}%（进场 ≤25% 且贴水 ≥+8%，当前 {}）{}；单手 IC ≈ {:.1f} 万。".format(
+            sp, pct, disc_txt, cd_txt, lot_w)
+    return [{
+        "key": "perm_regime", "cat": "perm_regime", "module": "永久低谷2×", "link": "/perm-regime",
+        "level": "ok", "date": dt, "title": title, "detail": detail,
+    }], hist
+
+
 def merge_history(new_records, history_file=HISTORY_FILE, max_items=MAX_HISTORY):
     """线程安全合并并持久化历史操作指令记录（按 id 去重，仅在变化时原子写盘）。"""
     with _HISTORY_LOCK:
@@ -614,7 +727,7 @@ def merge_history(new_records, history_file=HISTORY_FILE, max_items=MAX_HISTORY)
 
 
 def build_ops(results=None, threshold=10.0, mgr=None, rf=None,
-              perm=None, iv_series=None, div=None, ubd=None,
+              perm=None, iv_series=None, div=None, ubd=None, perm_regime=None,
               history_file=HISTORY_FILE, today=None):
     """汇总全站各监控模块的操作指令与持久化历史记录。"""
     items = []
@@ -626,6 +739,7 @@ def build_ops(results=None, threshold=10.0, mgr=None, rf=None,
         (_eval_permanent, (perm, iv_series)),
         (_eval_dividend, (div,)),
         (_eval_usd_bond, (ubd,)),
+        (_eval_perm_regime, (perm_regime,)),
     ):
         sub_items, sub_hist = fn(*args)
         items.extend(sub_items)
