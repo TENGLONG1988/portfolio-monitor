@@ -501,6 +501,12 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
         import usd_bond_duration_core as ubd
         return ubd.compute()
 
+    def _load_pr():
+        import perm_regime_core as pr
+        if cached_only or not include_slow:
+            return pr._CACHE.peek()
+        return pr.compute()
+
     if cached_only:
         res = {
             "rf": roll_futures_core._CACHE.peek(),
@@ -508,6 +514,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
             "iv": iv_momentum_core._CACHE.peek() if hasattr(iv_momentum_core, "_CACHE") else None,
             "div": _safe_call(_load_div),
             "ubd": _safe_call(_load_ubd),
+            "pr": _safe_call(_load_pr),
         }
     else:
         tasks = {
@@ -517,6 +524,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
                    else iv_momentum_core.compute),
             "div": _load_div,
             "ubd": _load_ubd,
+            "pr": _load_pr,
         }
         res = {}
         with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
@@ -526,7 +534,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
     return ops_center.build_ops(
         results=results, threshold=THRESHOLD, mgr=mgr,
         rf=res["rf"], perm=res["perm"], iv_series=res["iv"],
-        div=res["div"], ubd=res["ubd"],
+        div=res["div"], ubd=res["ubd"], perm_regime=res["pr"],
     )
 
 
