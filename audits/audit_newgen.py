@@ -38,15 +38,22 @@ def _independent_replay(codes, weights, dates, band):
     """独立复算：不调用 newgen_core 的 replay，逐日按份额恒定口径回放。"""
     sh = [w / NAVS[c][dates[0]] for w, c in zip(weights, codes)]
     raw, events = [], []
+    pending = False
     for d in dates:
         mkt = [s * NAVS[c][d] for s, c in zip(sh, codes)]
         v = sum(mkt)
+        if pending:
+            traded = sum(abs(w * v - m) for w, m in zip(weights, mkt))
+            v = max(1e-9, v - traded * ng.REBAL_COST_RATE)
+            sh = [w * v / NAVS[c][d] for w, c in zip(weights, codes)]
+            mkt = [s * NAVS[c][d] for s, c in zip(sh, codes)]
+            pending = False
         raw.append(v)
         cw = [m / v for m in mkt]
         dev = sum(abs(t * 100 - a * 100) for t, a in zip(weights, cw)) / 2.0
         if dev > band:
             events.append((d, round(dev, 2)))
-            sh = [w * v / NAVS[c][d] for w, c in zip(weights, codes)]
+            pending = True
     vals = [v / raw[0] * 100 for v in raw]
     return vals, events
 
@@ -60,7 +67,7 @@ def _independent_stats(vals, start, end, rf):
     days = (datetime.date(*map(int, end.split("-"))) - datetime.date(*map(int, start.split("-")))).days
     ann = ((vals[-1] / vals[0]) ** (365.0 / days) - 1) * 100 if days > 0 else 0
     rets = [vals[i] / vals[i - 1] - 1 for i in range(1, len(vals))]
-    sd = statistics.pstdev(rets) if len(rets) > 1 else 0
+    sd = statistics.stdev(rets) if len(rets) > 1 else 0
     shp = (statistics.mean(rets) * 252 - rf) / (sd * 252 ** 0.5) if sd > 0 else 0
     return {"ret": (vals[-1] / vals[0] - 1) * 100, "ann": ann, "mdd": mdd, "sharpe": shp}
 

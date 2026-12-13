@@ -166,14 +166,23 @@ def _compute_uncached():
         near, far, _, qmap = fe.gap_signals(fut, spot, meta, full[code], WINDOW)
         sim = fe.simulate_roll(fut, meta, dates, near, far, qmap,
                                mult=spec["mult"], hi=HI, fee_rate=FEE_RATE,
-                               mode="spread_timing")
+                               mode="spread_timing",
+                               slippage_pts=fe.SLIPPAGE_PTS,
+                               roll_lead_days=fe.ROLL_LEAD_DAYS,
+                               initial_cash=CASH,
+                               maint_margin_rate=MARGIN_RATE)
         daily = sim["daily_pnl"]
         fees = sim["cum_fee"]
         acct = [CASH + daily[i] - fees[i] for i in range(len(dates))]
         vals = [a / CASH * 100.0 for a in acct]
         st = futures_stats(vals, dates, rf=RF, base=100.0)
-        if st.get("ever_negative"):
-            blowups.append({"code": code, "date": st["min_date"], "min_val": st["min_val"]})
+        liq = bool(sim.get("liquidated"))
+        liq_d = sim.get("liquidated_date")
+        if liq:
+            st["calmar"] = None
+        if st.get("ever_negative") or liq:
+            blowups.append({"code": code, "date": liq_d or st["min_date"],
+                            "min_val": st["min_val"], "liquidated": liq})
         c0 = sim["holdings"].get(dates[0])
         px0 = fut.get(c0, {}).get(dates[0]) if c0 else None
         notional0 = (px0 * spec["mult"]) if px0 else 0.0
@@ -203,7 +212,7 @@ def _compute_uncached():
             },
             "ret": st["ret"], "ann": st["ann"], "mdd": st["mdd"],
             "vol": st["vol"], "sharpe": st["sharpe"], "calmar": st["calmar"],
-            "ever_negative": st["ever_negative"],
+            "ever_negative": st["ever_negative"], "liquidated": liq, "liquidated_date": liq_d,
             "min_val": st["min_val"], "min_date": st["min_date"],
             "notional0": notional0, "lev0": lev0,
             "n_rolls": len(sim["rolls"]),
@@ -267,7 +276,10 @@ def _metric_cards(series):
             '<em data-k="{k}" data-m="{m}"{cls}>{v}</em></div>'.format(
                 label=label, k=k, m=m, cls=(' class="' + cls + '"') if cls else '', v=v)
             for m, label, v, cls in rows)
-        if L.get("ever_negative"):
+        if L.get("liquidated"):
+            badge = '<span class="rf-badge is-blow" title="{} 触发 12% 保证金强平，净值最低 {:.1f}">已强平</span>'.format(
+                L.get("liquidated_date") or L["min_date"], L["min_val"])
+        elif L.get("ever_negative"):
             badge = '<span class="rf-badge is-blow" title="{} 净值最低 {:.1f}">曾穿仓</span>'.format(
                 L["min_date"], L["min_val"])
         else:
@@ -416,21 +428,21 @@ def render_block(series):
         b_txt = "、".join("{} 于 {} 最低跌至 {:.1f}".format(
             b["code"], b["date"], b["min_val"]) for b in blowups)
         blowup_line = (
-            "历史窗口内 {} 曾出现账户权益转负（理论穿仓），说明该固定现金口径在极端行情下会击穿初始本金；"
-            "回测未做强平/追保模拟，不可直接用于实盘。"
+            "历史窗口内 {} 曾触发 12% 维持保证金强平或权益转负，账户强平后冻结权益不再复活；"
+            "实盘需按至少 100% 名义价值配足备用金（≤1×杠杆），切勿按固定低保证金裸滚。"
         ).format(b_txt)
     else:
         blowup_line = "历史窗口内四品种账户权益未转负，但极端行情仍可能击穿保证金；回测未做强平/追保模拟，不可直接用于实盘。"
 
     note = ("共同窗口 {start} → {end}（{pts} 个交易日，受 IM 2022-07-22 上市限制，各品种信号用自身全历史预热）· "
             "每品种 1 手真实月合约，初始现金 ¥{cash:,.0f}，单边手续费万 {fee:.2f}（IC/IM 乘数 200、IF/IH 300）· "
-            "500 日点差分位择时（阈值 {hi:.2f}），仅到期日收盘平旧开新，无未来函数 · "
+            "500 日点差分位择时（阈值 {hi:.2f}），交割日前 1 日提前换月（取前日点差信号，无同日收盘前视），计每腿 1.0 点滑点与 12% 维持保证金强平 · "
             "年化按日历天 CAGR；波动率与夏普按固定初始现金日盈亏率（无风险利率 {rf:.0f}%）计。").format(
                 start=dates[0], end=dates[-1], pts=len(dates), cash=series["cash"],
                 hi=series["hi"], fee=series["fee_rate"] * 10000, rf=series["rf"])
     risk = ("<b>高杠杆与穿仓警示</b>"
             "<div>四品种均按 ¥{cash:,.0f} 现金滚 1 手，实际杠杆不同。{blowup}</div>"
-            "<div class=\"warn\">逐日盯市口径，未计滑点与冲击成本，极端回撤远大于现货，请谨慎评估风险。</div>").format(
+            "<div class=\"warn\">已计每腿 1.0 点滑点与 12% 维持保证金强平，但未模拟盘中瞬时穿仓与大资金冲击，极端回撤远大于现货。</div>").format(
                 cash=series["cash"], blowup=blowup_line)
     chart = (
         '<div class="rf-chart" id="rfChart">'
