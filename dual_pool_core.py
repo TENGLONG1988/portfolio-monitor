@@ -84,10 +84,11 @@ def _build_dual_stress_dates(iv_series, dates):
     return out
 
 
-def _sell_perm_waterfall(shares, nav_today, amount_needed):
+def _sell_perm_waterfall(shares, nav_today, amount_needed, perm_weights=None):
     """按「超配腿优先 → 低波兜底瀑布」卖出永久组合 ETF，返回实际净到手现金与卖出明细。"""
     if amount_needed <= 1e-6:
         return 0.0, 0.0
+    w_map = perm_weights if perm_weights is not None else PERM_WEIGHTS
     mkt = {c: shares[c] * nav_today[c] for c in PERM_CODES}
     total_p = sum(mkt.values())
     if total_p <= 1e-6:
@@ -101,7 +102,7 @@ def _sell_perm_waterfall(shares, nav_today, amount_needed):
     # 第一顺位：按超配幅度（实际占比 - 目标占比）从高到低只卖超配部分
     overweights = []
     for c in PERM_CODES:
-        excess = mkt[c] - total_p * PERM_WEIGHTS[c]
+        excess = mkt[c] - total_p * w_map.get(c, 0.0)
         if excess > 1e-6:
             overweights.append((excess, c))
     overweights.sort(reverse=True)
@@ -133,17 +134,18 @@ def _sell_perm_waterfall(shares, nav_today, amount_needed):
     return net_cash, fee
 
 
-def _buy_perm_underweight(shares, nav_today, cash_in):
+def _buy_perm_underweight(shares, nav_today, cash_in, perm_weights=None):
     """期货回血资金定向买入永久组合当前低配最严重的腿（免费现金流再平衡）。"""
     if cash_in <= 1e-6:
         return 0.0
+    w_map = perm_weights if perm_weights is not None else PERM_WEIGHTS
     fee = cash_in * ETF_FRICTION
     net_buy = cash_in - fee
     mkt = {c: shares[c] * nav_today[c] for c in PERM_CODES}
     new_total = sum(mkt.values()) + net_buy
     deficits = []
     for c in PERM_CODES:
-        shortfall = new_total * PERM_WEIGHTS[c] - mkt[c]
+        shortfall = new_total * w_map.get(c, 0.0) - mkt[c]
         if shortfall > 1e-6:
             deficits.append((shortfall, c))
     deficits.sort(reverse=True)
@@ -156,13 +158,14 @@ def _buy_perm_underweight(shares, nav_today, cash_in):
         rem -= alloc
     if rem > 1e-6:
         for c in PERM_CODES:
-            shares[c] += (rem * PERM_WEIGHTS[c]) / nav_today[c]
+            shares[c] += (rem * w_map.get(c, 0.0)) / nav_today[c]
     return fee
 
 
 def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_map, q_map,
                        dual_stress_dates=None, capital_ratio=1.0,
-                       use_bridge=True, dynamic_target=True, use_iv_linkage=True):
+                       use_bridge=True, dynamic_target=True, use_iv_linkage=True,
+                       perm_weights=None, broker_margin=None):
     """单品种 1 手双池 Return Stacking 历史回测（严格 T+1 ETF 交收 + 零未来函数）。
 
     参数：
@@ -174,6 +177,8 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
     spec = fe.SPECS[code]
     mult = spec["mult"]
     dual_stress_dates = dual_stress_dates or set()
+    w_map = perm_weights if perm_weights is not None else PERM_WEIGHTS
+    b_margin = BROKER_MARGIN if broker_margin is None else float(broker_margin)
     lead_td = datetime.timedelta(days=fe.ROLL_LEAD_DAYS)
 
     # 1. 首日建仓与三池初始化
@@ -198,7 +203,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
     bridge_cash = notional0 * bridge_ratio
     perm_init_cash = w_total0 - fut_cash - bridge_cash
     nav0 = {c: perm_navs[c][d0] for c in PERM_CODES}
-    perm_shares = {c: (perm_init_cash * PERM_WEIGHTS[c]) / nav0[c] for c in PERM_CODES}
+    perm_shares = {c: (perm_init_cash * w_map.get(c, 0.0)) / nav0[c] for c in PERM_CODES}
 
     # 首日期货建仓手续费 + 1 腿滑点
     fut_fee_total = px0 * mult * fe.FEE_RATE + fe.SLIPPAGE_PTS * mult
@@ -257,7 +262,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                 fut_cash += mtm
                 prev_close = px_pos
                 notional_t = px_pos * mult
-                req_broker = notional_t * BROKER_MARGIN
+                req_broker = notional_t * b_margin
                 req_exch = notional_t * EXCHANGE_MARGIN
 
                 # 检查 Rule 5 贴水率（仅统计，用于评估是否值得切现货）
@@ -274,10 +279,10 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                 l1_thresh = L1_RISK_STRESS if in_dual_stress else base_l1
 
                 # 计算动态目标水位（严格用 <= t-1 的 fut_rets_hist，且强约束目标风险度 <= L1 - 12pp，杜绝自激振荡）
-                min_hyst_floor = BROKER_MARGIN / max(0.30, l1_thresh - 0.12)
+                min_hyst_floor = b_margin / max(0.30, l1_thresh - 0.12)
                 if dynamic_target and len(fut_rets_hist) >= 20:
                     sigma_d = statistics.stdev(fut_rets_hist[-20:])
-                    raw_tgt = BROKER_MARGIN + VOL_K * sigma_d * math.sqrt(2.0)
+                    raw_tgt = b_margin + VOL_K * sigma_d * math.sqrt(2.0)
                     tgt_ratio = min(TARGET_CAP, max(TARGET_FLOOR, min_hyst_floor, raw_tgt))
                 else:
                     tgt_ratio = max(0.35, min_hyst_floor)
@@ -305,7 +310,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                 if comb_risk >= comb_l1:
                     etf_sell_target = max(0.0, comb_target - comb_cash)
                     if etf_sell_target > 1e-2:
-                        got_net, fee_e = _sell_perm_waterfall(perm_shares, nav_t, etf_sell_target)
+                        got_net, fee_e = _sell_perm_waterfall(perm_shares, nav_t, etf_sell_target, perm_weights=w_map)
                         etf_fee_total += fee_e
                         pending_etf_cash += got_net
                         if got_net > 0:
@@ -334,7 +339,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                             bridge_cash += fill_b
                             to_perm = surplus - fill_b
                             if to_perm > 1e-2:
-                                etf_fee_total += _buy_perm_underweight(perm_shares, nav_t, to_perm)
+                                etf_fee_total += _buy_perm_underweight(perm_shares, nav_t, to_perm, perm_weights=w_map)
                                 recycles += 1
                                 last_recycle_idx = i
 

@@ -19,6 +19,7 @@ SCRIPTS = [
     "audit_ops_center.py",
     "audit_dual_pool.py",
     "audit_regime_switch.py",
+    "audit_perm_regime.py",
 ]
 
 failed = []

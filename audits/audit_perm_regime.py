@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""永久低谷两档策略（perm_regime_core v2）离线第一性原理单元测试闸门。"""
+import datetime
+import os
+import sys
+
+PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJ not in sys.path:
+    sys.path.insert(0, PROJ)
+
+import dual_pool_core as dpc
+import ops_center
+import perm_regime_core as prc
+import server
+
+
+def _make_dates(n, start=datetime.date(2020, 1, 2)):
+    return [(start + datetime.timedelta(days=i)).isoformat() for i in range(n)]
+
+
+def test_two_stage_symmetric_5d_and_priority():
+    """验证完整三态流转（防守→左侧1×→连续5日站上MA60升2×→连续5日破MA60降1×→过65%破MA60 1日最高优先级退回防守）及严格T+1与0.20%摩擦。"""
+    # 构造精确可控的现货路径（ma_win=5, pct_win=30, min_warmup=15, ma_confirm_days=5）
+    # 0..19: 100..119 (warmup)
+    # 20: 70 (触发左侧 1.0x -> 21日T+1执行)
+    # 21..25: 连续拉升 > MA5 -> 连续5日 > MA5 触发升 2.0x
+    # 26..33: 持续走低 < MA5 (未达 65% 分位!) -> 连续5日 < MA5 触发降回 1.0x
+    # 34..42: 强势反弹突破 65% 分位并连续 > MA5 -> 升回 2.0x 且 armed_exit=True
+    # 43: 单日跌破 MA5 -> 最高优先级（1日即触发！）直接退回 PERMANENT，而不是等5日降回 1.0x
+    spots = (
+        [100.0 + i for i in range(20)]                                # 0..19 (max=119)
+        + [70.0]                                                      # 20: <=25% -> 21 T+1进入IC_1X
+        + [70.0, 72.0, 76.0, 82.0, 88.0, 92.0, 95.0, 98.0, 100.0]     # 21..29: MA5回落后连续>=5日 > MA5 (pct<65%) -> 升IC_HIGH
+        + [90.0, 86.0, 83.0, 80.0, 77.0, 74.0, 71.0]                  # 30..36: 连续>=5日 < MA5 (未armed) -> 降回IC_1X
+        + [80.0, 90.0, 102.0, 115.0, 125.0, 130.0, 135.0, 138.0]      # 37..44: 连续>=5日 > MA5 且 >=65% (armed=True) -> 升IC_HIGH
+        + [105.0, 105.0, 105.0, 105.0]                                # 45: 单日 < MA5 且 armed=True -> 46 T+1直接退回PERMANENT!
+    )
+    n = len(spots)
+    dates = _make_dates(n)
+    spot_map = dict(zip(dates, spots))
+    perm_map = {d: 100.0 for d in dates}
+    disc_map = {d: 10.0 for d in dates}
+
+    sim = prc.simulate_perm_regime_v2(
+        dates, spot_map, perm_map,
+        ic_ann_disc_map=disc_map,
+        lev_stage2=2.0, ma_confirm_days=5, switch_friction=prc.SWITCH_FRICTION,
+        pct_win=30, ma_win=5, basis_med_win=3, min_warmup=15,
+        enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+        exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10,
+    )
+    assert abs(prc.SWITCH_FRICTION - 0.0020) < 1e-12
+    evs = sim["events"]
+    transitions = [(e["from"], e["to"]) for e in evs]
+    assert transitions == [
+        ("PERMANENT", "IC_1X"),
+        ("IC_1X", "IC_HIGH"),
+        ("IC_HIGH", "IC_1X"),
+        ("IC_1X", "IC_HIGH"),
+        ("IC_HIGH", "PERMANENT"),
+    ], f"unexpected transitions: {transitions} ({evs})"
+
+    # 验证 T+1 执行日 21 赚旧态(0%)，收盘扣 0.20% 摩擦
+    assert evs[0]["signal_date"] == dates[20] and evs[0]["exec_date"] == dates[21]
+    assert abs(sim["rot_nav"][21] - 99.8) < 1e-9, f"T+1 enter friction wrong: {sim['rot_nav'][21]}"
+
+    # 验证最高优先级退出：45日单日破 MA5 即于 46日直接从 IC_HIGH 退回 PERMANENT（绝非先降 IC_1X）
+    assert evs[-1]["signal_date"] == dates[45] and evs[-1]["exec_date"] == dates[46]
+    assert evs[-1]["from"] == "IC_HIGH" and evs[-1]["to"] == "PERMANENT"
+    print("  [PASS] UNIT-PERM-REGIME-TWO-STAGE-5D-AND-PRIORITY")
+
+
+def test_zero_lookahead_with_ext_spot():
+    """验证含 2014 扩展现货历史时严格零未来函数：篡改 t 日之后的现货与贴水，<= t 日状态与净值逐位一致。"""
+    ext_dates = _make_dates(40, start=datetime.date(2019, 11, 1))
+    dates = _make_dates(60, start=datetime.date(2020, 1, 2))
+    ext_spot = {d: 110.0 + (i % 10) for i, d in enumerate(ext_dates)}
+
+    spots_a = [100.0 + (i % 15) for i in range(20)] + [70.0] * 10 + [120.0] * 30
+    spots_b = spots_a[:35] + [9999.0, 1.0, 8888.0, 2.0] + [50.0] * 21
+    perm_map = {d: 100.0 * (1.0008 ** i) for i, d in enumerate(dates)}
+    disc_a = {d: 10.0 for d in dates}
+    disc_b = {d: (10.0 if i < 35 else -50.0) for i, d in enumerate(dates)}
+
+    kw = dict(ext_spot_map=ext_spot, lev_stage2=2.0, ma_confirm_days=5,
+              pct_win=50, ma_win=5, basis_med_win=3, min_warmup=15,
+              enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+              exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10)
+    sa = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots_a)), perm_map, ic_ann_disc_map=disc_a, **kw)
+    sb = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots_b)), perm_map, ic_ann_disc_map=disc_b, **kw)
+    for idx in range(35):
+        assert sa["regime_path"][idx] == sb["regime_path"][idx], f"regime lookahead at {idx}"
+        assert abs(sa["rot_nav"][idx] - sb["rot_nav"][idx]) < 1e-12, f"nav lookahead at {idx}"
+    print("  [PASS] UNIT-PERM-REGIME-ZERO-LOOKAHEAD")
+
+
+def test_offense_weights_and_thread_safety():
+    """验证去短债 3 资产进攻权重之和为 1、511010=0，且不污染 dual_pool_core 全局 PERM_WEIGHTS。"""
+    w = prc.OFFENSE_PERM_WEIGHTS
+    assert abs(sum(w.values()) - 1.0) < 1e-12
+    assert w["511010"] == 0.0
+    assert dpc.PERM_WEIGHTS["511010"] > 0.0, "global dual_pool_core.PERM_WEIGHTS must stay untouched"
+    # 验证 _sell_perm_waterfall 传入自定义 perm_weights 时不改全局变量
+    orig_global = dict(dpc.PERM_WEIGHTS)
+    shares = {c: 100.0 for c in dpc.PERM_CODES}
+    nav = {c: 1.0 for c in dpc.PERM_CODES}
+    net, fee = dpc._sell_perm_waterfall(shares, nav, 50.0, perm_weights=w)
+    assert net > 0 and dpc.PERM_WEIGHTS == orig_global
+    print("  [PASS] UNIT-PERM-REGIME-3ASSET-THREAD-SAFE")
+
+
+def test_no_dividend_dependency():
+    """验证 perm_regime_core 不依赖 dividend_core，可独立冷启动。"""
+    src_path = os.path.join(PROJ, "perm_regime_core.py")
+    with open(src_path, "r", encoding="utf-8") as f:
+        code = f.read()
+    assert "import dividend_core" not in code, "perm_regime_core must not import dividend_core"
+    print("  [PASS] UNIT-PERM-REGIME-NO-DIVIDEND-DEP")
+
+
+def test_ops_center_monitoring_and_render():
+    """验证 ops_center 监控 2.0x 实盘（action/watch/ok）及网页渲染同时包含 2.0x 与 2.5x。"""
+    assert "/perm-regime" in server._PAGE_NAMES and server._PAGE_NAMES["/perm-regime"] == "永久低谷"
+    assert "/perm-regime" in server._PAGE_SLUGS and 'data-page="/perm-regime"' in server._NAV_CSS
+
+    # 1) ops_center action 状态（明日 T+1 升至 2.0x）
+    pr_act = {
+        "events": [],
+        "latest": {
+            "date": "2026-12-11", "active_stage": "IC_1X", "pending_to": "IC_HIGH",
+            "pending_reason": "右侧趋势确认（连续 5 日收盘 > MA60，升至 2.0×）",
+            "spot": 6500.0, "ma60": 6300.0, "pct_5y": 24.0, "basis_med3": 9.5,
+            "one_lot_wan": 130.0, "min_capital_wan": 150.0, "above_ma_streak": 5,
+            "below_ma_streak": 0, "ma_confirm_days": 5, "armed_exit": False, "cooldown_left": 0,
+        },
+    }
+    items_act, _ = ops_center._eval_perm_regime(pr_act)
+    assert len(items_act) == 1 and items_act[0]["level"] == "action"
+    assert "2.0×" in items_act[0]["title"] and "floor(" in items_act[0]["detail"]
+
+    # 2) ops_center watch 状态（连续 3/5 日站上 MA60 临近升档）
+    pr_watch = {"events": [], "latest": dict(pr_act["latest"], pending_to=None, above_ma_streak=3)}
+    items_w, _ = ops_center._eval_perm_regime(pr_watch)
+    assert len(items_w) == 1 and items_w[0]["level"] == "watch"
+
+    # 3) ops_center ok 状态（常态防守）
+    pr_ok = {"events": [], "latest": dict(pr_act["latest"], active_stage="PERMANENT", pending_to=None, pct_5y=67.4)}
+    items_ok, _ = ops_center._eval_perm_regime(pr_ok)
+    assert len(items_ok) == 1 and items_ok[0]["level"] == "ok"
+
+    # 4) 网页渲染验证同时含 2.0x 实盘与 2.5x 理论上限对比
+    dates = _make_dates(45)
+    spots = [100.0 + i for i in range(20)] + [70.0] * 10 + [130.0] * 10 + [100.0] * 5
+    perm_map = {d: 100.0 + i * 0.1 for i, d in enumerate(dates)}
+    kw = dict(ic_ann_disc_map={d: 10.0 for d in dates}, pct_win=30, ma_win=5, basis_med_win=3,
+              min_warmup=15, enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+              exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10, ma_confirm_days=5)
+    sim2 = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots)), perm_map, lev_stage2=2.0, **kw)
+    sim25 = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots)), perm_map, lev_stage2=2.5, **kw)
+    sim2["ready"] = True
+    sim2["ref25_nav"] = sim25["rot_nav"]
+    sim2["ref25_stats"] = sim25["rot_stats"]
+    sim2["ref25_cycles"] = sim25["cycles"]
+    sim2["ref25_risk_meta"] = sim25["risk_meta"]
+    sim2["spot_nav"] = [spots[i] / spots[0] * 100.0 for i in range(len(dates))]
+    sim2["spot_stats"] = prc.nav_stats(sim2["spot_nav"], dates, rf=prc.RF)
+    html = prc.render_block(sim2)
+    assert "两档 2.0×（实盘执行主策略）" in html and "两档 2.5×（上限对比·禁实盘）" in html
+    assert "现实放行门" in html and "floor(" in html and "股息率D8" not in html
+    print("  [PASS] UNIT-PERM-REGIME-OPS-AND-RENDER")
+
+
+if __name__ == "__main__":
+    print("=== 永久低谷两档策略（v2：2.0× 实盘 / 2.5× 对比）第一性原理单元测试 ===")
+    test_two_stage_symmetric_5d_and_priority()
+    test_zero_lookahead_with_ext_spot()
+    test_offense_weights_and_thread_safety()
+    test_no_dividend_dependency()
+    test_ops_center_monitoring_and_render()
+    print("=== 闸门结论 === PASS")

@@ -392,6 +392,7 @@ PAGES = (
     ("/dual", "滚期指"),
     ("/dividend", "股息率策略"),
     ("/regime", "低谷轮动"),
+    ("/perm-regime", "永久低谷"),
 )
 _PAGE_NAMES = {p: n for p, n in PAGES}
 
@@ -431,6 +432,7 @@ _NAV_CSS = """
 <a href="/dual" data-page="/dual">滚期指</a>
 <a href="/dividend" data-page="/dividend">股息率策略</a>
 <a href="/regime" data-page="/regime">低谷轮动</a>
+<a href="/perm-regime" data-page="/perm-regime">永久低谷</a>
 </nav>
 <style>
 .pnav{display:inline-flex;align-items:stretch;gap:2px;flex-wrap:nowrap;align-self:stretch}
@@ -499,6 +501,12 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
         import usd_bond_duration_core as ubd
         return ubd.compute()
 
+    def _load_pr():
+        import perm_regime_core as pr
+        if cached_only or not include_slow:
+            return pr._CACHE.peek()
+        return pr.compute()
+
     if cached_only:
         res = {
             "rf": roll_futures_core._CACHE.peek(),
@@ -506,6 +514,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
             "iv": iv_momentum_core._CACHE.peek() if hasattr(iv_momentum_core, "_CACHE") else None,
             "div": _safe_call(_load_div),
             "ubd": _safe_call(_load_ubd),
+            "pr": _safe_call(_load_pr),
         }
     else:
         tasks = {
@@ -515,6 +524,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
                    else iv_momentum_core.compute),
             "div": _load_div,
             "ubd": _load_ubd,
+            "pr": _load_pr,
         }
         res = {}
         with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
@@ -524,7 +534,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
     return ops_center.build_ops(
         results=results, threshold=THRESHOLD, mgr=mgr,
         rf=res["rf"], perm=res["perm"], iv_series=res["iv"],
-        div=res["div"], ubd=res["ubd"],
+        div=res["div"], ubd=res["ubd"], perm_regime=res["pr"],
     )
 
 
@@ -579,6 +589,7 @@ _PAGE_SLUGS = {
     "/dual": "dual",
     "/dividend": "dividend",
     "/regime": "regime",
+    "/perm-regime": "perm-regime",
 }
 
 
@@ -725,6 +736,16 @@ def _render_page_bytes(path, fast_boot=False, include_slow=True):
             raise RuntimeError("低谷轮动策略板块渲染失败")
         html = _shell("低谷轮动策略数据截至 " + d["end"], block,
                       rs.RS_CSS, active=path)
+    elif path == "/perm-regime":
+        import perm_regime_core as pr
+        d = pr.compute()
+        if not d:
+            raise RuntimeError("永久低谷轮动策略数据不可用")
+        block = pr.render_block(d)
+        if not block:
+            raise RuntimeError("永久低谷轮动策略板块渲染失败")
+        html = _shell("永久低谷轮动策略数据截至 " + d["end"], block,
+                      pr.PR_CSS, active=path)
     else:
         raise RuntimeError("未知页面: " + path)
     raw = html.encode("utf-8")
@@ -915,7 +936,8 @@ def _warmup_all():
         # 2. 低并发（max_workers=2）错峰预热 4 个快页，避免 5 线程并发抢 GIL
         with ThreadPoolExecutor(max_workers=2) as ex:
             list(ex.map(lambda p: warm_one(p, include_slow=True), sub_pages))
-        # 3. 4 个快页入缓存后快速回刷一次首页操作指令（全命中内存，毫秒级）
+        # 3. 4 个快页入缓存后预热不依赖股息率的 /perm-regime，并快速回刷一次首页操作指令
+        warm_one("/perm-regime", include_slow=True)
         warm_one("/", include_slow=False)
         # 4. 最后单线程隔离预热最耗 CPU 的 /dividend，完成后再合入首页
         if warm_one("/dividend", include_slow=True):
