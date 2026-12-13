@@ -5,8 +5,8 @@
 覆盖模块：
 1. 组合偏离监控（/）：偏离率 >= 阈值时输出超配卖出 / 低配买入明细。
 2. 基金经理监控（/）：主动基金经理变更提醒（保留「已知晓 / 关闭报警」闭环）。
-3. 滚 IC / 滚期指（/dual）：依据 500 日点差分位（阈值 60%）与到期日规则，
-   明确当日是否需要换月、平旧开新具体合约及分位依据。
+3. 滚 IC / 滚期指（/dual）：依据期限结构斜率（季月年化贴水 >= 下月年化贴水）与提前 3 自然日换月规则，
+   明确当日是否进入换月窗口、平旧开新具体合约及年化贴水依据。
 4. 永久投资组合（/permanent）：原生 ±40% / 10pp / 8pp 偏离检测 + IV 动量双因子
    日频触发 / 次日执行指令。
 5. 股息率策略 D8（/dividend）：最新交易日买卖指令、季初 1/Vol120 逆波再平衡及临近止盈观察。
@@ -179,13 +179,15 @@ def _eval_roll_futures(rf):
         }], hist
 
     hi_pct = float(rf.get("hi", 0.60)) * 100.0
+    early_days = int(rf.get("early_days", 3))
+    slope_thresh = float(rf.get("slope_thresh", 0.0))
     as_of = rf.get("end") or ""
 
     # 采集近期换月历史（优先 IC 及其他品种最新换月记录）
     for code in rf.get("order") or ("IC",):
         line = rf["lines"].get(code) or {}
         for ev in (line.get("ev") or [])[-4:]:
-            side_txt = "季月" if ev.get("side") == "far" else "近月"
+            side_txt = "季月" if ev.get("side") == "far" else "下月"
             t = "{} 换月：平 {} 开 {}（{}）".format(code, ev["from"], ev["to"], side_txt)
             det = "旧合约 {:.1f} → 新合约 {:.1f}，价差 {:+.1f} 点（{:+.2f}%）。".format(
                 float(ev.get("old") or 0), float(ev.get("new") or 0),
@@ -211,13 +213,22 @@ def _eval_roll_futures(rf):
     hold = ic_lt.get("holding") or "—"
     exp = ic_lt.get("expiry") or "—"
     dl = ic_lt.get("days_left")
+    near_ann = ic_lt.get("near_ann")
+    far_ann = ic_lt.get("far_ann")
+    slope = ic_lt.get("slope")
     q = ic_lt.get("q")
     q_pct = (q * 100.0) if q is not None else None
     side = ic_lt.get("target_side")
-    side_txt = "季月" if side == "far" else "近月"
+    side_txt = "季月" if side == "far" else "下月"
     tgt = ic_lt.get("target") or "—"
     rolled = ic_lt.get("rolled_today")
-    q_txt = "{:.1f}%".format(q_pct) if q_pct is not None else "—"
+
+    if near_ann is not None and far_ann is not None and slope is not None:
+        sig_desc = "季月年化贴水 {:.1f}% vs 下月 {:.1f}%（斜率 {:+.1f}pp，阈值 {:+.1f}%）".format(
+            float(far_ann), float(near_ann), float(slope), slope_thresh)
+    else:
+        q_txt = "{:.1f}%".format(q_pct) if q_pct is not None else "—"
+        sig_desc = "500 日点差分位 {}（阈值 {:.0f}%）".format(q_txt, hi_pct)
 
     other_rolls = []
     for code in rf.get("order") or ():
@@ -227,40 +238,44 @@ def _eval_roll_futures(rf):
         if lt.get("rolled_today"):
             r = lt["rolled_today"]
             other_rolls.append("{} 平 {} 开 {}".format(code, r["from"], r["to"]))
-        elif lt.get("days_left") is not None and lt["days_left"] <= 0:
-            other_rolls.append("{} 持仓 {} 今日到期，切至 {}".format(
-                code, lt.get("holding") or "—", lt.get("target") or "—"))
+        elif lt.get("days_left") is not None and lt["days_left"] <= early_days:
+            other_rolls.append("{} 持仓 {} 进入提前{}天换月窗口，切至 {}".format(
+                code, lt.get("holding") or "—", early_days, lt.get("target") or "—"))
 
     if rolled:
-        r_side = "季月" if rolled.get("side") == "far" else "近月"
+        r_side = "季月" if rolled.get("side") == "far" else "下月"
         title = "滚 IC 今日换月：收盘平 {}、同步开 {}（{}）".format(
             rolled["from"], rolled["to"], r_side)
-        detail = ("500日点差分位 {}（阈值 {:.0f}%），按规则选{}合约；"
-                  "旧价 {:.1f} / 新价 {:.1f}，价差 {:+.1f} 点。").format(
-                      q_txt, hi_pct, r_side,
-                      float(rolled.get("old") or 0), float(rolled.get("new") or 0),
-                      float(rolled.get("spread") or 0))
+        if rolled.get("far_ann") is not None and rolled.get("near_ann") is not None:
+            r_sig = "季月年化 {:.1f}% vs 下月 {:.1f}%（斜率 {:+.1f}pp）".format(
+                float(rolled["far_ann"]), float(rolled["near_ann"]), float(rolled.get("slope") or 0))
+        else:
+            r_sig = sig_desc
+        detail = ("{}，按规则选{}合约；旧价 {:.1f} / 新价 {:.1f}，价差 {:+.1f} 点。").format(
+            r_sig, r_side,
+            float(rolled.get("old") or 0), float(rolled.get("new") or 0),
+            float(rolled.get("spread") or 0))
         level = "action"
-    elif dl is not None and dl <= 0:
-        title = "滚 IC 今日到期换月：收盘平 {}、开 {}（{}）".format(hold, tgt, side_txt)
-        detail = "持仓 {} 已达交割日（{}），当前 500 日点差分位 {}（阈值 {:.0f}%），收盘同步切至{} {}。".format(
-            hold, exp, q_txt, hi_pct, side_txt, tgt)
+    elif dl is not None and dl <= early_days:
+        title = "滚 IC 今日换月窗口：收盘平 {}、开 {}（{}）".format(hold, tgt, side_txt)
+        detail = "持仓 {} 距交割日（{}）仅剩 {} 天（≤ 提前 {} 天窗口），{}，收盘同步切至{} {}。".format(
+            hold, exp, dl, early_days, sig_desc, side_txt, tgt)
         level = "action"
         hist.append({
             "id": "{}|roll|IC|{}->{}".format(d, hold, tgt),
             "date": d, "cat": "futures", "module": "滚期指", "link": "/dual",
             "level": "action", "title": title, "detail": detail,
         })
-    elif dl is not None and dl <= 5:
+    elif dl is not None and dl <= early_days + 3:
         title = "滚 IC 临近换月（{} 距到期 {} 天），今日无需操作".format(hold, dl)
-        detail = "到期日 {}；若按当前点差分位 {}（阈值 {:.0f}%），到期日收盘将平 {} 开 {}（{}）。".format(
-            exp, q_txt, hi_pct, hold, tgt, side_txt)
+        detail = "到期日 {}（提前 {} 天换月）；当前 {}，暂指向 {} {}。".format(
+            exp, early_days, sig_desc, side_txt, tgt)
         level = "watch"
     else:
         dl_txt = "{} 天".format(dl) if dl is not None else "—"
         title = "滚 IC 今日无需操作（当前持有 {}）".format(hold)
-        detail = "到期日 {}（剩 {}）；500 日点差分位 {}（>= {:.0f}% 切季月，否则切近月；当前指向 {} {}）。".format(
-            exp, dl_txt, q_txt, hi_pct, side_txt, tgt)
+        detail = "到期日 {}（剩 {}，提前 {} 天换月）；当前 {}，指向 {} {}。".format(
+            exp, dl_txt, early_days, sig_desc, side_txt, tgt)
         level = "ok"
 
     if other_rolls:

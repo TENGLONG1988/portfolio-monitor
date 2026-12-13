@@ -39,8 +39,10 @@ SPECS = {
 ORDER = ("IC", "IF", "IH", "IM")
 
 FEE_RATE = 0.000024     # 万 0.24 单边
-WINDOW = 500            # 滚动分位窗口（交易日）
-HI = 0.60               # 点差分位阈值
+WINDOW = 500            # 滚动分位窗口（交易日，兼容旧模式）
+HI = 0.60               # 点差分位阈值（兼容旧模式）
+EARLY_DAYS = 3          # 提前换月自然日（交割周二~周四收盘，避开交割周五结算/流动性风险）
+SLOPE_THRESH = 0.0      # 期限结构斜率阈值%：季月年化贴水 - 下月年化贴水 >= 0 选季月
 QUARTER_LO, QUARTER_HI = 60, 130
 MAX_TERM_DAYS = 200
 FORWARD_MONTHS = 7      # 向前覆盖 7 个月，保证当月/下月/当季/隔季全在缓存内
@@ -280,21 +282,43 @@ def gap_signals(fut, spot, meta, dates, win=WINDOW,
     return near_map, far_map, gap_map, q_map
 
 
-def simulate_roll(fut, meta, dates, near_map, far_map, q_map, mult,
-                  hi=HI, fee_rate=FEE_RATE, mode="spread_timing"):
+def pick_term_slope(fut, spot, meta, d, dd, cur_code=None,
+                    slope_thresh=SLOPE_THRESH,
+                    quarter_lo=QUARTER_LO, quarter_hi=QUARTER_HI):
+    """期限结构斜率二选一（零历史窗口、零未来函数）：
+    在排除当前持仓 cur_code 后的可开仓候选中，对比下月合约与季月合约（60~130 天年化贴水最高者）：
+    若 季月年化贴水 - 下月年化贴水 >= slope_thresh，则选季月，否则选下月。
+    """
+    c = candidates(fut, spot, meta, d, dd)
+    others = [x for x in c if x["code"] != cur_code] if cur_code else c
+    if not others:
+        return None
+    nn = min(others, key=lambda x: (x["exp"], x["code"]))
+    qs = [x for x in others if quarter_lo <= x["days"] <= quarter_hi]
+    far = max(qs, key=lambda x: (x["ann"], -x["days"], x["code"])) if qs else nn
+    slope = far["ann"] - nn["ann"]
+    is_far = (far["code"] != nn["code"] and slope >= slope_thresh)
+    return {
+        "pick": far["code"] if is_far else nn["code"],
+        "side": "far" if is_far else "near",
+        "near": nn["code"],
+        "far": far["code"],
+        "near_ann": nn["ann"],
+        "far_ann": far["ann"],
+        "slope": slope,
+    }
+
+
+def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mult=200.0,
+                  hi=HI, fee_rate=FEE_RATE, mode="term_slope",
+                  spot=None, early_days=EARLY_DAYS, slope_thresh=SLOPE_THRESH):
     """物理同步换月回测引擎（零未来函数、零换月空窗）。
 
-    执行时序：
-    - 首日 dates[0] 收盘建仓：用当日信号选合约，按当日收盘价开仓，记 1 腿建仓费。
-    - 后续交易日 d：
-      1) 先对持仓 pos 做当日盯市：PnL += (fut[pos][d] - prev_close) × mult；
-      2) 若 dd >= cur_exp（到期日，含节假日顺延至下一交易日），则在当日收盘读取 q_map[d]
-         选新合约 nxt（要求 nxt 在 d 日有真实收盘价）：
-         同日收盘平旧开新，记 2 腿手续费 (old_px + new_px) × mult × fee_rate，
-         并将 prev_close 更新为 new_px，使次日盯市无缝衔接。
-      3) 若因历史数据缺口导致持仓合约在 d 日已无报价（兜底保护），则按 prev_close 平旧、
-         当日收盘开新。
-    返回 dict：{daily_pnl, cum_fee, rolls, holdings_eod}。
+    支持模式：
+    - mode="term_slope"（默认最佳实践）：距到期 <= early_days 个自然日收盘同步换月，
+      直接对比候选下月与季月合约当日年化贴水率，季月年化 - 下月年化 >= slope_thresh 选季月，否则选下月。
+    - mode="spread_timing" / "near"（兼容旧模式）：沿用 near_map/far_map/q_map 到期日换月。
+    返回 dict：{daily_pnl, cum_fee, rolls, holdings}。
     """
     n = len(dates)
     daily_pnl = [0.0] * n
@@ -308,18 +332,30 @@ def simulate_roll(fut, meta, dates, near_map, far_map, q_map, mult,
     cur_exp = None
     prev_close = None
 
-    def _pick(d):
+    roll_lead = early_days if mode == "term_slope" else 0
+
+    def _pick(d, dd, cur_code):
+        if mode == "term_slope":
+            res = pick_term_slope(fut, spot, meta, d, dd, cur_code=cur_code,
+                                  slope_thresh=slope_thresh)
+            if not res:
+                return None, "near", {}
+            return res["pick"], res["side"], {
+                "near_ann": round(res["near_ann"], 2),
+                "far_ann": round(res["far_ann"], 2),
+                "slope": round(res["slope"], 2),
+            }
         if mode == "near":
-            return near_map.get(d), "near"
-        q = q_map.get(d)
+            return (near_map or {}).get(d), "near", {}
+        q = (q_map or {}).get(d)
         is_far = (q is not None and q >= hi)
-        pick = far_map.get(d) if is_far else near_map.get(d)
-        return pick, ("far" if is_far else "near")
+        pick = (far_map or {}).get(d) if is_far else (near_map or {}).get(d)
+        return pick, ("far" if is_far else "near"), {}
 
     for i, d in enumerate(dates):
         dd = datetime.date.fromisoformat(d)
         if pos is None:
-            pick, _ = _pick(d)
+            pick, _, _ = _pick(d, dd, None)
             px = _close_of(fut.get(pick, {}).get(d)) if pick else None
             if pick and px is not None:
                 pos, cur_exp, prev_close = pick, meta[pick], px
@@ -331,34 +367,38 @@ def simulate_roll(fut, meta, dates, near_map, far_map, q_map, mult,
 
         px_pos = _close_of(fut.get(pos, {}).get(d))
         if px_pos is not None:
-            # 1) 当日正常盯市（含到期日当天直至收盘）
+            # 1) 当日正常盯市
             cum += (px_pos - prev_close) * mult
             prev_close = px_pos
-            # 2) 若当日已到交割日（dd >= cur_exp），收盘同步换月
-            if dd >= cur_exp:
-                nxt, side = _pick(d)
+            # 2) 进入换月窗口（距到期 <= roll_lead 自然日），收盘同步平旧开新
+            if (cur_exp - dd).days <= roll_lead:
+                nxt, side, extra = _pick(d, dd, pos)
                 nxt_px = _close_of(fut.get(nxt, {}).get(d)) if nxt else None
                 if nxt and nxt != pos and nxt_px is not None:
                     spread = nxt_px - px_pos
-                    rolls.append({
+                    ev = {
                         "d": d, "from": pos, "to": nxt, "side": side,
                         "old": px_pos, "new": nxt_px, "spread": spread,
                         "spread_pct": (spread / px_pos * 100.0) if px_pos else 0.0,
-                    })
+                    }
+                    ev.update(extra)
+                    rolls.append(ev)
                     fee_total += (px_pos + nxt_px) * mult * fee_rate
                     pos, cur_exp, prev_close = nxt, meta[nxt], nxt_px
         else:
             # 兜底：若持仓合约在 d 日无报价（数据缺口/已退市），切至当日候选
             if dd > cur_exp:
-                nxt, side = _pick(d)
+                nxt, side, extra = _pick(d, dd, pos)
                 nxt_px = _close_of(fut.get(nxt, {}).get(d)) if nxt else None
                 if nxt and nxt != pos and nxt_px is not None:
                     spread = nxt_px - prev_close
-                    rolls.append({
+                    ev = {
                         "d": d, "from": pos, "to": nxt, "side": side,
                         "old": prev_close, "new": nxt_px, "spread": spread,
                         "spread_pct": (spread / prev_close * 100.0) if prev_close else 0.0,
-                    })
+                    }
+                    ev.update(extra)
+                    rolls.append(ev)
                     fee_total += (prev_close + nxt_px) * mult * fee_rate
                     pos, cur_exp, prev_close = nxt, meta[nxt], nxt_px
 

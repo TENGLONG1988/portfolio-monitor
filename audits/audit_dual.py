@@ -4,8 +4,8 @@
 
 验证项（独立复算，不复用被审计回测函数）：
 1. 页面 rfData、四品种互异色、统一图表内核 PMChart、无已移除旧双擎文案；
-2. 独立复算「到期日收盘同步平旧开新」的逐日盯市、手续费、累计收益、CAGR、最大回撤、
-   固定初始现金波动率与夏普、卡玛比率，与页面逐点逐指标核对；
+2. 独立复算「提前 3 自然日收盘同步平旧开新 + 期限结构斜率择时」的逐日盯市、手续费、累计收益、
+   CAGR、最大回撤、固定初始现金波动率与夏普、卡玛比率，与页面逐点逐指标核对；
 3. 无未来函数验证：截断历史至前 600 个交易日，前 600 日的净值/信号必须逐点完全一致；
 4. 活跃/远月季月合约保鲜检查：确认远月（> 30 天）合约已进入缓存；
 5. 动态穿仓风控校验：页面必须如实标注全部权益曾转负的品种与日期；
@@ -70,9 +70,11 @@ def _indep_stats(vals, dates):
 
 
 def _indep_simulate(cache_k, prefix, dates):
-    """完全独立的同步换月复算（不调用 fe.gap_signals / fe.simulate_roll）。"""
+    """完全独立的同步换月复算（不调用 fe.pick_term_slope / fe.simulate_roll）。"""
     fut, spot = cache_k["fut"], cache_k["spot"]
     mult = rfc.SPECS[prefix]["mult"]
+    early_days = rfc.EARLY_DAYS
+    slope_thresh = rfc.SLOPE_THRESH
     pat = re.compile(r"^{}(\d{{2}})(\d{{2}})$".format(prefix))
     meta = {}
     for code in fut:
@@ -83,46 +85,27 @@ def _indep_simulate(cache_k, prefix, dates):
             d0 += datetime.timedelta(days=(4 - d0.weekday()) % 7 + 14)
             meta[code] = d0
 
-    def cands(day):
+    def pick_slope(day, cur_code):
         dd = datetime.date.fromisoformat(day)
         sp = spot.get(day)
         if sp is None:
-            return []
+            return None
         out = []
         for code, exp in meta.items():
-            if day not in fut.get(code, {}):
+            if code == cur_code or day not in fut.get(code, {}):
                 continue
             dl = (exp - dd).days
             if 0 < dl <= 200:
                 fp = fut[code][day]
                 out.append((code, exp, fp, (sp - fp) / sp * 365.0 / dl * 100.0, dl))
-        return out
-
-    full = sorted(x for x in spot if x <= max(dates) and cands(x))
-    gaps, near_map, far_map = [], {}, {}
-    for day in full:
-        c = cands(day)
-        if not c:
-            gaps.append(None)
-            continue
-        near = min(c, key=lambda z: (z[1], z[0]))
-        near_map[day] = near[0]
-        others = [z for z in c if z[0] != near[0]]
-        if not others:
-            far_map[day] = near[0]
-            gaps.append(0.0)
-            continue
-        qs = [z for z in others if 60 <= z[4] <= 130]
-        far = max(qs, key=lambda z: (z[3], -z[4], z[0])) if qs else min(others, key=lambda z: (z[1], z[0]))
-        far_map[day] = far[0]
-        gaps.append((near[2] - far[2]) / spot[day] * 100.0)
-    qmap = {}
-    for i, day in enumerate(full):
-        g = gaps[i]
-        if g is None:
-            continue
-        hist = [x for x in gaps[max(0, i - 499): i + 1] if x is not None]
-        qmap[day] = sum(1 for x in hist if x <= g) / len(hist)
+        if not out:
+            return None
+        nn = min(out, key=lambda z: (z[1], z[0]))
+        qs = [z for z in out if 60 <= z[4] <= 130]
+        far = max(qs, key=lambda z: (z[3], -z[4], z[0])) if qs else nn
+        if far[0] != nn[0] and (far[3] - nn[3]) >= slope_thresh:
+            return far[0]
+        return nn[0]
 
     cum, fee_total, n_rolls = 0.0, 0.0, 0
     pos, cur_exp, prev_close = None, None, None
@@ -130,8 +113,7 @@ def _indep_simulate(cache_k, prefix, dates):
     for day in dates:
         dd = datetime.date.fromisoformat(day)
         if pos is None:
-            q = qmap.get(day)
-            pick = (far_map if q is not None and q >= 0.60 else near_map).get(day)
+            pick = pick_slope(day, None)
             px = fut.get(pick, {}).get(day) if pick else None
             if pick and px is not None:
                 pos, cur_exp, prev_close = pick, meta[pick], px
@@ -141,17 +123,15 @@ def _indep_simulate(cache_k, prefix, dates):
             if px is not None:
                 cum += (px - prev_close) * mult
                 prev_close = px
-                if dd >= cur_exp:
-                    q = qmap.get(day)
-                    nxt = (far_map if q is not None and q >= 0.60 else near_map).get(day)
+                if (cur_exp - dd).days <= early_days:
+                    nxt = pick_slope(day, pos)
                     npx = fut.get(nxt, {}).get(day) if nxt else None
                     if nxt and nxt != pos and npx is not None:
                         fee_total += (px + npx) * mult * FEE
                         n_rolls += 1
                         pos, cur_exp, prev_close = nxt, meta[nxt], npx
             elif dd > cur_exp:
-                q = qmap.get(day)
-                nxt = (far_map if q is not None and q >= 0.60 else near_map).get(day)
+                nxt = pick_slope(day, pos)
                 npx = fut.get(nxt, {}).get(day) if nxt else None
                 if nxt and nxt != pos and npx is not None:
                     fee_total += (prev_close + npx) * mult * FEE

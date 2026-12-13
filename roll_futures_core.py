@@ -5,9 +5,10 @@
 口径（第一性原理修正版）：
 - 品种：IC(中证500, 200元/点)、IF(沪深300, 300元/点)、IH(上证50, 300元/点)、IM(中证1000, 200元/点)，各滚 1 手真实月合约。
 - 资金：每品种期货账户初始现金 254291 元；净值 = (现金 + 累计盯市 − 累计手续费) / 现金 × 100。
-- 策略与物理时序：点差分位择时（500 日窗口，阈值 0.60，近/季月点差率，严格因果无未来函数）。
-  仅在当前持仓到期日收盘决策并同步平旧开新（2 腿手续费万 0.24 单边），次日无缝衔接新合约盯市，
-  彻底消除「1 日未来函数」与「换月日 1 天 PnL 空窗」。
+- 策略与物理时序：期限结构斜率择时 + 提前 3 自然日换月（零历史窗口、零未来函数）。
+  当持仓距交割日 ≤ 3 自然日（通常为交割周二~周四收盘，避开交割周五结算/流动性风险），
+  直接对比候选下月与季月合约当日年化贴水率：季月年化贴水 ≥ 下月年化贴水选季月，否则选下月，
+  同日收盘平旧开新（2 腿手续费万 0.24 单边），次日无缝衔接新合约盯市。
 - 统计口径（统一调用 metrics.futures_stats）：
   - 累计/年化均以初始基准 100.0 为分母（真实计入首日建仓费），年化按真实日历天 CAGR；
   - 波动率与夏普按固定初始现金日盈亏率 (Δ权益 / 初始现金) × √252 计算，杜绝穿仓负分母反转与除零崩溃；
@@ -34,6 +35,8 @@ CASH = 254291.0
 FEE_RATE = fe.FEE_RATE
 WINDOW = fe.WINDOW
 HI = fe.HI
+EARLY_DAYS = fe.EARLY_DAYS
+SLOPE_THRESH = fe.SLOPE_THRESH
 MARGIN_RATE = 0.12
 
 CACHE_FILE = os.path.join(_BASE, ".roll_futures_cache.json")
@@ -163,10 +166,10 @@ def _compute_uncached():
     for code in ORDER:
         spec = SPECS[code]
         fut, spot, meta = data[code]["fut"], data[code]["spot"], metas[code]
-        near, far, _, qmap = fe.gap_signals(fut, spot, meta, full[code], WINDOW)
-        sim = fe.simulate_roll(fut, meta, dates, near, far, qmap,
-                               mult=spec["mult"], hi=HI, fee_rate=FEE_RATE,
-                               mode="spread_timing")
+        sim = fe.simulate_roll(fut, meta, dates,
+                               mult=spec["mult"], fee_rate=FEE_RATE,
+                               mode="term_slope", spot=spot,
+                               early_days=EARLY_DAYS, slope_thresh=SLOPE_THRESH)
         daily = sim["daily_pnl"]
         fees = sim["cum_fee"]
         acct = [CASH + daily[i] - fees[i] for i in range(len(dates))]
@@ -179,14 +182,19 @@ def _compute_uncached():
         notional0 = (px0 * spec["mult"]) if px0 else 0.0
         lev0 = notional0 / CASH if CASH else 0.0
         last_d = dates[-1]
+        last_dd = datetime.date.fromisoformat(last_d)
         cur_hold = sim["holdings"].get(last_d)
         cur_exp = meta.get(cur_hold) if cur_hold else None
-        days_left = (cur_exp - datetime.date.fromisoformat(last_d)).days if cur_exp else None
-        q_last = qmap.get(last_d)
-        near_last = near.get(last_d)
-        far_last = far.get(last_d)
-        tgt_side = "far" if (q_last is not None and q_last >= HI) else "near"
-        tgt_code = far_last if tgt_side == "far" else near_last
+        days_left = (cur_exp - last_dd).days if cur_exp else None
+        sig_last = fe.pick_term_slope(fut, spot, meta, last_d, last_dd,
+                                      cur_code=cur_hold, slope_thresh=SLOPE_THRESH) or {}
+        near_last = sig_last.get("near")
+        far_last = sig_last.get("far")
+        tgt_side = sig_last.get("side", "near")
+        tgt_code = sig_last.get("pick")
+        near_ann = round(sig_last["near_ann"], 2) if "near_ann" in sig_last else None
+        far_ann = round(sig_last["far_ann"], 2) if "far_ann" in sig_last else None
+        slope_last = round(sig_last["slope"], 2) if "slope" in sig_last else None
         rolled_today = next((r for r in reversed(sim["rolls"]) if r["d"] == last_d), None)
         lines[code] = {
             "key": code, "label": "{} {}".format(code, spec["name"]),
@@ -197,7 +205,7 @@ def _compute_uncached():
                 "expiry": cur_exp.isoformat() if cur_exp else "",
                 "days_left": days_left,
                 "near": near_last, "far": far_last,
-                "q": round(q_last, 4) if q_last is not None else None,
+                "near_ann": near_ann, "far_ann": far_ann, "slope": slope_last,
                 "target_side": tgt_side, "target": tgt_code,
                 "rolled_today": rolled_today,
             },
@@ -214,7 +222,9 @@ def _compute_uncached():
     return {
         "name": "滚期指", "dates": dates, "lines": lines,
         "start": dates[0], "end": dates[-1], "points": len(dates),
-        "cash": CASH, "fee_rate": FEE_RATE, "window": WINDOW, "hi": HI,
+        "cash": CASH, "fee_rate": FEE_RATE, "strategy": "term_slope",
+        "early_days": EARLY_DAYS, "slope_thresh": SLOPE_THRESH,
+        "window": WINDOW, "hi": HI,
         "mult": {k: SPECS[k]["mult"] for k in ORDER},
         "margin_rate": MARGIN_RATE * 100.0, "rf": RF * 100.0,
         "order": list(ORDER), "blowups": blowups,
@@ -422,12 +432,13 @@ def render_block(series):
     else:
         blowup_line = "历史窗口内四品种账户权益未转负，但极端行情仍可能击穿保证金；回测未做强平/追保模拟，不可直接用于实盘。"
 
-    note = ("共同窗口 {start} → {end}（{pts} 个交易日，受 IM 2022-07-22 上市限制，各品种信号用自身全历史预热）· "
+    note = ("共同窗口 {start} → {end}（{pts} 个交易日，受 IM 2022-07-22 上市限制）· "
             "每品种 1 手真实月合约，初始现金 ¥{cash:,.0f}，单边手续费万 {fee:.2f}（IC/IM 乘数 200、IF/IH 300）· "
-            "500 日点差分位择时（阈值 {hi:.2f}），仅到期日收盘平旧开新，无未来函数 · "
+            "期限结构斜率择时 + 提前 {ed} 自然日换月（距到期 ≤ {ed} 天收盘平旧开新；候选季月年化贴水 − 下月年化贴水 ≥ {st:+.1f}% 选季月，否则选下月，零历史窗口、无未来函数）· "
             "年化按日历天 CAGR；波动率与夏普按固定初始现金日盈亏率（无风险利率 {rf:.0f}%）计。").format(
                 start=dates[0], end=dates[-1], pts=len(dates), cash=series["cash"],
-                hi=series["hi"], fee=series["fee_rate"] * 10000, rf=series["rf"])
+                ed=series.get("early_days", EARLY_DAYS), st=series.get("slope_thresh", SLOPE_THRESH),
+                fee=series["fee_rate"] * 10000, rf=series["rf"])
     risk = ("<b>高杠杆与穿仓警示</b>"
             "<div>四品种均按 ¥{cash:,.0f} 现金滚 1 手，实际杠杆不同。{blowup}</div>"
             "<div class=\"warn\">逐日盯市口径，未计滑点与冲击成本，极端回撤远大于现货，请谨慎评估风险。</div>").format(
