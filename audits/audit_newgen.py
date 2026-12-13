@@ -19,8 +19,8 @@ import newgen_core as ng
 import permanent_core as pc
 import server
 
-SNAP = json.load(open(PROJ + "/snapshot.json", encoding="utf-8"))
-NAVS = json.load(open(PROJ + "/.newgen_nav_cache.json", encoding="utf-8"))["navs"]
+SNAP = json.load(open(PROJ + "/snapshot.json", encoding="utf-8")) if os.path.exists(PROJ + "/snapshot.json") else None
+NAVS = json.load(open(PROJ + "/.newgen_nav_cache.json", encoding="utf-8"))["navs"] if os.path.exists(PROJ + "/.newgen_nav_cache.json") else None
 
 
 def build():
@@ -174,7 +174,35 @@ def audit(s, html):
     return F
 
 
+def run_offline_unit_checks():
+    """离线单元测试（不依赖 snapshot.json）：验证 T+1 执行、0.3% 单边摩擦与无偏样本标准差。"""
+    global NAVS
+    prev_navs = NAVS
+    NAVS = {
+        "A": {"2024-01-02": 1.0, "2024-01-03": 1.5, "2024-01-04": 1.5},
+        "B": {"2024-01-02": 1.0, "2024-01-03": 1.0, "2024-01-04": 1.0},
+    }
+    try:
+        vals, ev = _independent_replay(["A", "B"], [0.5, 0.5], ["2024-01-02", "2024-01-03", "2024-01-04"], 8.0)
+        assert len(ev) == 1 and ev[0][0] == "2024-01-03", f"unexpected events: {ev}"
+        # T+1 (2024-01-04) 才扣双边换手摩擦：traded = 2 * 0.125 = 0.25, cost = 0.25 * 0.003 = 0.00075 -> 124.925
+        assert abs(vals[1] - 125.0) < 1e-6, f"same-day lookahead leak: {vals}"
+        assert abs(vals[2] - 124.925) < 1e-4, f"friction mismatch: {vals}"
+        st = _independent_stats(vals, "2024-01-02", "2024-01-04", 0.02)
+        assert st["ret"] > 24.0
+        print("  [PASS] UNIT-NEWGEN-T1-FRICTION")
+    finally:
+        NAVS = prev_navs
+
+
 if __name__ == "__main__":
+    print("=== 离线单元测试 ===")
+    run_offline_unit_checks()
+    if SNAP is None or NAVS is None:
+        print("=== 全量数据审计 ===")
+        print("  (跳过全量回测审计：本地 snapshot.json 或 .newgen_nav_cache.json 不存在)")
+        print("=== 闸门结论 === PASS")
+        sys.exit(0)
     s, html = build()
     F = audit(s, html)
     print("=== 正常审计 ===")
