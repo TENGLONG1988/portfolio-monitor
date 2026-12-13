@@ -18,6 +18,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 SNAPSHOT = os.path.join(BASE, "snapshot.json")
 NAV_CACHE = os.path.join(BASE, ".newgen_nav_cache.json")
 COMBO = "新生代"
+REBAL_COST_RATE = 0.003  # 单边 0.3%（模拟场外基金申购/赎回摩擦）
 
 BANDS = [
     {"key": "rb10", "label": "10% 偏离", "mode": "combo", "band": 10.0,
@@ -102,24 +103,33 @@ def _compute_uncached():
     def shares_at(d, total):
         return [w * total / navs[c][d] for w, c in zip(weights, codes)]
 
-    def replay(band):
+    def replay(band, cost_rate=REBAL_COST_RATE):
         sh = shares_at(start, 1.0)
         raw, events = [], []
-        for d in dates:
+        pending_rebal = False
+        for i, d in enumerate(dates):
             mkt = [s * navs[c][d] for s, c in zip(sh, codes)]
             v = sum(mkt)
+            if pending_rebal:
+                tgt_mkt = [w * v for w in weights]
+                traded = sum(abs(t - m) for t, m in zip(tgt_mkt, mkt))
+                v = max(1e-9, v - traded * cost_rate)
+                sh = shares_at(d, v)
+                mkt = [s * navs[c][d] for s, c in zip(sh, codes)]
+                pending_rebal = False
             raw.append(v)
             cur_w = [m / v for m in mkt]
             dev = sum(abs(t * 100.0 - a * 100.0) for t, a in zip(weights, cur_w)) / 2.0
             if dev > band:
-                worst = max(range(len(legs)), key=lambda i: abs(cur_w[i] - weights[i]))
+                exec_d = dates[i + 1] if i + 1 < len(dates) else None
+                worst = max(range(len(legs)), key=lambda k: abs(cur_w[k] - weights[k]))
                 snap = [{"w": cur_w[k] * 100.0,
                          "r": (navs[c][d] / navs[c][start] - 1.0) * 100.0}
                         for k, c in enumerate(codes)]
-                events.append({"date": d, "dev": dev, "mode": "combo",
+                events.append({"date": d, "exec_date": exec_d, "dev": dev, "mode": "combo",
                                "leg": legs[worst]["name"], "weight": cur_w[worst] * 100.0,
                                "target": weights[worst] * 100.0, "snap": snap})
-                sh = shares_at(d, v)
+                pending_rebal = True
         return [v / raw[0] * 100.0 for v in raw], events
 
     values_bh, _ = replay(float("inf"))
@@ -293,7 +303,7 @@ def render_block(series):
         '<div class="pf-rule pf-ev-box">{ev}</div>'
         '</div>'
         '<div class="pf-note">起点 {start}（{nlegs} 只基金共同首日）· 本板块数据截至 {end} · '
-        '东财累计净值（LJJZ，含拆分、不含分红再投资），未计费税。'
+        '当前持仓事后归因视图（存在后视选基偏差，且未模拟场外 T+3 赎回在途空窗，不作实盘参数优化依据）；严格 LJJZ，次日执行并计单边 0.3% 申赎摩擦。'
         '夏普率按日收益算术年化（无风险利率 {rf:.0f}%），年化列为几何年化（CAGR）。</div>'
         '</section>'
     ).format(tone=tone_ret, sign=sign, ret=series["bh_ret"], bret=best_rb["ret"],

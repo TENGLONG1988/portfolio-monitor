@@ -7,8 +7,8 @@
    若终值 <= 0（如高杠杆穿仓），无复利年化含义，返回 None（页面显示「—」）。
 2. 最大回撤：自起点基准（或序列首点）起追踪历史峰值，计算 (v / peak - 1) × 100%。
 3. 基金/资产组合（nav_stats）：复利净值，日收益 = v[i]/v[i-1] - 1；
-   年化波动率 = pstdev(rets) × √252 × 100%；
-   夏普率 = (mean(rets) × 252 - RF) / (pstdev(rets) × √252)。
+   年化波动率 = stdev(rets) × √252 × 100%；
+   夏普率 = (mean(rets) × 252 - RF) / (stdev(rets) × √252)。
 4. 固定手数期货（futures_stats）：固定 1 手非复利头寸，且极端行情下权益可能逼近或跌破 0；
    采用「固定初始现金日盈亏率」r_t = (v[t] - v[t-1]) / base（等价 Δ权益 / 初始现金），
    彻底杜绝负分母翻转符号与除零崩溃；年化波动与夏普与全站同用 √252 与 RF=2%。
@@ -48,7 +48,7 @@ def nav_stats(values, dates, rf=RF, base=None):
     ret = (values[-1] / b0 - 1.0) * 100.0
     ann = ((values[-1] / b0) ** (365.0 / days) - 1.0) * 100.0 if (days > 0 and values[-1] > 0) else None
     rets = [values[i] / values[i - 1] - 1.0 for i in range(1, len(values)) if values[i - 1] > 0]
-    sd = statistics.pstdev(rets) if len(rets) > 1 else 0.0
+    sd = statistics.stdev(rets) if len(rets) > 1 else 0.0
     vol = sd * (TRADING_DAYS ** 0.5) * 100.0
     sharpe = (statistics.mean(rets) * TRADING_DAYS - rf) / (sd * (TRADING_DAYS ** 0.5)) if sd > 0 else 0.0
     calmar = (ann / abs(mdd)) if (ann is not None and -100.0 < mdd < -0.01) else None
@@ -90,7 +90,7 @@ def futures_stats(values, dates, rf=RF, base=100.0):
         ann = None
     # 固定初始现金口径日收益（含首日建仓费跳动前的逐日变化）
     pnl_rets = [(values[i] - values[i - 1]) / b0 for i in range(1, len(values))]
-    sd = statistics.pstdev(pnl_rets) if len(pnl_rets) > 1 else 0.0
+    sd = statistics.stdev(pnl_rets) if len(pnl_rets) > 1 else 0.0
     vol = sd * (TRADING_DAYS ** 0.5) * 100.0
     sharpe = (statistics.mean(pnl_rets) * TRADING_DAYS - rf) / (sd * (TRADING_DAYS ** 0.5)) if sd > 0 else 0.0
     calmar = (ann / abs(mdd)) if (ann is not None and not ever_negative and -100.0 < mdd < -0.01) else None

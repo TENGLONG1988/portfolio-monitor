@@ -44,6 +44,7 @@ IV_MAX_STALE_DAYS = 14        # IV 快照滞后超过 14 自然日标记为 iv_s
 MOM_DAYS = 20                 # 月动量滚动窗口（约 1 个月交易日）
 COOLDOWN_DAYS = 20            # 单类资产状态切换后的短防抖冷却期（20 交易日 ≈ 1 个月）
 CASH_MIN_FLOOR = 0.05         # 恢复买回时短债现金腿最低保留安全底线（5%）
+TRADE_COST_RATE = 0.0005      # 局部泊车换仓单边摩擦（万 5，含佣金与盘口滑点）
 
 # 境内纯利率长债标的（511260 十年国债ETF）有效久期代理（年；实盘可与 511090 30年国债组合使用）
 BOND_EFF_DURATION = 8.5
@@ -81,15 +82,15 @@ def _quantile_sorted(sorted_vals, q):
     return sorted_vals[lo] * (1.0 - (pos - lo)) + sorted_vals[hi] * (pos - lo)
 
 
-def _quantile_at(table, key, day, q, fallback_map):
-    """截至 day 之前（严格 < day）的扩展窗口分位数（彻底无前视）。"""
+def _quantile_at(table, key, day, q, fallback_map=None):
+    """截至 day 之前（严格 < day）的扩展窗口分位数（样本不足返回 None，杜绝全样本兜底前视）。"""
     ds, vs = table
     cnt = bisect.bisect_left(ds, day)
     if cnt < MIN_QUANTILE_SAMPLES:
-        return fallback_map[key]
+        return None
     vals = sorted(v for v in vs[:cnt] if isinstance(v, (int, float)) and v > 0)
     if len(vals) < MIN_QUANTILE_SAMPLES:
-        return fallback_map[key]
+        return None
     return _quantile_sorted(vals, q)
 
 
@@ -156,8 +157,9 @@ def _class_navs(nav_lists, base_by_code, class_base):
     return out
 
 
-def _apply_local_park(mkt, codes, actions, base_by_code, class_base, stress_target=None):
-    """局部泊车短债现金：仅调整触发资产与短债现金（511010），不顺手全盘重置其他健康资产。"""
+def _apply_local_park(mkt, codes, actions, base_by_code, class_base,
+                      stress_target=None, cost_rate=TRADE_COST_RATE):
+    """局部泊车短债现金：仅调整触发资产与短债现金（511010），并按实际换手扣双边交易摩擦。"""
     st_map = stress_target if stress_target is not None else STRESS_TARGET
     new_mkt = list(mkt)
     total = sum(new_mkt)
@@ -174,17 +176,18 @@ def _apply_local_park(mkt, codes, actions, base_by_code, class_base, stress_targ
                 scale = tgt_c_mv / cur_c_mv
                 for lg in c_legs:
                     new_mkt[codes.index(lg)] *= scale
-                new_mkt[cash_j] += diff
+                cost = diff * 2.0 * cost_rate
+                new_mkt[cash_j] += max(0.0, diff - cost)
         elif act == "恢复":
             tgt_c_mv = class_base[c] * total
             if cur_c_mv < tgt_c_mv:
                 avail_cash = max(0.0, new_mkt[cash_j] - CASH_MIN_FLOOR * total)
-                need = min(tgt_c_mv - cur_c_mv, avail_cash)
+                need = min(tgt_c_mv - cur_c_mv, avail_cash / (1.0 + 2.0 * cost_rate))
                 if need > 0:
                     for lg in c_legs:
                         w_in = base_by_code[lg] / class_base[c]
                         new_mkt[codes.index(lg)] += need * w_in
-                    new_mkt[cash_j] -= need
+                    new_mkt[cash_j] -= need * (1.0 + 2.0 * cost_rate)
     return new_mkt
 
 
@@ -272,6 +275,8 @@ def _compute_uncached():
                 continue
             hi_thr = _high_threshold_at(iv_tables[sig], sig, d)
             rec_thr = _recover_threshold_at(iv_tables[sig], sig, d)
+            if hi_thr is None or rec_thr is None:
+                continue
             if state[c] == "normal" and iv_v > hi_thr and mom < 0:
                 state[c] = "stress"
                 last_switch[c] = i
@@ -316,9 +321,12 @@ def _compute_uncached():
         "bond_eff_duration": BOND_EFF_DURATION,
         "exec_mode": "next_day_close",
         "iv_end": iv_end, "iv_stale": iv_stale,
+        "exec_cost_rate": TRADE_COST_RATE,
+        "signal_role": "advisory_only",
         "latest_state": {
             "state": dict(state),
-            "pending_actions": list(pending_actions) if pending_actions else None,
+            "pending_actions": None if iv_stale else (list(pending_actions) if pending_actions else None),
+            "signal_blocked": bool(iv_stale),
             "is_daily": True,
         },
         "mom_days": MOM_DAYS, "review": "daily",
