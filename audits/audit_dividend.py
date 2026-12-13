@@ -14,6 +14,7 @@
    - 核对含息再投资 vs 纯价格双净值、当前 25 只自动持仓、候补池与页面 DOM 标记；
    - 故障注入（含税费与质量门禁）必须报红。
 """
+import bisect
 import copy
 import datetime
 import json
@@ -100,7 +101,7 @@ def indep_div_state(tbl, day, px, max_yield, spike_ratio):
 
 def indep_qtr_bad(fin, day, threshold, use_deduct=True, divs_c=None):
     visible = sorted(
-        (f for f in fin if f["notice"] <= day),
+        (f for f in fin if f["notice"] < day),
         key=lambda f: (f["notice"], f.get("report", "")),
     )
     if not visible:
@@ -131,7 +132,7 @@ def indep_qtr_bad(fin, day, threshold, use_deduct=True, divs_c=None):
 
 
 def indep_debt(debts, day):
-    visible = [d for d in debts if d["notice"] <= day]
+    visible = [d for d in debts if d["notice"] < day]
     if not visible:
         return None
     latest = max(visible, key=lambda d: (d["notice"], d.get("report", "")))
@@ -156,7 +157,8 @@ def indep_tr_ma_ok(prices, divs, code, day, ma_days):
     for i in range(1, len(ds)):
         cps, rat = ex_map.get(ds[i], (0.0, 0.0))
         r = ((pm[ds[i]] * (1.0 + rat) + cps) / pm[ds[i - 1]] - 1.0) if pm[ds[i - 1]] > 0 else 0.0
-        r = max(-0.11, min(0.11, r))
+        lim = dc._board_limit(code)
+        r = max(-lim, min(lim, r))
         tr.append(tr[-1] * (1.0 + r))
     ma = sum(tr[-ma_days:]) / ma_days
     return tr[-1] >= ma
@@ -183,8 +185,9 @@ def run_first_principle_unit_checks():
     fin = {"600001": [{"report": "2024-03-31", "notice": "2024-04-20", "sjltz": 5.0, "deps": 1.0}]}
     res = dc.simulate(prices, divs, fin, stocks, params={
         "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
-        "fee_rate": 0.0, "stamp_tax": 0.0, "div_tax_short": 0.0,
-        "entry_ma_days": 0, "rebal_qtr": False,
+        "fee_rate": 0.0, "stamp_tax": 0.0, "slippage": 0.0,
+        "div_tax_ultra_short": 0.0, "div_tax_short": 0.0,
+        "entry_ma_days": 0, "rebal_qtr": False, "next_day_exec": False,
     })
     ok_split_cash = bool(res) and abs(res["values"][1] - 100.0) < 1e-6
     expect("UNIT-SPLIT-CASH-CONS", ok_split_cash,
@@ -201,8 +204,9 @@ def run_first_principle_unit_checks():
     ]}
     res2 = dc.simulate(prices2, divs2, fin, stocks, params={
         "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
-        "fee_rate": 0.0, "stamp_tax": 0.0, "div_tax_short": 0.0,
-        "entry_ma_days": 0, "rebal_qtr": False,
+        "fee_rate": 0.0, "stamp_tax": 0.0, "slippage": 0.0,
+        "div_tax_ultra_short": 0.0, "div_tax_short": 0.0,
+        "entry_ma_days": 0, "rebal_qtr": False, "next_day_exec": False,
     })
     ok_pure_split = bool(res2) and abs(res2["values"][1] - 100.0) < 1e-6
     expect("UNIT-PURE-SPLIT-CONS", ok_pure_split,
@@ -220,14 +224,34 @@ def run_first_principle_unit_checks():
     expect("UNIT-EPS-SPLIT-ALIGN", (not qbad) and abs(qyoy - 4.0) < 1e-6,
            "qbad={} qyoy={}".format(qbad, qyoy))
 
-    # 4. 差异化红利税生效：持股 < 365 天收 10% 红利税，净值应精确少 0.50（10股×0.5×10%）
-    res_tax = dc.simulate(prices, divs, fin, stocks, params={
+    # 4. 差异化红利税（卖出时按持股期限结算）：持股 <= 30 天卖出补扣 20% 红利税（10股×0.5×20%=1.0）
+    prices_tax = {"600001": {
+        "2024-06-03": 10.0,
+        "2024-06-04": 4.75,   # 除权收 5.0 现金
+        "2024-06-05": 20.0,   # 股息率跌破 3% 触发卖出，持股仅 2 天 -> 补扣 20% 红利税 = 1.0
+        "2024-06-06": 20.0,   # 卖出结算后净值应为 404.0
+    }}
+    res_tax = dc.simulate(prices_tax, divs, fin, stocks, params={
         "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
-        "fee_rate": 0.0, "stamp_tax": 0.0, "div_tax_short": 0.10,
-        "entry_ma_days": 0, "rebal_qtr": False,
+        "fee_rate": 0.0, "stamp_tax": 0.0, "slippage": 0.0,
+        "div_tax_ultra_short": 0.20, "div_tax_short": 0.10,
+        "entry_ma_days": 0, "rebal_qtr": False, "next_day_exec": False,
     })
-    expect("UNIT-DIV-TAX-SHORT", bool(res_tax) and abs(res_tax["values"][1] - 99.5) < 1e-6,
+    expect("UNIT-DIV-TAX-ON-SALE", bool(res_tax) and abs(res_tax["values"][-1] - 404.0) < 1e-6,
            "got={}".format(res_tax["values"] if res_tax else None))
+
+    # 4b. 财报盘后公告零前视：公告日 2024-08-20 当天不可见，次日 2024-08-21 才可见
+    fin_bad = {"600001": [{"report": "2024-06-30", "notice": "2024-08-20", "sjltz": -25.0, "deps": 0.5}]}
+    _, q_bad_tl, _ = dc._build_timelines(["600001"], tbl, fin_bad, {}, -10.0, use_deduct=False)
+    b_same, _ = dc._qtr_state(q_bad_tl["600001"], "2024-08-20")
+    b_next, _ = dc._qtr_state(q_bad_tl["600001"], "2024-08-21")
+    expect("UNIT-EARNINGS-NOLOOKAHEAD", (not b_same) and b_next,
+           "same={} next={}".format(b_same, b_next))
+
+    # 4c. 板块涨跌幅上限：创业板 300xxx +18% 不被误截断在 11%
+    expect("UNIT-BOARD-TR-LIMIT",
+           dc._board_limit("300750") == 0.21 and dc._board_limit("830799") == 0.31
+           and dc._board_limit("600001") == 0.11)
 
     # 5. _fin_from_rows(codes=None) 不抛 TypeError；_tx_code 支持北交所
     fin_none = dd._fin_from_rows(
@@ -239,6 +263,51 @@ def run_first_principle_unit_checks():
            and dd._tx_code("920001") == "bj920001"
            and dd._tx_code("600519") == "sh600519"
            and dd._tx_code("000001") == "sz000001")
+
+
+def _prev_raw_day(pm, day):
+    """原始行情中严格早于 day 的最近交易日。"""
+    ds = sorted(pm)
+    k = bisect.bisect_left(ds, day) - 1
+    return ds[k] if k >= 0 else None
+
+
+def sig_day_for(code, action, i, dates, prices, triggered=None):
+    """反推信号日：引擎 T+1 成交。
+
+    - 买入：涨停当日作废重排（pending_buys 每日清空），信号日恒为成交前最近的停牌后交易日；
+    - 卖出：卖单跨日排队，信号日可以是跌停日，其后每个可成交日都被跌停/停牌挡住，
+      直到成交日才成交。故在回看窗口里取「最早满足触发、且其后各日全部不可成交」的那天。
+    停牌（当日无该股行情）对买卖都是挂队不可成交。
+    成交落在回测首日、前面没有可复现交易日时，回落到原始行情的上一交易日。
+    """
+    pm = prices.get(code, {})
+    guard = dc._board_limit(code) - 0.015
+
+    def untradable(d):
+        cur = pm.get(d)
+        if not cur:
+            return True
+        prev = pm.get(_prev_raw_day(pm, d))
+        if not prev or prev <= 0:
+            return False
+        r = cur / prev - 1.0
+        return (r <= -guard) if action == "卖出" else (r >= guard)
+
+    if action != "卖出":
+        j = i - 1
+        while j >= 0 and not pm.get(dates[j]):
+            j -= 1
+        return dates[j] if j >= 0 else _prev_raw_day(pm, dates[0])
+
+    if triggered:
+        for j in range(i - 1, max(-1, i - 31), -1):
+            d = dates[j]
+            if not pm.get(d) or not triggered(d):
+                continue
+            if all(untradable(dates[k]) for k in range(j + 1, i)):
+                return d
+    return dates[i - 1] if i > 0 else _prev_raw_day(pm, dates[0])
 
 
 def audit(r, data, uni, html):
@@ -274,8 +343,10 @@ def audit(r, data, uni, html):
         fails.append("NAV: 日期与含息/纯价格净值长度不一致")
     if dates != sorted(dates):
         fails.append("NAV: 日期非升序")
-    if abs(vals[0] - 100.0) > 1e-6 or abs(pvals[0] - 100.0) > 1e-6:
-        fails.append("NAV: 首净值不是 100")
+    if abs(vals[0] - pvals[0]) > 1e-9 or not (90.0 < vals[0] <= 100.0):
+        # 首日建仓即计滑点与佣金，双净值同起点折损；只校验「同起点 + 仍归一到百元口径」
+        fails.append("NAV: 首净值未归一到 100 元起点（含息 {:.4f} / 纯价格 {:.4f}）".format(
+            vals[0], pvals[0]))
     if any(v <= 0 or v != v for v in vals) or any(v <= 0 or v != v for v in pvals):
         fails.append("NAV: 净值非正或含 NaN")
     if vals[-1] <= pvals[-1]:
@@ -301,14 +372,32 @@ def audit(r, data, uni, html):
             fails.append("ST-TRADE: ST/退市风险股 {} {} 不应参与交易".format(c, meta[c]["name"]))
         i = idx[t["date"]]
         p = px_all[c].get(t["date"])
-        if not p or abs(p - t["price"]) > 0.011:
+        slip = float(prm.get("slippage", 0.0))
+        exp_p = p * (1.0 + slip if t["action"] == "买入" else 1.0 - slip) if p else None
+        if not exp_p or abs(exp_p - t["price"]) > 0.011:
             fails.append("PRICE: {} {} 价格不符".format(c, t["date"]))
+        def _sell_triggered(dd_):
+            pdd = px_all[c].get(dd_)
+            if not pdd:
+                return False
+            yy = indep_div_state(tbls[c], dd_, pdd,
+                                 prm["max_yield"], prm["spike_ratio"])[0]
+            qq = indep_qtr_bad(data["fin"][c], dd_, prm["qtr_sell"],
+                               use_deduct=use_deduct, divs_c=data["divs"].get(c))
+            return yy < prm["sell_yield"] or qq
+
+        sig_d = t["date"] if not prm.get("next_day_exec", True) else sig_day_for(
+            c, t["action"], i, dates, px_all,
+            triggered=_sell_triggered if t["action"] == "卖出" else None)
+        sig_known = bool(sig_d)
+        sig_d = sig_d or t["date"]
+        sig_p = px_all[c].get(sig_d) or p
         y, consec, unsust = indep_div_state(
-            tbls[c], t["date"], t["price"], prm["max_yield"], prm["spike_ratio"])
-        if abs(y - t["yield"]) > 0.02:
-            fails.append("YIELD: {} {} 独立复算 {:.2f} vs {:.2f}".format(
-                c, t["date"], y, t["yield"]))
-        qbad = indep_qtr_bad(data["fin"][c], t["date"], prm["qtr_sell"],
+            tbls[c], sig_d, sig_p, prm["max_yield"], prm["spike_ratio"])
+        if sig_known and abs(y - t["yield"]) > 0.02:
+            fails.append("YIELD: {} {} 信号日 {} 独立复算 {:.2f} vs {:.2f}".format(
+                c, t["date"], sig_d, y, t["yield"]))
+        qbad = indep_qtr_bad(data["fin"][c], sig_d, prm["qtr_sell"],
                              use_deduct=use_deduct, divs_c=data["divs"].get(c))
         ind1 = indep_primary_ind(meta[c].get("industry", ""))
         if t["action"] == "买入":
@@ -321,11 +410,11 @@ def audit(r, data, uni, html):
             if qbad:
                 fails.append("QTR-BUY: {} {} 扣非/季报恶化仍买入".format(c, t["date"]))
             if max_debt is not None and ind1 != "金融":
-                dar = indep_debt(debt_all.get(c, []), t["date"])
+                dar = indep_debt(debt_all.get(c, []), sig_d)
                 if dar is not None and dar > max_debt:
                     fails.append("DEBT-BUY: {} {} 非金融负债率 {:.1f}% 超 {}".format(
                         c, t["date"], dar, max_debt))
-            if ma_days > 0 and not indep_tr_ma_ok(px_all, data["divs"], c, t["date"], ma_days):
+            if ma_days > 0 and not indep_tr_ma_ok(px_all, data["divs"], c, sig_d, ma_days):
                 fails.append("MA60-BUY: {} {} 未站上含息 MA{}".format(c, t["date"], ma_days))
             if t["amount"] > vals[i] * prm["stock_cap"] + 0.02:
                 fails.append("CAP: {} {} 单股建仓超 {:.0f}%".format(

@@ -35,7 +35,9 @@ STOCK_CAP = 0.04
 INDUSTRY_CAP = 0.20
 FEE_RATE = 0.00025           # 买卖双边券商佣金（万 2.5）
 STAMP_TAX = 0.0005           # A 股卖出印花税（万 5）
-DIV_TAX_SHORT = 0.10         # 持股不足 365 自然日红利税（10%，满 1 年免税）
+SLIPPAGE = 0.0015            # 单边滑点与盘口冲击成本（0.15%）
+DIV_TAX_ULTRA_SHORT = 0.20   # 持股 <= 30 自然日红利税（20%，卖出时补扣）
+DIV_TAX_SHORT = 0.10         # 持股 31~365 自然日红利税（10%，卖出时补扣；满 1 年免税）
 QTR_SELL = -10.0             # 季报扣非同比 <= -10% 卖出
 MAX_SUSTAINABLE_YIELD = 15.0 # 异常高息（特别分红/暴雷估值陷阱）上限
 MAX_DIV_SPIKE_RATIO = 3.0    # 单年每股现金超近 3 年中位数 3 倍判为不可持续
@@ -54,7 +56,10 @@ DEFAULTS = {
     "industry_cap": INDUSTRY_CAP,
     "fee_rate": FEE_RATE,
     "stamp_tax": STAMP_TAX,
+    "slippage": SLIPPAGE,
+    "div_tax_ultra_short": DIV_TAX_ULTRA_SHORT,
     "div_tax_short": DIV_TAX_SHORT,
+    "next_day_exec": True,
     "qtr_sell": QTR_SELL,
     "max_yield": MAX_SUSTAINABLE_YIELD,
     "spike_ratio": MAX_DIV_SPIKE_RATIO,
@@ -82,7 +87,7 @@ NOTES = [
     "买卖规则（D8 红利低波版）：股息率 >= 4% 且含息价 >= 60 日均线买入；股息率 < 3% 或季报扣非 EPS 同比 <= -10%（缺扣非看归母同比）卖出。",
     "准入排雷：连续现金分红 >= 5 年（仅计已完结财年），剔除 ST/退市、股息率 > 15%、3 倍异常特别分红及非金融资产负债率 > 65% 的标的。",
     "仓位与再平衡：按「股息率 / 120日波动率」降序选满 25 只，单股 <= 4%、一级行业 <= 20%；每季初用分红现金按低波权重（1/Vol120）再平衡（偏离 > 1.5% 触发）。",
-    "净值与税费：同时展示含息再投资净值与纯价格净值；计入双边万 2.5 佣金、卖出万 5 印花税及持股未满 1 年 10% 红利税。",
+    "执行与税费：信号日盘后判定、严格次日执行（含涨跌停不可成交保护与单边 0.15% 滑点）；财报严格取公告次日可见（零盘后前视）；计双边万 2.5 佣金、卖出万 5 印花税及卖出时结算的差异化红利税（≤30天20% / 31~365天10% / >1年免税）。",
     "数据边界：受公开接口限制，ST 过滤基于最新简称且不含已退市无日线标的，存在幸存者偏差，回测仅供参考。",
 ]
 
@@ -98,6 +103,16 @@ def _primary_industry(ind):
 def _is_st(name):
     t = (name or "").upper()
     return ("ST" in t) or ("退" in (name or ""))
+
+
+def _board_limit(code):
+    """按 A 股板块返回涨跌幅上限（含 1% 除权容差）：北交所 31%、双创 21%、主板 11%。"""
+    c = str(code or "")
+    if c.startswith(("4", "8", "92")):
+        return 0.31
+    if c.startswith(("300", "301", "688", "689")):
+        return 0.21
+    return 0.11
 
 
 def _div_events(code, divs):
@@ -155,10 +170,11 @@ def _build_tr_signals(codes, prices, evs, ma_days, vol_window):
         for i in range(1, len(vs)):
             cps, rat = ex_map.get(ds[i], (0.0, 0.0))
             r = ((vs[i] * (1.0 + rat) + cps) / vs[i - 1] - 1.0) if vs[i - 1] > 0 else 0.0
-            if r > 0.11:
-                r = 0.11
-            elif r < -0.11:
-                r = -0.11
+            lim = _board_limit(c)
+            if r > lim:
+                r = lim
+            elif r < -lim:
+                r = -lim
             rets.append(r)
             tr.append(tr[-1] * (1.0 + r))
         m_d, v_d = {}, {}
@@ -248,8 +264,9 @@ def _build_timelines(codes, tbl, fins, debts, qtr_sell, use_deduct=True, evs=Non
 
 
 def _debt_at(d_c, day):
+    """严格取公告日 < day 的最新资产负债率（杜绝盘后公告当日盘中偷看）。"""
     dd_dates, dd_vals = d_c
-    i = bisect.bisect_right(dd_dates, day) - 1
+    i = bisect.bisect_left(dd_dates, day) - 1
     return dd_vals[i] if i >= 0 else None
 
 
@@ -293,8 +310,9 @@ def _eval_div_state(vis_c, day, px, max_yield=MAX_SUSTAINABLE_YIELD,
 
 
 def _qtr_state(q_c, day):
+    """严格取公告日 < day 的最新季报状态（杜绝盘后公告当日收盘偷看卖出）。"""
     qd, qbad_v, qyoy_v = q_c
-    i = bisect.bisect_right(qd, day) - 1
+    i = bisect.bisect_left(qd, day) - 1
     if i < 0:
         return False, None
     return bool(qbad_v[i]), qyoy_v[i]
@@ -336,6 +354,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
     cash = INITIAL
     shares = {}
     buy_meta = {}
+    unsettled_divs = {}      # {code: 累计已收到但尚未卖出结算红利税的税前分红总额}
     last_px = {}
     dates_out, values_out, price_values_out, trades = [], [], [], []
     started = False
@@ -345,7 +364,170 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
     rebal_events = []
     last_q = ""
 
+    next_day_exec = bool(p.get("next_day_exec", True))
+    slip = float(p.get("slippage", 0.0))
+    pending_sells = {}       # {code: (reason, sig_yield)}
+    pending_buys = []        # [(code, sig_yield)]
+    pending_rebal = False
+
+    def _is_limit_down(code, cur_p, prev_p):
+        if not prev_p or prev_p <= 0:
+            return False
+        guard = _board_limit(code) - 0.015
+        return (cur_p / prev_p - 1.0) <= -guard
+
+    def _is_limit_up(code, cur_p, prev_p):
+        if not prev_p or prev_p <= 0:
+            return False
+        guard = _board_limit(code) - 0.015
+        return (cur_p / prev_p - 1.0) >= guard
+
+    def _settle_div_tax(code, sell_day, frac=1.0):
+        """A 股真实差异化红利税：卖出时按持股自然日补扣（≤30天20% / 31~365天10% / >365天免税）。"""
+        raw_div = unsettled_divs.get(code, 0.0)
+        if raw_div <= 0 or frac <= 0:
+            return 0.0
+        portion = raw_div * min(1.0, frac)
+        unsettled_divs[code] = max(0.0, raw_div - portion)
+        bdate = buy_meta.get(code, {}).get("date")
+        if not bdate:
+            return 0.0
+        held_days = (datetime.date.fromisoformat(sell_day) -
+                     datetime.date.fromisoformat(bdate)).days
+        if held_days <= 30:
+            rate = float(p.get("div_tax_ultra_short", 0.0))
+        elif held_days <= 365:
+            rate = float(p.get("div_tax_short", 0.0))
+        else:
+            rate = 0.0
+        return portion * rate
+
+    def _exec_rebal(d, px, prev_px_map, total):
+        nonlocal cash, rebal_count
+        tradable = [c for c in shares if c in px]
+        if not tradable:
+            return
+        target_invest = total * min(1.0, len(shares) / float(p["slots"]))
+        frozen_mv = sum(shares[c] * last_px[c] for c in shares if c not in px)
+        avail = max(0.0, target_invest - frozen_mv)
+        if p["inv_vol_rebal"]:
+            raw_w = {
+                c: 1.0 / max(p["vol_floor"], vol_map.get(c, {}).get(d, 0.30))
+                for c in tradable
+            }
+        else:
+            raw_w = {c: 1.0 for c in tradable}
+        sw = sum(raw_w.values())
+        tgt_mv = {c: min(avail * (raw_w[c] / sw), total * p["stock_cap"]) for c in tradable}
+        ind_frozen = {}
+        for c in shares:
+            if c not in px and c in last_px:
+                ind_c = info[c]["ind1"]
+                ind_frozen[ind_c] = ind_frozen.get(ind_c, 0.0) + shares[c] * last_px[c]
+        by_ind = {}
+        for c in tradable:
+            by_ind.setdefault(info[c]["ind1"], []).append(c)
+        for ind_c, cs in by_ind.items():
+            ind_cap_mv = max(0.0, total * p["industry_cap"] - ind_frozen.get(ind_c, 0.0))
+            ind_sum = sum(tgt_mv[c] for c in cs)
+            if ind_sum > ind_cap_mv and ind_sum > 1e-9:
+                scale = ind_cap_mv / ind_sum
+                for c in cs:
+                    tgt_mv[c] *= scale
+        sell_cost = p["fee_rate"] + p.get("stamp_tax", 0.0)
+        band_mv = total * p["rebal_band"]
+        q_trims, q_adds = [], []
+        for c in tradable:
+            if next_day_exec and _is_limit_down(c, px[c], prev_px_map.get(c)):
+                continue
+            cur_mv = shares[c] * px[c]
+            diff = cur_mv - tgt_mv[c]
+            if diff > band_mv and cur_mv > 0:
+                frac = min(1.0, diff / cur_mv)
+                exec_p = px[c] * (1.0 - slip)
+                sold_q = shares[c] * frac
+                proceeds = sold_q * exec_p
+                div_tax = _settle_div_tax(c, d, frac)
+                shares[c] -= sold_q
+                cash += proceeds * (1.0 - sell_cost) - div_tax
+                rebal_count += 1
+                q_trims.append("{} {}".format(c, info[c]["name"]))
+        for c in tradable:
+            if next_day_exec and _is_limit_up(c, px[c], prev_px_map.get(c)):
+                continue
+            need = tgt_mv[c] - shares[c] * px[c]
+            if need > band_mv and cash > 1e-6:
+                spend = min(need, cash / (1.0 + p["fee_rate"]))
+                exec_p = px[c] * (1.0 + slip)
+                old_q = shares[c]
+                add_q = spend / exec_p
+                if c in buy_meta and old_q + add_q > 0:
+                    buy_meta[c]["price"] = (
+                        buy_meta[c]["price"] * old_q + spend
+                    ) / (old_q + add_q)
+                    # 按持股数量加权更新买入日期，避免新加仓份额错误继承老仓位免税资格
+                    d_old = datetime.date.fromisoformat(buy_meta[c]["date"]).toordinal()
+                    d_new = datetime.date.fromisoformat(d).toordinal()
+                    w_ord = int(round((d_old * old_q + d_new * add_q) / (old_q + add_q)))
+                    buy_meta[c]["date"] = datetime.date.fromordinal(w_ord).isoformat()
+                shares[c] = old_q + add_q
+                cash -= spend * (1.0 + p["fee_rate"])
+                rebal_count += 1
+                q_adds.append("{} {}".format(c, info[c]["name"]))
+        if q_trims or q_adds:
+            rebal_events.append({"date": d, "trims": q_trims, "adds": q_adds,
+                                 "count": len(q_trims) + len(q_adds)})
+
+    def _exec_sell(d, code, px_c, reason, sig_y):
+        nonlocal cash
+        exec_p = px_c * (1.0 - slip)
+        amount = shares[code] * exec_p
+        fee = amount * (p["fee_rate"] + p.get("stamp_tax", 0.0))
+        div_tax = _settle_div_tax(code, d, 1.0)
+        cash += amount - fee - div_tax
+        trades.append({
+            "date": d, "code": code, "name": info[code]["name"],
+            "industry": info[code]["ind1"],
+            "action": "卖出", "price": round(exec_p, 3),
+            "shares": round(shares[code], 2),
+            "amount": round(amount, 2), "fee": round(fee + div_tax, 2),
+            "yield": round(sig_y, 2), "reason": reason,
+        })
+        del shares[code]
+        buy_meta.pop(code, None)
+        unsettled_divs.pop(code, None)
+
+    def _exec_buy(d, code, px_c, sig_y, total):
+        nonlocal cash
+        if code in shares or len(shares) >= p["slots"]:
+            return False
+        target = total * p["stock_cap"]
+        ind = info[code]["ind1"]
+        ind_mv = sum(shares[c] * last_px[c] for c in shares
+                     if c in last_px and info[c]["ind1"] == ind)
+        if ind_mv + target > total * p["industry_cap"] + 1e-9:
+            return False
+        spend = min(target, cash / (1.0 + p["fee_rate"]))
+        if spend <= 1e-6:
+            return False
+        exec_p = px_c * (1.0 + slip)
+        qty = spend / exec_p
+        fee = spend * p["fee_rate"]
+        cash -= spend + fee
+        shares[code] = qty
+        buy_meta[code] = {"date": d, "price": exec_p}
+        trades.append({
+            "date": d, "code": code, "name": info[code]["name"],
+            "industry": info[code]["ind1"],
+            "action": "买入", "price": round(exec_p, 3),
+            "shares": round(qty, 2), "amount": round(spend, 2),
+            "fee": round(fee, 2), "yield": round(sig_y, 2),
+            "reason": "D8达标（TR>=MA60/低杠杆/高Yield/Vol）",
+        })
+        return True
+
     for d in dates:
+        prev_px_map = dict(last_px)
         px = {}
         for c in codes:
             val = prices.get(c, {}).get(d)
@@ -357,20 +539,45 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
         for code, cash_ps_raw, ratio in ex_by_date.get(d, []):
             if code in shares:
                 if cash_ps_raw > 0:
-                    tax_rate = 0.0
-                    bdate = buy_meta.get(code, {}).get("date")
-                    if bdate and p.get("div_tax_short", 0.0) > 0:
-                        held_days = (datetime.date.fromisoformat(d) -
-                                     datetime.date.fromisoformat(bdate)).days
-                        if held_days < 365:
-                            tax_rate = float(p["div_tax_short"])
-                    dcash = shares[code] * cash_ps_raw * (1.0 - tax_rate)
+                    # 除权日先按税前到账，卖出时再按实际持股期限结算 20%/10%/0% 差异化红利税
+                    dcash = shares[code] * cash_ps_raw
                     cash += dcash
                     div_today += dcash
+                    unsettled_divs[code] = unsettled_divs.get(code, 0.0) + dcash
                 if ratio:
                     shares[code] *= (1.0 + ratio)
                     if code in buy_meta:
                         buy_meta[code]["price"] /= (1.0 + ratio)
+
+        # 次日执行队列（先卖、再季初再平衡、后买；含涨跌停不可成交保护）
+        bought_any = False
+        if next_day_exec:
+            if pending_sells:
+                still_pending = {}
+                for code, (reason, sig_y) in pending_sells.items():
+                    if code not in shares:
+                        continue
+                    if code not in px or _is_limit_down(code, px[code], prev_px_map.get(code)):
+                        still_pending[code] = (reason, sig_y)
+                        continue
+                    _exec_sell(d, code, px[code], reason, sig_y)
+                pending_sells = still_pending
+
+            cur_total_pre = cash + sum(shares[c] * last_px[c] for c in shares if c in last_px)
+            if pending_rebal and started and len(shares) >= 5:
+                _exec_rebal(d, px, prev_px_map, cur_total_pre)
+                pending_rebal = False
+
+            if pending_buys:
+                cur_total_buy = cash + sum(shares[c] * last_px[c] for c in shares if c in last_px)
+                for code, sig_y in pending_buys:
+                    if len(shares) >= p["slots"]:
+                        break
+                    if code not in px or _is_limit_up(code, px[code], prev_px_map.get(code)):
+                        continue
+                    if _exec_buy(d, code, px[code], sig_y, cur_total_buy):
+                        bought_any = True
+                pending_buys = []
 
         mv = sum(shares[c] * last_px[c] for c in shares if c in last_px)
         total = cash + mv
@@ -380,100 +587,46 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
             values_out.append(total)
             price_values_out.append(px_nav)
             prev_total = total
+        elif bought_any:
+            started = True
+            dates_out.append(d)
+            values_out.append(total)
+            price_values_out.append(total)
+            prev_total = total
+            last_q = d[:4] + "-" + str((int(d[5:7]) - 1) // 3)
 
-        # 季度逆波再平衡 + 闲置分红现金清扫
+        # 盘后信号判定
         cur_q = d[:4] + "-" + str((int(d[5:7]) - 1) // 3)
         if p["rebal_qtr"] and started and cur_q != last_q and len(shares) >= 5:
             last_q = cur_q
-            tradable = [c for c in shares if c in px]
-            if tradable:
-                target_invest = total * min(1.0, len(shares) / float(p["slots"]))
-                frozen_mv = sum(shares[c] * last_px[c] for c in shares if c not in px)
-                avail = max(0.0, target_invest - frozen_mv)
-                if p["inv_vol_rebal"]:
-                    raw_w = {
-                        c: 1.0 / max(p["vol_floor"], vol_map.get(c, {}).get(d, 0.30))
-                        for c in tradable
-                    }
-                else:
-                    raw_w = {c: 1.0 for c in tradable}
-                # 按单股上限（stock_cap）与一级行业上限（industry_cap）裁剪再平衡目标市值
-                sw = sum(raw_w.values())
-                tgt_mv = {c: min(avail * (raw_w[c] / sw), total * p["stock_cap"]) for c in tradable}
-                # 行业上限约束：含停牌持仓市值，防止逆波配权加仓击穿 20% 行业红线
-                ind_frozen = {}
-                for c in shares:
-                    if c not in px and c in last_px:
-                        ind_c = info[c]["ind1"]
-                        ind_frozen[ind_c] = ind_frozen.get(ind_c, 0.0) + shares[c] * last_px[c]
-                by_ind = {}
-                for c in tradable:
-                    by_ind.setdefault(info[c]["ind1"], []).append(c)
-                for ind_c, cs in by_ind.items():
-                    ind_cap_mv = max(0.0, total * p["industry_cap"] - ind_frozen.get(ind_c, 0.0))
-                    ind_sum = sum(tgt_mv[c] for c in cs)
-                    if ind_sum > ind_cap_mv and ind_sum > 1e-9:
-                        scale = ind_cap_mv / ind_sum
-                        for c in cs:
-                            tgt_mv[c] *= scale
-                sell_cost = p["fee_rate"] + p.get("stamp_tax", 0.0)
-                band_mv = total * p["rebal_band"]
-                q_trims, q_adds = [], []
-                for c in tradable:
-                    diff = shares[c] * px[c] - tgt_mv[c]
-                    if diff > band_mv:
-                        shares[c] -= diff / px[c]
-                        cash += diff * (1.0 - sell_cost)
-                        rebal_count += 1
-                        q_trims.append("{} {}".format(c, info[c]["name"]))
-                for c in tradable:
-                    need = tgt_mv[c] - shares[c] * px[c]
-                    if need > band_mv and cash > 1e-6:
-                        spend = min(need, cash / (1.0 + p["fee_rate"]))
-                        old_q = shares[c]
-                        add_q = spend / px[c]
-                        if c in buy_meta and old_q + add_q > 0:
-                            buy_meta[c]["price"] = (
-                                buy_meta[c]["price"] * old_q + spend
-                            ) / (old_q + add_q)
-                        shares[c] = old_q + add_q
-                        cash -= spend * (1.0 + p["fee_rate"])
-                        rebal_count += 1
-                        q_adds.append("{} {}".format(c, info[c]["name"]))
-                if q_trims or q_adds:
-                    rebal_events.append({"date": d, "trims": q_trims, "adds": q_adds,
-                                         "count": len(q_trims) + len(q_adds)})
+            if next_day_exec:
+                pending_rebal = True
+            else:
+                _exec_rebal(d, px, prev_px_map, total)
 
         sold_today = False
         for code in list(shares):
-            if code not in px:
+            if code not in px or code in pending_sells:
                 continue
             y, _, _, _ = _eval_div_state(vis_tl[code], d, px[code],
                                          p["max_yield"], p["spike_ratio"])
             qbad, _ = _qtr_state(q_tl[code], d)
             if y < p["sell_yield"] or qbad:
-                amount = shares[code] * px[code]
-                fee = amount * (p["fee_rate"] + p.get("stamp_tax", 0.0))
-                cash += amount - fee
                 if qbad:
                     reason = "扣非/季报同比<={:.0f}%".format(p["qtr_sell"])
                 elif y <= 0:
                     reason = "年度分红断档停派"
                 else:
                     reason = "股息率<{:.1f}%（估值过激止盈）".format(p["sell_yield"])
-                trades.append({
-                    "date": d, "code": code, "name": info[code]["name"],
-                    "industry": info[code]["ind1"],
-                    "action": "卖出", "price": round(px[code], 3),
-                    "shares": round(shares[code], 2),
-                    "amount": round(amount, 2), "fee": round(fee, 2),
-                    "yield": round(y, 2), "reason": reason,
-                })
-                del shares[code]
-                buy_meta.pop(code, None)
-                sold_today = True
+                if next_day_exec:
+                    pending_sells[code] = (reason, y)
+                    sold_today = True
+                else:
+                    _exec_sell(d, code, px[code], reason, y)
+                    sold_today = True
 
-        if len(shares) >= p["slots"] and not sold_today:
+        projected_slots = len(shares) - len(pending_sells)
+        if projected_slots >= p["slots"] and not sold_today:
             continue
 
         cands = []
@@ -500,41 +653,21 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
             cands.append((score, y, code))
         cands.sort(key=lambda x: (-x[0], x[2]))
 
-        bought_any = False
-        for _, y, code in cands:
-            if len(shares) >= p["slots"]:
-                break
-            target = total * p["stock_cap"]
-            ind = info[code]["ind1"]
-            ind_mv = sum(shares[c] * last_px[c] for c in shares
-                         if c in last_px and info[c]["ind1"] == ind)
-            if ind_mv + target > total * p["industry_cap"] + 1e-9:
-                continue
-            spend = min(target, cash / (1.0 + p["fee_rate"]))
-            if spend <= 1e-6:
-                break
-            qty = spend / px[code]
-            fee = spend * p["fee_rate"]
-            cash -= spend + fee
-            shares[code] = qty
-            buy_meta[code] = {"date": d, "price": px[code]}
-            bought_any = True
-            trades.append({
-                "date": d, "code": code, "name": info[code]["name"],
-                "industry": info[code]["ind1"],
-                "action": "买入", "price": round(px[code], 3),
-                "shares": round(qty, 2), "amount": round(spend, 2),
-                "fee": round(fee, 2), "yield": round(y, 2),
-                "reason": "D8达标（TR>=MA60/低杠杆/高Yield/Vol）",
-            })
-
-        if not started and bought_any:
-            started = True
-            dates_out.append(d)
-            values_out.append(INITIAL)
-            price_values_out.append(INITIAL)
-            prev_total = INITIAL
-            last_q = cur_q
+        if next_day_exec:
+            pending_buys = [(code, y) for _, y, code in cands[:p["slots"] * 2]]
+        else:
+            for _, y, code in cands:
+                if len(shares) >= p["slots"]:
+                    break
+                if _exec_buy(d, code, px[code], y, total):
+                    bought_any = True
+            if not started and bought_any:
+                started = True
+                dates_out.append(d)
+                values_out.append(INITIAL)
+                price_values_out.append(INITIAL)
+                prev_total = INITIAL
+                last_q = cur_q
 
     if not started or len(dates_out) < 2:
         return None
@@ -1042,7 +1175,7 @@ def render_block(r):
         '<th>股息率</th><th>连续</th><th>扣非同比</th><th>负债率</th><th>替补状态</th>'
         '</tr></thead><tbody>' + "".join(wl_rows) + '</tbody></table></div></div>'
         '<div class="dv-card"><h3>最近调仓流水（近 15 笔）'
-        '<span class="sub">收盘信号当日执行</span></h3>'
+        '<span class="sub">收盘信号次日执行（含涨跌停保护与滑点）</span></h3>'
         '<div class="dv-tbl-wrap"><table class="dv-tbl"><thead><tr>'
         '<th>日期</th><th>代码 / 名称</th><th>行业</th><th>动作</th>'
         '<th>价格</th><th>股息率</th><th>触发原因</th>'

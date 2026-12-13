@@ -17,6 +17,8 @@ SCRIPTS = [
     "audit_dividend.py",
     "audit_iv_momentum.py",
     "audit_ops_center.py",
+    "audit_dual_pool.py",
+    "audit_regime_switch.py",
 ]
 
 failed = []

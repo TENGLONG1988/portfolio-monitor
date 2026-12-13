@@ -391,6 +391,7 @@ PAGES = (
     ("/basis", "IC 价差"),
     ("/dual", "滚期指"),
     ("/dividend", "股息率策略"),
+    ("/regime", "低谷轮动"),
 )
 _PAGE_NAMES = {p: n for p, n in PAGES}
 
@@ -429,6 +430,7 @@ _NAV_CSS = """
 <a href="/basis" data-page="/basis">IC 价差</a>
 <a href="/dual" data-page="/dual">滚期指</a>
 <a href="/dividend" data-page="/dividend">股息率策略</a>
+<a href="/regime" data-page="/regime">低谷轮动</a>
 </nav>
 <style>
 .pnav{display:inline-flex;align-items:stretch;gap:2px;flex-wrap:nowrap;align-self:stretch}
@@ -576,6 +578,7 @@ _PAGE_SLUGS = {
     "/basis": "basis",
     "/dual": "dual",
     "/dividend": "dividend",
+    "/regime": "regime",
 }
 
 
@@ -712,6 +715,16 @@ def _render_page_bytes(path, fast_boot=False, include_slow=True):
             raise RuntimeError("股息率策略板块渲染失败")
         html = _shell("股息率策略回测数据截至 " + d["end"], block,
                       dv.DV_CSS, active=path)
+    elif path == "/regime":
+        import regime_switch_core as rs
+        d = rs.compute()
+        if not d:
+            raise RuntimeError("低谷轮动策略数据不可用")
+        block = rs.render_block(d)
+        if not block:
+            raise RuntimeError("低谷轮动策略板块渲染失败")
+        html = _shell("低谷轮动策略数据截至 " + d["end"], block,
+                      rs.RS_CSS, active=path)
     else:
         raise RuntimeError("未知页面: " + path)
     raw = html.encode("utf-8")
@@ -906,6 +919,7 @@ def _warmup_all():
         warm_one("/", include_slow=False)
         # 4. 最后单线程隔离预热最耗 CPU 的 /dividend，完成后再合入首页
         if warm_one("/dividend", include_slow=True):
+            warm_one("/regime", include_slow=True)
             warm_one("/", include_slow=True)
         print("warmup pages done (round={})".format("init" if first_round else "refresh"),
               flush=True)

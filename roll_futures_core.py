@@ -8,7 +8,8 @@
 - 策略与物理时序：期限结构斜率择时 + 提前 3 自然日换月（零历史窗口、零未来函数）。
   当持仓距交割日 ≤ 3 自然日（通常为交割周二~周四收盘，避开交割周五结算/流动性风险），
   直接对比候选下月与季月合约当日年化贴水率：季月年化贴水 ≥ 下月年化贴水选季月，否则选下月，
-  同日收盘平旧开新（2 腿手续费万 0.24 单边），次日无缝衔接新合约盯市。
+  同日收盘平旧开新（2 腿手续费万 0.24 单边 + 每腿 1.0 点滑点），次日无缝衔接新合约盯市；
+  逐日按 12% 维持保证金检查，穿仓即强平冻结权益，杜绝「死而复生」。
 - 统计口径（统一调用 metrics.futures_stats）：
   - 累计/年化均以初始基准 100.0 为分母（真实计入首日建仓费），年化按真实日历天 CAGR；
   - 波动率与夏普按固定初始现金日盈亏率 (Δ权益 / 初始现金) × √252 计算，杜绝穿仓负分母反转与除零崩溃；
@@ -169,14 +170,22 @@ def _compute_uncached():
         sim = fe.simulate_roll(fut, meta, dates,
                                mult=spec["mult"], fee_rate=FEE_RATE,
                                mode="term_slope", spot=spot,
-                               early_days=EARLY_DAYS, slope_thresh=SLOPE_THRESH)
+                               early_days=EARLY_DAYS, slope_thresh=SLOPE_THRESH,
+                               slippage_pts=fe.SLIPPAGE_PTS,
+                               initial_cash=CASH,
+                               maint_margin_rate=MARGIN_RATE)
         daily = sim["daily_pnl"]
         fees = sim["cum_fee"]
         acct = [CASH + daily[i] - fees[i] for i in range(len(dates))]
         vals = [a / CASH * 100.0 for a in acct]
         st = futures_stats(vals, dates, rf=RF, base=100.0)
-        if st.get("ever_negative"):
-            blowups.append({"code": code, "date": st["min_date"], "min_val": st["min_val"]})
+        liq = bool(sim.get("liquidated"))
+        liq_d = sim.get("liquidated_date")
+        if liq:
+            st["calmar"] = None
+        if st.get("ever_negative") or liq:
+            blowups.append({"code": code, "date": liq_d or st["min_date"],
+                            "min_val": st["min_val"], "liquidated": liq})
         c0 = sim["holdings"].get(dates[0])
         px0 = fut.get(c0, {}).get(dates[0]) if c0 else None
         notional0 = (px0 * spec["mult"]) if px0 else 0.0
@@ -211,7 +220,7 @@ def _compute_uncached():
             },
             "ret": st["ret"], "ann": st["ann"], "mdd": st["mdd"],
             "vol": st["vol"], "sharpe": st["sharpe"], "calmar": st["calmar"],
-            "ever_negative": st["ever_negative"],
+            "ever_negative": st["ever_negative"], "liquidated": liq, "liquidated_date": liq_d,
             "min_val": st["min_val"], "min_date": st["min_date"],
             "notional0": notional0, "lev0": lev0,
             "n_rolls": len(sim["rolls"]),
@@ -277,7 +286,10 @@ def _metric_cards(series):
             '<em data-k="{k}" data-m="{m}"{cls}>{v}</em></div>'.format(
                 label=label, k=k, m=m, cls=(' class="' + cls + '"') if cls else '', v=v)
             for m, label, v, cls in rows)
-        if L.get("ever_negative"):
+        if L.get("liquidated"):
+            badge = '<span class="rf-badge is-blow" title="{} 触发 12% 保证金强平，净值最低 {:.1f}">已强平</span>'.format(
+                L.get("liquidated_date") or L["min_date"], L["min_val"])
+        elif L.get("ever_negative"):
             badge = '<span class="rf-badge is-blow" title="{} 净值最低 {:.1f}">曾穿仓</span>'.format(
                 L["min_date"], L["min_val"])
         else:
@@ -426,22 +438,22 @@ def render_block(series):
         b_txt = "、".join("{} 于 {} 最低跌至 {:.1f}".format(
             b["code"], b["date"], b["min_val"]) for b in blowups)
         blowup_line = (
-            "历史窗口内 {} 曾出现账户权益转负（理论穿仓），说明该固定现金口径在极端行情下会击穿初始本金；"
-            "回测未做强平/追保模拟，不可直接用于实盘。"
+            "历史窗口内 {} 曾触发 12% 维持保证金强平或权益转负，账户强平后冻结权益不再复活；"
+            "实盘需按至少 100% 名义价值配足备用金（≤1×杠杆），切勿按固定低保证金裸滚。"
         ).format(b_txt)
     else:
-        blowup_line = "历史窗口内四品种账户权益未转负，但极端行情仍可能击穿保证金；回测未做强平/追保模拟，不可直接用于实盘。"
+        blowup_line = "历史窗口内四品种未触发 12% 维持保证金强平，但回测未模拟盘中瞬时穿仓与大资金冲击，极端行情仍可能击穿保证金。"
 
     note = ("共同窗口 {start} → {end}（{pts} 个交易日，受 IM 2022-07-22 上市限制）· "
             "每品种 1 手真实月合约，初始现金 ¥{cash:,.0f}，单边手续费万 {fee:.2f}（IC/IM 乘数 200、IF/IH 300）· "
-            "期限结构斜率择时 + 提前 {ed} 自然日换月（距到期 ≤ {ed} 天收盘平旧开新；候选季月年化贴水 − 下月年化贴水 ≥ {st:+.1f}% 选季月，否则选下月，零历史窗口、无未来函数）· "
+            "期限结构斜率择时 + 提前 {ed} 自然日换月（距到期 ≤ {ed} 天收盘平旧开新；候选季月年化贴水 − 下月年化贴水 ≥ {st:+.1f}% 选季月，否则选下月，零历史窗口、无未来函数；每腿 1.0 点滑点 + 12% 维持保证金强平）· "
             "年化按日历天 CAGR；波动率与夏普按固定初始现金日盈亏率（无风险利率 {rf:.0f}%）计。").format(
                 start=dates[0], end=dates[-1], pts=len(dates), cash=series["cash"],
                 ed=series.get("early_days", EARLY_DAYS), st=series.get("slope_thresh", SLOPE_THRESH),
                 fee=series["fee_rate"] * 10000, rf=series["rf"])
     risk = ("<b>高杠杆与穿仓警示</b>"
             "<div>四品种均按 ¥{cash:,.0f} 现金滚 1 手，实际杠杆不同。{blowup}</div>"
-            "<div class=\"warn\">逐日盯市口径，未计滑点与冲击成本，极端回撤远大于现货，请谨慎评估风险。</div>").format(
+            "<div class=\"warn\">已计每腿 1.0 点滑点与 12% 维持保证金强平，但未模拟盘中瞬时穿仓与大资金冲击，极端回撤远大于现货。</div>").format(
                 cash=series["cash"], blowup=blowup_line)
     chart = (
         '<div class="rf-chart" id="rfChart">'

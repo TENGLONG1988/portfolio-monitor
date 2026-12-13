@@ -163,8 +163,8 @@ def build_dividends():
 
     候选池 = 历史累计现金分红 >= MIN_DIV_YEARS 年的股票全集（年报口径）。
     """
-    rds = [f"{y}-12-31" for y in _years_range()] + \
-          [f"{y}-06-30" for y in _years_range()]
+    rds = [f"{y}-{mm}-{dd}" for y in _years_range()
+           for mm, dd in (("12", "31"), ("06", "30"), ("09", "30"), ("03", "31"))]
     allrows = []
     with ThreadPoolExecutor(max_workers=8) as ex:
         def one(rd):

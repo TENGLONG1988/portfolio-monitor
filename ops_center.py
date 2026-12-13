@@ -227,9 +227,22 @@ def _eval_roll_futures(rf, today=None):
                 "level": "action", "title": t, "detail": det,
             })
 
-    # 重点评估 IC，同时检查 IF/IH/IM 是否在今日触发换月
+    # 重点评估 IC，同时检查 IF/IH/IM 是否在今日触发换月或强平
     ic = rf["lines"].get("IC") or {}
     ic_lt = ic.get("latest") or {}
+    liq_codes = [
+        "{}({})".format(c, (rf["lines"].get(c) or {}).get("liquidated_date") or "—")
+        for c in (rf.get("order") or ("IC",))
+        if (rf["lines"].get(c) or {}).get("liquidated")
+    ]
+    if ic.get("liquidated"):
+        return [{
+            "key": "ic_roll", "cat": "futures", "module": "滚 IC / 期指", "link": "/dual",
+            "level": "warn", "date": ic.get("liquidated_date") or as_of,
+            "title": "滚期指触发 12% 保证金强平（已冻结，不可实盘）",
+            "detail": "固定低保证金口径下已强平品种：{}。实盘须按全额名义价值（≤1×杠杆）或分级追保方案配足备用金。".format(
+                "、".join(liq_codes)),
+        }], hist
     if not ic_lt:
         return [{
             "key": "ic_roll", "cat": "futures", "module": "滚 IC / 期指", "link": "/dual",
@@ -383,17 +396,26 @@ def _eval_permanent(perm, iv_series=None):
             "level": "action", "title": t, "detail": det,
         })
 
-    # 当日判定
+    # 当日判定（严格区分信号日与次日执行日；IV 滞后时 fail-closed 阻断指令）
     trig_parts = []
     for key, label in (("native", "原生±40%"), ("rb10", "10%偏离"), ("rb8", "8%偏离")):
         r = runs.get(key) or {}
         evs = r.get("events") or []
-        if evs and evs[-1].get("date") == as_of:
-            ev = evs[-1]
-            u = "%" if ev.get("mode") == "rel" else "pp"
-            trig_parts.append("{}（{} 偏离 {:.2f}{}）".format(label, ev["leg"], float(ev["dev"]), u))
+        if not evs:
+            continue
+        ev = evs[-1]
+        u = "%" if ev.get("mode") == "rel" else "pp"
+        if ev.get("exec_date") == as_of:
+            trig_parts.append("今日收盘执行 {}（{} 触发，{} 偏离 {:.2f}{}）".format(
+                label, ev["date"], ev["leg"], float(ev["dev"]), u))
+        elif ev.get("date") == as_of:
+            trig_parts.append("今日触发 {}（{} 偏离 {:.2f}{}，次一交易日收盘执行）".format(
+                label, ev["leg"], float(ev["dev"]), u))
 
-    iv_today = [e for e in iv_events if e.get("date") == as_of or e.get("exec_date") == as_of]
+    iv_blocked = bool((iv_series or {}).get("signal_blocked") or (iv_series or {}).get("iv_stale"))
+    iv_today = [] if iv_blocked else [
+        e for e in iv_events if e.get("date") == as_of or e.get("exec_date") == as_of
+    ]
     iv_msgs = []
     for e in iv_today:
         cat = e.get("cat") or e.get("leg") or ""
@@ -406,7 +428,7 @@ def _eval_permanent(perm, iv_series=None):
     rb10_lt = rb10.get("latest") or {}
     nat_dev = nat_lt.get("dev")
     c_dev = rb10_lt.get("dev")
-    stale_note = "；注意：IV 静态快照已滞后，请更新" if (iv_series or {}).get("iv_stale") else ""
+    stale_note = "；注意：IV 静态快照已滞后，已阻断 IV 调仓信号，请更新" if iv_blocked else ""
 
     if trig_parts or iv_msgs:
         act_list = []
