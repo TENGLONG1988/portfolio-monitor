@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""低谷轮动策略（regime_switch_core）离线第一性原理单元测试闸门。"""
+"""「股息增强」策略（regime_switch_core）离线第一性原理单元测试闸门。"""
 import datetime
 import os
 import sys
@@ -9,6 +9,8 @@ PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJ not in sys.path:
     sys.path.insert(0, PROJ)
 
+import dual_pool_core as dpc
+import futures_engine as fe
 import regime_switch_core as rs
 import server
 
@@ -21,11 +23,9 @@ def test_entry_basis_median_and_extreme():
     """验证 3 日贴水中位数过滤单日毛刺 + 5Y<=25%&中位>=8% 入场 + 5Y<=10% 极端深坑兜底。"""
     n = 40
     dates = _make_dates(n)
-    # 0..19 震荡 100..119；20..24 跌到 102（处于 15%~20% 低分位，>10%）
     spots = [100.0 + i for i in range(20)] + [102.5, 102.5, 101.5, 101.5] + [115.0] * 16
     spot_map = dict(zip(dates, spots))
 
-    # 场景1：仅第 22 天单日贴水尖刺 +15%，前后两天 +2%，3 日中位数=2% < 8%，绝不得被毛刺骗进场
     disc_spike = {d: 2.0 for d in dates}
     disc_spike[dates[22]] = 15.0
     _, ev_spike = rs.compute_regime_signals(
@@ -36,7 +36,6 @@ def test_entry_basis_median_and_extreme():
     )
     assert len(ev_spike) == 0, f"single-day basis spike should be filtered: {ev_spike}"
 
-    # 场景2：第 22、23 两天连续高贴水 +10%，3 日中位数=10% >= 8%，在第 23 天精准触发入场
     disc_real = {d: 2.0 for d in dates}
     disc_real[dates[22]] = 10.0
     disc_real[dates[23]] = 10.0
@@ -48,7 +47,6 @@ def test_entry_basis_median_and_extreme():
     )
     assert len(ev_real) == 1 and ev_real[0]["signal_idx"] == 23 and ev_real[0]["to_regime"] == "IC_DUAL"
 
-    # 场景3：贴水全程为 0%，但第 25 天暴跌至 50（5Y 分位 <= 10%），触发极端深坑兜底
     spots_ext = list(spots)
     spots_ext[25] = 50.0
     _, ev_ext = rs.compute_regime_signals(
@@ -63,8 +61,6 @@ def test_entry_basis_median_and_extreme():
 
 def test_exit_ma60_t1_friction_and_reality_gate():
     """验证过 65% 启动开关后破 MA 退出、严格 T+1 执行、0.50% 双边摩擦与逐轮净超额计算。"""
-    # 0..19: 100..119；20: 暴跌到 80（极端兜底入场）；21..30: 稳步涨到 130（过 65% 分位且在 MA5 之上不卖）；
-    # 31..35: 跌破 MA5 触发退出
     spots = (
         [100.0 + i for i in range(20)]
         + [80.0]
@@ -74,7 +70,6 @@ def test_exit_ma60_t1_friction_and_reality_gate():
     n = len(spots)
     dates = _make_dates(n)
     spot_map = dict(zip(dates, spots))
-    # 股息率恒定 100（日收益 0）；IC 双池恒定每日 +1%
     div_map = {d: 100.0 for d in dates}
     dual_map = {d: 100.0 * (1.01 ** i) for i, d in enumerate(dates)}
     disc_map = {d: 10.0 for d in dates}
@@ -89,27 +84,21 @@ def test_exit_ma60_t1_friction_and_reality_gate():
     )
     evs = sim["events"]
     assert len(evs) == 2, f"expected 1 enter + 1 exit, got {evs}"
-    # 信号 20 -> T+1 执行 21
     assert evs[0]["signal_date"] == dates[20] and evs[0]["exec_date"] == dates[21]
     assert evs[0]["to"] == "IC_DUAL"
-    # 入场执行日 21 当日赚的仍是旧态（div=0%），收盘扣 0.50% 摩擦
     assert abs(sim["rot_nav"][21] - 99.5) < 1e-9, f"T+1 enter friction wrong: {sim['rot_nav'][21]}"
-    # 执行次日 22 才开始赚 IC 双池 +1%
     assert abs(sim["rot_nav"][22] - 99.5 * 1.01) < 1e-9, f"T+2 new regime ret wrong: {sim['rot_nav'][22]}"
-    # 出场信号必在第 31 天（跌破 MA5），T+1 执行在第 32 天
     assert evs[1]["signal_date"] == dates[31] and evs[1]["exec_date"] == dates[32]
     assert evs[1]["to"] == "DIVIDEND"
-    # 核验逐轮超额表与现实放行门
     assert len(sim["cycles"]) == 1
     assert sim["cycles"][0]["net_excess"] > 0 and sim["reality_gate"]["wins"] == 1
     print("  [PASS] UNIT-REGIME-EXIT-MA60-AND-T1-FRICTION")
 
 
 def test_cooldown_hysteresis():
-    """验证退出后 60 日冷却期杜绝低位反复抽风。"""
+    """验证退出后冷却期杜绝低位反复抽风。"""
     n = 80
     dates = _make_dates(n)
-    # 前 20 天高位，第 20 天暴跌进场，第 26 天暴涨过 65%，第 27 天破 MA 退出；第 28~40 天再次暴跌，但在冷却期内不得再次入场
     spots = (
         [100.0 + i for i in range(20)]
         + [70.0, 75.0, 85.0, 95.0, 110.0, 125.0, 130.0, 90.0]
@@ -122,7 +111,6 @@ def test_cooldown_hysteresis():
         enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
         exit_arm_pct=0.65, min_hold_days=5, cooldown_days=20,
     )
-    # 退出在 idx=27，冷却 20 天 -> 最早 idx=47 才允许再次进场
     assert len(evs) == 3, f"expected enter, exit, re-enter after cooldown, got {evs}"
     assert evs[2]["signal_idx"] - evs[1]["signal_idx"] >= 20
     print("  [PASS] UNIT-REGIME-COOLDOWN-HYSTERESIS")
@@ -150,9 +138,109 @@ def test_zero_lookahead():
     print("  [PASS] UNIT-REGIME-ZERO-LOOKAHEAD")
 
 
+def test_two_stage_2x_and_split_friction():
+    """验证股息增强 2.0× 两档对照引擎：连续 5 日 >MA60 升档、0.50%/0.20% 区分摩擦与 E3a 最高优先级退出。"""
+    spots = (
+        [100.0 + i for i in range(20)]
+        + [80.0]
+        + [90.0, 95.0, 102.0, 108.0, 112.0, 116.0, 120.0, 124.0]
+        + [128.0, 132.0, 136.0, 138.0]
+        + [105.0, 105.0, 105.0]
+    )
+    dates = _make_dates(len(spots))
+    spot_map = dict(zip(dates, spots))
+    div_map = {d: 100.0 for d in dates}
+    disc_map = {d: 10.0 for d in dates}
+
+    sim2 = rs.simulate_dividend_enhance_2x(
+        dates, spot_map, div_map, ic_ann_disc_map=disc_map,
+        lev_stage2=2.0, ma_confirm_days=5,
+        def_switch_friction=0.0050, stage_switch_friction=0.0020,
+        pct_win=30, ma_win=5, basis_med_win=3, min_warmup=15,
+        enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+        exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10,
+    )
+    evs = sim2["events"]
+    tos = [e["to"] for e in evs]
+    assert tos == ["IC_1X", "IC_HIGH", "DIVIDEND"], f"unexpected 2x transitions: {evs}"
+    assert abs(sim2["rot_nav"][evs[0]["exec_idx"]] - 99.5) < 1e-6
+    assert len(sim2["cycles"]) == 1 and sim2["cycles"][0]["reached_high"] is True
+    print("  [PASS] UNIT-REGIME-TWO-STAGE-2X-AND-SPLIT-FRICTION")
+
+
+def test_ext_spot_fail_closed():
+    """验证 2014-07 扩展现货拉取失败或缺失锚点时严格 fail-closed，且渲染不静默误报真 5 年窗口。"""
+    orig_load = rs.rfc._load_cache
+    orig_perm = rs.pc.compute
+    orig_rjson = rs.pc.read_json
+    orig_div = rs.dvc.compute
+    orig_fetch_idx = rs.fe.fetch_index
+
+    dates = _make_dates(300, datetime.date(2019, 7, 1))
+    fut = {"IC2009": {d: 5000.0 for d in dates}}
+    spot = {d: 5000.0 for d in dates}
+    pnav = {c: {d: 1.0 for d in dates} for c in dpc.PERM_CODES}
+    try:
+        rs.rfc._load_cache = lambda: {"IC": {"fut": fut, "spot": spot}}
+        rs.pc.compute = lambda: {"dates": dates, "values": [100.0] * len(dates)}
+        rs.pc.read_json = lambda _p: {"navs": pnav}
+        rs.dvc.compute = lambda: {"dates": dates, "values": [100.0] * len(dates)}
+
+        rs.fe.fetch_index = lambda _idx, _beg: (_ for _ in ()).throw(RuntimeError("network down"))
+        assert rs._compute_uncached() is None, "ext_spot exception must fail-closed"
+
+        rs.fe.fetch_index = lambda _idx, _beg: {"2019-07-01": 5000.0}
+        assert rs._compute_uncached() is None, "ext_spot missing 2014 anchor must fail-closed"
+    finally:
+        rs.rfc._load_cache = orig_load
+        rs.pc.compute = orig_perm
+        rs.pc.read_json = orig_rjson
+        rs.dvc.compute = orig_div
+        rs.fe.fetch_index = orig_fetch_idx
+
+    d45 = _make_dates(45)
+    s45 = [100.0 + i for i in range(20)] + [70.0] * 10 + [130.0] * 10 + [100.0] * 5
+    sim = rs.simulate_regime_switch(
+        d45, dict(zip(d45, s45)), {d: 100.0 + i * 0.1 for i, d in enumerate(d45)},
+        {d: 100.0 + i * 0.4 for i, d in enumerate(d45)},
+        ic_ann_disc_map={d: 10.0 for d in d45},
+        pct_win=30, ma_win=5, basis_med_win=3, min_warmup=15,
+        enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+        exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10,
+    )
+    sim["ready"] = True
+    sim["ext_spot_ready"] = False
+    sim["perm_nav"] = [100.0 + i * 0.2 for i in range(len(d45))]
+    sim["perm_stats"] = rs.nav_stats(sim["perm_nav"], d45, rf=rs.RF)
+    sim["dual_meta"] = {"max_risk_deg": 55.0, "l1_draws": 1, "recycles": 0, "liquidated": False, "stale_pos_days": 0}
+    html = rs.render_block(sim)
+    assert "扩展历史回退提示" in html and "5Y 分位已扩展至 2014-07 起真 5 年窗口" not in html
+    print("  [PASS] UNIT-REGIME-EXT-SPOT-FAIL-CLOSED")
+
+
+def test_dual_pool_term_slope_roll():
+    """验证 dual_pool_core 接入 term_slope 换月内核：提前 3 日换月、零滞留、零未来函数。"""
+    dates = _make_dates(25, datetime.date(2024, 1, 2))
+    spot = {d: 5200.0 for d in dates}
+    fut = {
+        "IC2401": {d: 5180.0 for d in dates if d <= "2024-01-19"},
+        "IC2402": {d: 5140.0 for d in dates},
+    }
+    meta = fe.build_meta("IC", fut)
+    pnav = {c: {d: 1.0 for d in dates} for c in dpc.PERM_CODES}
+    r = dpc.simulate_dual_pool(
+        "IC", fut, spot, meta, pnav, dates, {}, {}, {},
+        capital_ratio=1.0, use_bridge=False, dynamic_target=True, use_iv_linkage=False,
+        perm_weights=rs.OFFENSE_PERM_WEIGHTS, roll_mode="term_slope",
+    )
+    assert r is not None and not r["liquidated"] and r["stale_pos_days"] == 0
+    assert r["n_rolls"] >= 1, f"expected term_slope roll before expiry, got {r}"
+    print("  [PASS] UNIT-DUAL-POOL-TERM-SLOPE-ROLL")
+
+
 def test_render_and_server_registration():
-    """验证渲染输出包含现实放行门、逐轮净超额表及 server.py 路由注册。"""
-    assert "/regime" in server._PAGE_NAMES and server._PAGE_NAMES["/regime"] == "低谷轮动"
+    """验证渲染输出包含双现实放行门、逐轮净超额表及 server.py 路由更名为「股息增强」。"""
+    assert "/regime" in server._PAGE_NAMES and server._PAGE_NAMES["/regime"] == "股息增强"
     assert "/regime" in server._PAGE_SLUGS and 'data-page="/regime"' in server._NAV_CSS
 
     dates = _make_dates(45)
@@ -167,19 +255,24 @@ def test_render_and_server_registration():
         exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10,
     )
     sim["ready"] = True
+    sim["ext_spot_ready"] = True
     sim["perm_nav"] = [100.0 + i * 0.2 for i in range(len(dates))]
     sim["perm_stats"] = rs.nav_stats(sim["perm_nav"], dates, rf=rs.RF)
-    sim["dual_meta"] = {"max_risk_deg": 62.7, "l1_draws": 7, "recycles": 10, "liquidated": False, "stale_pos_days": 0}
+    sim["dual_meta"] = {"max_risk_deg": 56.8, "l1_draws": 2, "recycles": 4, "liquidated": False, "stale_pos_days": 0}
     html = rs.render_block(sim)
-    assert "rsCanvas" in html and "rsData" in html and "现实放行门" in html and "逐轮进攻窗口净超额核验" in html
+    assert "股息增强" in html and "rsCanvas" in html and "rsData" in html
+    assert "现实放行门" in html and "逐轮进攻窗口净超额核验" in html
     print("  [PASS] UNIT-REGIME-RENDER-AND-SERVER")
 
 
 if __name__ == "__main__":
-    print("=== 低谷轮动策略（A2+E3a 红蓝对抗升级版）第一性原理单元测试 ===")
+    print("=== 股息增强策略（v2：1.0× 主线 / 2.0× 两档对照）第一性原理单元测试 ===")
     test_entry_basis_median_and_extreme()
     test_exit_ma60_t1_friction_and_reality_gate()
     test_cooldown_hysteresis()
     test_zero_lookahead()
+    test_two_stage_2x_and_split_friction()
+    test_ext_spot_fail_closed()
+    test_dual_pool_term_slope_roll()
     test_render_and_server_registration()
     print("=== 闸门结论 === PASS")

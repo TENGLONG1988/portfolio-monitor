@@ -165,7 +165,7 @@ def _buy_perm_underweight(shares, nav_today, cash_in, perm_weights=None):
 def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_map, q_map,
                        dual_stress_dates=None, capital_ratio=1.0,
                        use_bridge=True, dynamic_target=True, use_iv_linkage=True,
-                       perm_weights=None, broker_margin=None):
+                       perm_weights=None, broker_margin=None, roll_mode="gap"):
     """单品种 1 手双池 Return Stacking 历史回测（严格 T+1 ETF 交收 + 零未来函数）。
 
     参数：
@@ -179,13 +179,18 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
     dual_stress_dates = dual_stress_dates or set()
     w_map = perm_weights if perm_weights is not None else PERM_WEIGHTS
     b_margin = BROKER_MARGIN if broker_margin is None else float(broker_margin)
-    lead_td = datetime.timedelta(days=fe.ROLL_LEAD_DAYS)
+    lead_td = datetime.timedelta(days=fe.EARLY_DAYS if roll_mode == "term_slope" else fe.ROLL_LEAD_DAYS)
 
     # 1. 首日建仓与三池初始化
     d0 = dates[0]
-    q0 = q_map.get(d0)
-    is_far0 = (q0 is not None and q0 >= fe.HI)
-    pos = far_map.get(d0) if is_far0 else near_map.get(d0)
+    if roll_mode == "term_slope":
+        sig0 = fe.pick_term_slope(fut, spot, meta, d0, datetime.date.fromisoformat(d0),
+                                  cur_code=None, slope_thresh=fe.SLOPE_THRESH)
+        pos = sig0["pick"] if sig0 else None
+    else:
+        q0 = q_map.get(d0)
+        is_far0 = (q0 is not None and q0 >= fe.HI)
+        pos = far_map.get(d0) if is_far0 else near_map.get(d0)
     px0 = fe._close_of(fut.get(pos, {}).get(d0)) if pos else None
     if not pos or px0 is None:
         return None
@@ -343,20 +348,31 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                                 recycles += 1
                                 last_recycle_idx = i
 
-                    # Step F: T-1 提前换月（取前一日 q_map，零未来函数；严格过滤 exp > cur_exp 杜绝到期滞留失联）
+                    # Step F: 提前换月（支持 term_slope 最佳实践提前 3 日 / 兼容旧版 gap 提前 1 日；严格过滤 exp > cur_exp）
                     if dd >= cur_exp - lead_td:
-                        q_sig = q_map.get(prev_d)
-                        if q_sig is None:
-                            q_sig = q_map.get(d)
-                        is_far = (q_sig is not None and q_sig >= fe.HI)
-                        nxt = far_map.get(d) if is_far else near_map.get(d)
-                        nxt_px = fe._close_of(fut.get(nxt, {}).get(d)) if nxt else None
-                        if (not nxt) or (nxt == pos) or (meta.get(nxt, cur_exp) <= cur_exp) or (nxt_px is None):
-                            cands = [c for c in fe.candidates(fut, spot, meta, d, dd) if c["exp"] > cur_exp]
-                            if cands:
-                                cands.sort(key=lambda c: c["exp"])
-                                picked = cands[-1] if is_far else cands[0]
-                                nxt, nxt_px = picked["code"], picked["fut"]
+                        if roll_mode == "term_slope":
+                            sig_ts = fe.pick_term_slope(fut, spot, meta, d, dd,
+                                                        cur_code=pos, slope_thresh=fe.SLOPE_THRESH)
+                            nxt = sig_ts["pick"] if sig_ts else None
+                            nxt_px = fe._close_of(fut.get(nxt, {}).get(d)) if nxt else None
+                            if (not nxt) or (nxt == pos) or (meta.get(nxt, cur_exp) <= cur_exp) or (nxt_px is None):
+                                cands = [c for c in fe.candidates(fut, spot, meta, d, dd) if c["exp"] > cur_exp]
+                                if cands:
+                                    cands.sort(key=lambda c: c["exp"])
+                                    nxt, nxt_px = cands[0]["code"], cands[0]["fut"]
+                        else:
+                            q_sig = q_map.get(prev_d)
+                            if q_sig is None:
+                                q_sig = q_map.get(d)
+                            is_far = (q_sig is not None and q_sig >= fe.HI)
+                            nxt = far_map.get(d) if is_far else near_map.get(d)
+                            nxt_px = fe._close_of(fut.get(nxt, {}).get(d)) if nxt else None
+                            if (not nxt) or (nxt == pos) or (meta.get(nxt, cur_exp) <= cur_exp) or (nxt_px is None):
+                                cands = [c for c in fe.candidates(fut, spot, meta, d, dd) if c["exp"] > cur_exp]
+                                if cands:
+                                    cands.sort(key=lambda c: c["exp"])
+                                    picked = cands[-1] if is_far else cands[0]
+                                    nxt, nxt_px = picked["code"], picked["fut"]
                         if nxt and nxt != pos and meta.get(nxt, cur_exp) > cur_exp and nxt_px is not None:
                             roll_fee = (px_pos + nxt_px) * mult * fe.FEE_RATE + 2.0 * fe.SLIPPAGE_PTS * mult
                             fut_cash -= roll_fee
