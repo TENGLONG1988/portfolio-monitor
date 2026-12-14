@@ -94,7 +94,7 @@
 ## 4. 使用方法
 
 1. **页面入口**：`/`（及 `/index.html`）、`/permanent`、`/usd-bond`、`/basis`、`/dual`、`/dividend`、`/regime`、`/perm-regime`（`/newgen` 302 跳转至 `/#newgen`）。
-   - `/perm-regime`（永久低谷两档策略 v2：实盘 `2.0×` / 对比 `2.5×` + 对称 5 日 MA60 升降档 + `ops_center` 监控）研发与红蓝对抗完整审计档案见 [`docs/strategies/perm_regime_v2_research.md`](docs/strategies/perm_regime_v2_research.md)。
+   - `/perm-regime`（永久增强 · 两档 IC 进攻策略 v2：实盘 `2.0×` / 对比 `2.5×` + 对称 5 日 MA60 升降档 + `ops_center` 监控）研发与红蓝对抗完整审计档案见 [`docs/strategies/perm_regime_v2_research.md`](docs/strategies/perm_regime_v2_research.md)。
 2. **健康探针**（均为 JSON）：
    - `/healthz`：快照基准日与组合数；
    - `/ops-healthz`：作战中心当日 action/warn/watch 条数、历史条数与逐项指令；
@@ -103,7 +103,7 @@
    - `/dq-healthz`：滚期指四品种共同窗口、累计收益与展期次数；
    - `/dividend-healthz`：股息率模式回测区间、净值点数、收益/年化/回撤、调仓与持仓数。
 3. **缓存与压缩**：仅 `200 OK` 的 HTML 响应带 `Cache-Control: public, max-age=60`；`503`、`404` 与全部 JSON 探针强制 `no-store`；客户端接受 gzip 且响应超过 1KB 时自动压缩。
-4. **审计**：`audits/run_all.py` 依次运行 13 个闸门（容错回归、滚期指、结构、页面、新生代、一致性、美元债、股息率策略、IV+动量双因子、作战中心、双池收益叠加、低谷轮动、永久低谷轮动），全部通过返回 0。
+4. **审计**：`audits/run_all.py` 依次运行 13 个闸门（容错回归、滚期指、结构、页面、新生代、一致性、美元债、股息率策略、IV+动量双因子、作战中心、双池收益叠加、低谷轮动、永久增强），全部通过返回 0。
 
 ## 5. 输入输出示例
 
@@ -141,7 +141,7 @@
 数据截至     2026-01-01
 偏离率       5.0pp      状态 正常
 明细         000001  目标 50.0%  实际 55.0%  差 +5.0pp
-             000002  目标 50.0%  实际 45.0%  差 -5.0pp
+             000002  目标 50.0%  实际 45.0%  差 -4.0pp
 ```
 
 偏离率演算：`(|50−55| + |50−45|) / 2 = 5.0pp`，低于阈值 8.0pp 故为「正常」。

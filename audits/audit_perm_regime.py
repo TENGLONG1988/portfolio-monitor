@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""永久低谷两档策略（perm_regime_core v2）离线第一性原理单元测试闸门。"""
+"""永久增强两档策略（perm_regime_core v2）离线第一性原理单元测试闸门。"""
 import datetime
 import os
 import sys
@@ -121,7 +121,7 @@ def test_no_dividend_dependency():
 
 def test_ops_center_monitoring_and_render():
     """验证 ops_center 监控 2.0x 实盘（action/watch/ok）及网页渲染同时包含 2.0x 与 2.5x。"""
-    assert "/perm-regime" in server._PAGE_NAMES and server._PAGE_NAMES["/perm-regime"] == "永久低谷"
+    assert "/perm-regime" in server._PAGE_NAMES and server._PAGE_NAMES["/perm-regime"] == "永久增强"
     assert "/perm-regime" in server._PAGE_SLUGS and 'data-page="/perm-regime"' in server._NAV_CSS
 
     # 1) ops_center action 状态（明日 T+1 升至 2.0x）
@@ -235,7 +235,7 @@ def test_ext_spot_fail_closed_and_render_guard():
 
 
 if __name__ == "__main__":
-    print("=== 永久低谷两档策略（v2：2.0× 实盘 / 2.5× 对比）第一性原理单元测试 ===")
+    print("=== 永久增强两档策略（v2：2.0× 实盘 / 2.5× 对比）第一性原理单元测试 ===")
     test_two_stage_symmetric_5d_and_priority()
     test_zero_lookahead_with_ext_spot()
     test_offense_weights_and_thread_safety()
