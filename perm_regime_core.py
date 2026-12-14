@@ -534,12 +534,16 @@ def _compute_uncached():
     if not meta:
         return None
 
-    # 拉取自 2014-07-01 起的扩展中证 500 现货，保证 2019-07-01 起每日皆为真 5 年分位（失败则优雅回退）
-    ext_spot = None
+    # 严格 fail-closed：拉取自 2014-07-01 起的扩展中证 500 现货，保证 2019-07-01 起每日皆为真 5 年分位；
+    # 拉取失败或样本未覆盖 2014-07 锚点即整体失败，严禁静默降级为短窗口分位。
     try:
         ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], EXT_SPOT_START)
     except Exception:
         ext_spot = None
+    if not ext_spot:
+        return None
+    if datetime.date.fromisoformat(min(ext_spot)) - EXT_SPOT_START > datetime.timedelta(days=fe.ANCHOR_GAP_DAYS):
+        return None
 
     perm_strat_map = dict(zip(perm["dates"], perm["values"]))
     perm_common = set.intersection(*[set(perm_navs[c]) for c in dpc.PERM_CODES])
@@ -793,8 +797,14 @@ def render_block(series):
         "".join(ev_rows) if ev_rows else '<tr><td colspan="8">共同窗口内尚未触发状态切换</td></tr>',
     )
 
+    ext_ready = bool(series.get("ext_spot_ready"))
+    win_desc = (
+        "5Y 分位已扩展至 2014-07 起真 5 年窗口"
+        if ext_ready
+        else "⚠️ 扩展历史现货未就绪（当前仅按共同窗口内历史估算分位，非真 5 年窗口）"
+    )
     note = (
-        "共同窗口 {start} → {end}（{pts} 日；5Y 分位已扩展至 2014-07 起真 5 年窗口）。"
+        "共同窗口 {start} → {end}（{pts} 日；{win_desc}）。"
         "<b>三态状态机（严格 T+1、对称 5 日 MA60 升降档）</b>：常态 100% 永久组合；"
         "低谷切入 <b>1.0× IC + 65% 去短债 3 资产永久</b>（511010=0%，35% 现钱全放期货户）；"
         "连续 <b>5 日</b>收盘 &gt; MA60 升至 <b>2.0×</b>（70% 期货户 + 30% 3资产 ETF），连续 <b>5 日</b>收盘 &lt; MA60 对称降回 1.0×；"
@@ -806,7 +816,7 @@ def render_block(series):
         "⑤ 样本局限：2019–2026 真 5 年分位仅触发 N = {cyc_n} 轮，长期收益预期按 13%–19% 中性看待。"
         "（2.0× 全周期峰值风险度 {mrd:.1f}%，抽血 {dr} 次，最低 ETF 余粮 {mp:.1f}%）。"
     ).format(
-        start=series["start"], end=series["end"], pts=series["points"],
+        start=series["start"], end=series["end"], pts=series["points"], win_desc=win_desc,
         mc=MIN_CAPITAL_WAN, cyc_n=len(series["cycles"]),
         mrd=rm2.get("max_risk_deg", 0.0), dr=rm2.get("l1_draws", 0), mp=rm2.get("min_perm_ratio", 100.0),
     )
