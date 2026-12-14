@@ -578,6 +578,7 @@ def _compute_uncached():
             dynamic_target=True,
             use_iv_linkage=False,
             perm_weights=OFFENSE_PERM_WEIGHTS,
+            roll_mode="term_slope",
         )
 
     # 1) 实盘执行主策略：两档 2.0×（对称连续 5 日升降档）

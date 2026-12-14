@@ -391,7 +391,7 @@ PAGES = (
     ("/basis", "IC 价差"),
     ("/dual", "滚期指"),
     ("/dividend", "股息率策略"),
-    ("/regime", "低谷轮动"),
+    ("/regime", "股息增强"),
     ("/perm-regime", "永久增强"),
 )
 _PAGE_NAMES = {p: n for p, n in PAGES}
@@ -431,7 +431,7 @@ _NAV_CSS = """
 <a href="/basis" data-page="/basis">IC 价差</a>
 <a href="/dual" data-page="/dual">滚期指</a>
 <a href="/dividend" data-page="/dividend">股息率策略</a>
-<a href="/regime" data-page="/regime">低谷轮动</a>
+<a href="/regime" data-page="/regime">股息增强</a>
 <a href="/perm-regime" data-page="/perm-regime">永久增强</a>
 </nav>
 <style>
@@ -507,6 +507,12 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
             return pr._CACHE.peek()
         return pr.compute()
 
+    def _load_dr():
+        import regime_switch_core as rs
+        if cached_only or not include_slow:
+            return rs._CACHE.peek()
+        return rs.compute()
+
     if cached_only:
         res = {
             "rf": roll_futures_core._CACHE.peek(),
@@ -515,6 +521,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
             "div": _safe_call(_load_div),
             "ubd": _safe_call(_load_ubd),
             "pr": _safe_call(_load_pr),
+            "dr": _safe_call(_load_dr),
         }
     else:
         tasks = {
@@ -525,6 +532,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
             "div": _load_div,
             "ubd": _load_ubd,
             "pr": _load_pr,
+            "dr": _load_dr,
         }
         res = {}
         with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
@@ -534,7 +542,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
     return ops_center.build_ops(
         results=results, threshold=THRESHOLD, mgr=mgr,
         rf=res["rf"], perm=res["perm"], iv_series=res["iv"],
-        div=res["div"], ubd=res["ubd"], perm_regime=res["pr"],
+        div=res["div"], ubd=res["ubd"], perm_regime=res["pr"], dividend_enhance=res["dr"],
     )
 
 
@@ -730,11 +738,11 @@ def _render_page_bytes(path, fast_boot=False, include_slow=True):
         import regime_switch_core as rs
         d = rs.compute()
         if not d:
-            raise RuntimeError("低谷轮动策略数据不可用")
+            raise RuntimeError("股息增强策略数据不可用")
         block = rs.render_block(d)
         if not block:
-            raise RuntimeError("低谷轮动策略板块渲染失败")
-        html = _shell("低谷轮动策略数据截至 " + d["end"], block,
+            raise RuntimeError("股息增强策略板块渲染失败")
+        html = _shell("股息增强策略数据截至 " + d["end"], block,
                       rs.RS_CSS, active=path)
     elif path == "/perm-regime":
         import perm_regime_core as pr
