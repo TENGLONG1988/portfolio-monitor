@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""「永久低谷两档策略」引擎（永久投资组合 ⇄ 左侧 1.0× IC + 3 资产永久 ⇄ 右侧 2.0×/2.5× IC + 3 资产永久）。
+"""「永久增强 · 两档 IC 进攻策略」引擎（永久投资组合 ⇄ 左侧 1.0× IC + 3 资产永久 ⇄ 右侧 2.0×/2.5× IC + 3 资产永久）。
 
 经 15 年全周期网格（2011-12 → 2026-12）+ 前后半段样本外 + 7.4 年真实合约级 + 整数手实盘模拟
 四重红蓝对抗审计定稿（详见 docs/strategies/perm_regime_v2_research.md）：
@@ -150,7 +150,7 @@ def simulate_perm_regime_v2(
     min_hold_days=MIN_HOLD_DAYS, cooldown_days=COOLDOWN_DAYS,
     leg_runner=None,
 ):
-    """永久低谷两档策略严格 T+1 状态机回测（支持 2.0× 实盘与 2.5× 对比）。
+    """永久增强两档策略严格 T+1 状态机回测（支持 2.0× 实盘与 2.5× 对比）。
 
     状态转移优先级（严格写死，杜绝高位该退不退）：
       1. 最高优先级：若处于进攻态（IC_1X / IC_HIGH）且 armed_exit=True 且 close < MA60（1 日即触发）
@@ -614,7 +614,7 @@ def _compute_uncached():
 
 
 def compute(force=False):
-    """产出永久低谷两档策略回测与当日信号（线程安全 TTL 缓存）。"""
+    """产出永久增强两档策略回测与当日信号（线程安全 TTL 缓存）。"""
     return _CACHE.get_or_compute(_compute_uncached, force=force)
 
 
@@ -631,7 +631,7 @@ def _stage_label(stage, armed_exit=False):
 
 
 def render_block(series):
-    """渲染「永久低谷两档策略」完整网页板块（2.0× 实盘主线 + 2.5× 理论上限对比）。"""
+    """渲染「永久增强 · 两档 IC 进攻策略」完整网页板块（2.0× 实盘主线 + 2.5× 理论上限对比）。"""
     if not series:
         return ""
     lt = series["latest"]
@@ -823,7 +823,7 @@ def render_block(series):
 
     return (
         '<section class="rs-panel">'
-        '<div class="rs-head"><b>永久低谷两档策略（实盘 2.0× · 对称 5 日 MA60 升降档 · 2.5× 对比）</b>'
+        '<div class="rs-head"><b>永久增强 · 两档 IC 进攻策略（实盘 2.0× · 对称 5 日 MA60 升降档 · 2.5× 对比）</b>'
         '<span>共同窗口 {start} → {end} · 浅红底色为低谷进攻区间</span></div>'
         '{hero}'
         '{gate_bar}'
@@ -835,11 +835,11 @@ def render_block(series):
         '<button type="button" data-span="all" class="on">全部</button></div>'
         '</div>'
         '<div class="rs-chart" id="rsChart">'
-        '<canvas id="rsCanvas" role="img" aria-label="永久低谷两档策略 2.0x 与 2.5x 净值对比"></canvas>'
+        '<canvas id="rsCanvas" role="img" aria-label="永久增强两档策略 2.0x 与 2.5x 净值对比"></canvas>'
         '<div class="pf-tip" id="rsTip"></div></div>'
         '<div class="rs-hint">浅红底色 = 低谷进攻态（左侧 1.0× 底仓 / 右侧 2.0× 满载）· 主线为 2.0× 实盘，次线为 2.5× 上限对比（禁实盘）· 滚轮缩放 · 点击锁定读数 · 点击空白全屏</div>'
         '<div class="rs-fs" id="rsFs" hidden>'
-        '<div class="rs-fs-bar"><span>永久低谷两档策略走势 · 全屏</span>'
+        '<div class="rs-fs-bar"><span>永久增强策略走势 · 全屏</span>'
         '<button type="button" id="rsFsReset">复位</button>'
         '<button type="button" id="rsFsClose">关闭 ✕</button></div>'
         '<div class="rs-fs-body"><canvas id="rsFsCanvas"></canvas><div class="pf-tip" id="rsFsTip"></div></div>'

@@ -392,7 +392,7 @@ PAGES = (
     ("/dual", "滚期指"),
     ("/dividend", "股息率策略"),
     ("/regime", "低谷轮动"),
-    ("/perm-regime", "永久低谷"),
+    ("/perm-regime", "永久增强"),
 )
 _PAGE_NAMES = {p: n for p, n in PAGES}
 
@@ -432,7 +432,7 @@ _NAV_CSS = """
 <a href="/dual" data-page="/dual">滚期指</a>
 <a href="/dividend" data-page="/dividend">股息率策略</a>
 <a href="/regime" data-page="/regime">低谷轮动</a>
-<a href="/perm-regime" data-page="/perm-regime">永久低谷</a>
+<a href="/perm-regime" data-page="/perm-regime">永久增强</a>
 </nav>
 <style>
 .pnav{display:inline-flex;align-items:stretch;gap:2px;flex-wrap:nowrap;align-self:stretch}
@@ -740,11 +740,11 @@ def _render_page_bytes(path, fast_boot=False, include_slow=True):
         import perm_regime_core as pr
         d = pr.compute()
         if not d:
-            raise RuntimeError("永久低谷轮动策略数据不可用")
+            raise RuntimeError("永久增强策略数据不可用")
         block = pr.render_block(d)
         if not block:
-            raise RuntimeError("永久低谷轮动策略板块渲染失败")
-        html = _shell("永久低谷轮动策略数据截至 " + d["end"], block,
+            raise RuntimeError("永久增强策略板块渲染失败")
+        html = _shell("永久增强策略数据截至 " + d["end"], block,
                       pr.PR_CSS, active=path)
     else:
         raise RuntimeError("未知页面: " + path)
