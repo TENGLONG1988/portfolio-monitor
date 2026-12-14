@@ -159,6 +159,7 @@ def test_ops_center_monitoring_and_render():
     sim2 = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots)), perm_map, lev_stage2=2.0, **kw)
     sim25 = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots)), perm_map, lev_stage2=2.5, **kw)
     sim2["ready"] = True
+    sim2["ext_spot_ready"] = True
     sim2["ref25_nav"] = sim25["rot_nav"]
     sim2["ref25_stats"] = sim25["rot_stats"]
     sim2["ref25_cycles"] = sim25["cycles"]
@@ -171,6 +172,68 @@ def test_ops_center_monitoring_and_render():
     print("  [PASS] UNIT-PERM-REGIME-OPS-AND-RENDER")
 
 
+def test_ext_spot_fail_closed_and_render_guard():
+    """故障注入：2014 扩展现货拉取异常/为空/样本截断必须严格 fail-closed 返回 None，且未就绪时页面严禁宣称真 5 年窗口。"""
+    import futures_engine as fe
+    import permanent_core as pc
+
+    orig_pc_compute = pc.compute
+    orig_pc_fetch = pc._fetch_all
+    orig_fe_prod = fe.fetch_product
+    orig_fe_meta = fe.build_meta
+    orig_fe_idx = fe.fetch_index
+
+    dummy_dates = _make_dates(5, start=datetime.date(2019, 7, 1))
+    dummy_navs = {c: {d: 1.0 for d in dummy_dates} for c in dpc.PERM_CODES}
+    dummy_ic = {
+        "fut": {"IC1907": {d: 5000.0 for d in dummy_dates}},
+        "spot": {d: 5000.0 for d in dummy_dates},
+    }
+
+    try:
+        pc.compute = lambda: {"dates": dummy_dates, "values": [100.0] * len(dummy_dates)}
+        pc._fetch_all = lambda: dummy_navs
+        fe.fetch_product = lambda code: dummy_ic
+        fe.build_meta = lambda code, fut: {"IC1907": datetime.date(2019, 7, 19)}
+
+        # 1) 网络异常 -> fail-closed
+        def _raise_idx(sym, anchor):
+            raise RuntimeError("simulated network failure")
+        fe.fetch_index = _raise_idx
+        assert prc._compute_uncached() is None, "ext_spot exception must fail-closed (return None)"
+
+        # 2) 返回空 -> fail-closed
+        fe.fetch_index = lambda sym, anchor: None
+        assert prc._compute_uncached() is None, "empty ext_spot must fail-closed (return None)"
+
+        # 3) 返回截断样本（缺少 2014 锚点）-> fail-closed
+        fe.fetch_index = lambda sym, anchor: {"2019-07-01": 5000.0}
+        assert prc._compute_uncached() is None, "truncated ext_spot must fail-closed (return None)"
+    finally:
+        pc.compute = orig_pc_compute
+        pc._fetch_all = orig_pc_fetch
+        fe.fetch_product = orig_fe_prod
+        fe.build_meta = orig_fe_meta
+        fe.fetch_index = orig_fe_idx
+
+    # 4) 渲染防御性校验：ext_spot_ready=False 时严禁宣称“已扩展至 2014-07 起真 5 年窗口”
+    dates = _make_dates(45)
+    spots = [100.0 + i for i in range(20)] + [70.0] * 10 + [130.0] * 10 + [100.0] * 5
+    perm_map = {d: 100.0 + i * 0.1 for i, d in enumerate(dates)}
+    kw = dict(ic_ann_disc_map={d: 10.0 for d in dates}, pct_win=30, ma_win=5, basis_med_win=3,
+              min_warmup=15, enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+              exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10, ma_confirm_days=5)
+    sim2 = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots)), perm_map, lev_stage2=2.0, **kw)
+    sim2["ready"] = True
+    sim2["ext_spot_ready"] = False
+    sim2["spot_nav"] = [spots[i] / spots[0] * 100.0 for i in range(len(dates))]
+    sim2["spot_stats"] = prc.nav_stats(sim2["spot_nav"], dates, rf=prc.RF)
+    html_deg = prc.render_block(sim2)
+    assert "5Y 分位已扩展至 2014-07 起真 5 年窗口" not in html_deg, "degraded render must not claim true 5Y window"
+    assert "扩展历史现货未就绪" in html_deg, "degraded render must show fallback warning"
+    print("  [PASS] UNIT-PERM-REGIME-EXT-SPOT-FAIL-CLOSED")
+
+
 if __name__ == "__main__":
     print("=== 永久低谷两档策略（v2：2.0× 实盘 / 2.5× 对比）第一性原理单元测试 ===")
     test_two_stage_symmetric_5d_and_priority()
@@ -178,4 +241,5 @@ if __name__ == "__main__":
     test_offense_weights_and_thread_safety()
     test_no_dividend_dependency()
     test_ops_center_monitoring_and_render()
+    test_ext_spot_fail_closed_and_render_guard()
     print("=== 闸门结论 === PASS")
