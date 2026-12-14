@@ -690,6 +690,92 @@ def _eval_perm_regime(pr):
     }], hist
 
 
+
+
+def _eval_dividend_enhance(dr):
+    """监控「股息增强」（/regime）T+1 状态切换、右侧止盈开关、真 5 年分位预警与整数手资金分层提示。"""
+    if not dr or not isinstance(dr.get("latest"), dict):
+        return [], []
+    lt = dr["latest"]
+    hist = []
+    reg_cn = {"DIVIDEND": "股息率 D8 防守", "IC_DUAL": "IC+3资产永久进攻"}
+    for ev in (dr.get("events") or [])[-4:]:
+        t = "股息增强：{} → {}".format(
+            reg_cn.get(ev.get("from"), ev.get("from")),
+            reg_cn.get(ev.get("to"), ev.get("to")),
+        )
+        det = "信号日 {} → T+1 执行日 {}；{}（中证500 {:.1f}，真5Y分位 {:.1f}%）。".format(
+            ev.get("signal_date") or "", ev.get("exec_date") or "",
+            ev.get("reason") or "", float(ev.get("spot") or 0), float(ev.get("pct_5y") or 0),
+        )
+        hist.append({
+            "id": "{}|dividend_enhance|{}->{}".format(ev.get("exec_date") or "", ev.get("from"), ev.get("to")),
+            "date": ev.get("exec_date") or "", "cat": "dividend_enhance", "module": "股息增强",
+            "link": "/regime", "level": "action", "title": t, "detail": det,
+        })
+
+    dt = lt.get("date") or ""
+    active = lt.get("active_regime") or "DIVIDEND"
+    pend = dr.get("pending_signal")
+    pct = float(lt.get("pct_5y") or 0.0)
+    sp = float(lt.get("spot") or 0.0)
+    ma = float(lt.get("ma60") or 0.0)
+    disc = lt.get("basis_med3")
+    disc_txt = "{:+.1f}%".format(float(disc)) if disc is not None else "—"
+    lot_w = float(lt.get("one_lot_wan") or round(sp * 200.0 / 10000.0, 1) or 130.0)
+    armed = bool(lt.get("armed_exit"))
+
+    if isinstance(pend, dict) and pend.get("to_regime"):
+        pto = pend["to_regime"]
+        prsn = pend.get("reason") or ""
+        if pto == "IC_DUAL":
+            title = "明日 T+1 切入进攻态（股息增强 1.0× 主线）"
+            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC（term_slope 提前 3 日换月），35% 现钱放期货户 + 65% 去短债 3 资产永久（≥300万可参考 2.0× 两档）。".format(
+                prsn, lot_w)
+        else:
+            title = "明日 T+1 退出 IC 切回 100% 股息率 D8（止盈归防）"
+            detail = "{}；平掉全部 IC 合约并切回股息率策略 D8，进入 60 交易日冷却期。".format(prsn)
+        item = {
+            "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+            "level": "action", "date": dt, "title": title, "detail": detail,
+        }
+        hist.append({
+            "id": "{}|dividend_enhance_sig|{}->{}".format(dt, active, pto),
+            "date": dt, "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+            "level": "action", "title": title, "detail": detail,
+        })
+        return [item], hist
+
+    if active == "DIVIDEND" and pct <= 30.0:
+        return [{
+            "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+            "level": "watch", "date": dt,
+            "title": "股息增强临近低谷进场区（真 5Y 分位 {:.1f}%）".format(pct),
+            "detail": "中证500 {:.1f}（MA60 {:.1f}），IC 3日中位贴水 {}（门槛 ≤25% 且 ≥+8.0%，或 ≤10% 兜底）；当前 1 手 IC ≈ {:.1f} 万（150–250万建议1.0×，≥300万可对照2.0×）。".format(
+                sp, ma, disc_txt, lot_w),
+        }], hist
+    if active == "IC_DUAL" and armed:
+        return [{
+            "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+            "level": "watch", "date": dt,
+            "title": "股息增强已触发 65% 止盈开关，监控 MA60 跌破退出",
+            "detail": "中证500 {:.1f} vs MA60 {:.1f}（真5Y分位 {:.1f}%）；任意 1 日收盘跌破 MA60 即于 T+1 全部退出回股息率 D8。".format(
+                sp, ma, pct),
+        }], hist
+
+    title = (
+        "股息增强进攻态持有中（1.0× 主线），今日无调仓指令"
+        if active == "IC_DUAL" else
+        "股息增强防守态持有股息率 D8，今日无调仓指令"
+    )
+    detail = "中证500 {:.1f}（MA60 {:.1f}），真 5Y 分位 {:.1f}%，IC 3日中位贴水 {}；1 手 IC ≈ {:.1f} 万。".format(
+        sp, ma, pct, disc_txt, lot_w)
+    return [{
+        "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+        "level": "ok", "date": dt, "title": title, "detail": detail,
+    }], hist
+
+
 def merge_history(new_records, history_file=HISTORY_FILE, max_items=MAX_HISTORY):
     """线程安全合并并持久化历史操作指令记录（按 id 去重，仅在变化时原子写盘）。"""
     with _HISTORY_LOCK:
@@ -728,6 +814,7 @@ def merge_history(new_records, history_file=HISTORY_FILE, max_items=MAX_HISTORY)
 
 def build_ops(results=None, threshold=10.0, mgr=None, rf=None,
               perm=None, iv_series=None, div=None, ubd=None, perm_regime=None,
+              dividend_enhance=None,
               history_file=HISTORY_FILE, today=None):
     """汇总全站各监控模块的操作指令与持久化历史记录。"""
     items = []
@@ -740,6 +827,7 @@ def build_ops(results=None, threshold=10.0, mgr=None, rf=None,
         (_eval_dividend, (div,)),
         (_eval_usd_bond, (ubd,)),
         (_eval_perm_regime, (perm_regime,)),
+        (_eval_dividend_enhance, (dividend_enhance,)),
     ):
         sub_items, sub_hist = fn(*args)
         items.extend(sub_items)
