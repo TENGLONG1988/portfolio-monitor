@@ -46,7 +46,8 @@
 
 ### 2.5 滚期指 `/dual`
 
-1. 四大中金所股指期货 IC / IF / IH / IM 同图对比（保留 `/dual` 路由维持既有链接稳定），各滚物理 1 手真实月合约，乘数 IC/IM=200、IF/IH=300 元/点；各品种按共同窗口首日 1 手合约名义价值（`px0 × 乘数`）配足 `1.0×` 全额现金、不叠加闲置资金利息，起点严格等杠杆且全周期零强平。
+1. **顶部核心对比（IC 全历史 `2019-07-01` 至今）**：同图对比**中证 500 指数**、**滚 IC 1.0× 全额**与**最小保证金策略（50% 本金 · 20 年全历史零强平 · 不含闲置现金利息）**，直观展示 IC 实际贴水超额与分年度超额；最小保证金策略采用「偏离 MA200 ≥ 30% 武装破 MA20 次日撤 / 常态连续 5 日破 MA200 次日撤」双速防线 + 动态期货水位线（`18% + max(13%, 4.5σ)`），经 2007–2026 中证 500 全历史 329 个滚动起点验证 42% 绝对零强平底线，实盘取 50% 稳健上限，均占保证金约 19.5%。
+2. **下方四品种对比（共同窗口）**：四大中金所股指期货 IC / IF / IH / IM 同图对比（保留 `/dual` 路由维持既有链接稳定），各滚物理 1 手真实月合约，乘数 IC/IM=200、IF/IH=300 元/点；各品种按共同窗口首日 1 手合约名义价值（`px0 × 乘数`）配足 `1.0×` 全额现金、不叠加闲置资金利息，起点严格等杠杆且全周期零强平。
 2. 换月策略统一采用滚 IC 吃贴水最佳实践 `term_slope`：期限结构斜率择时（零历史窗口、无未来函数），对比候选季月与下月合约当日年化贴水率，季月年化 ≥ 下月年化选季月，否则选下月。
 3. 距交割日 ≤ 3 个自然日（交割周二~周四收盘）同步平旧开新，避开交割周五流动性/结算风险，万 0.24 单边 + 每腿 1.0 点滑点（建仓 1 腿、换仓 2 腿），次日无缝衔接盯市，并保留 12% 维持保证金强平校验。
 4. 波动率与夏普按固定初始现金日盈亏率计算；若极端行情触发强平或穿仓，卡玛比率标「—」并动态列出品种与日期。
@@ -94,7 +95,7 @@
 ## 4. 使用方法
 
 1. **页面入口**：`/`（及 `/index.html`）、`/permanent`、`/usd-bond`、`/basis`、`/dual`、`/dividend`、`/regime`、`/perm-regime`（`/newgen` 302 跳转至 `/#newgen`）。
-   - `/perm-regime`（永久增强 · 两档 IC 进攻策略 v2）与 `/regime`（股息增强 · 股息率 D8 + IC 进攻策略 v2：1.0× 主线 / 2.0× 两档对照 + `term_slope` 提前 3 日换月 + `ops_center` 监控）研发与红蓝对抗完整审计档案见 [`docs/strategies/perm_regime_v2_research.md`](docs/strategies/perm_regime_v2_research.md) 与 [`docs/strategies/dividend_enhance_v2_research.md`](docs/strategies/dividend_enhance_v2_research.md)。
+   - `/perm-regime`（永久增强 · 两档 IC 进攻策略 v2：实盘 `2.0×` / 对比 `2.5×` + 对称 5 日 MA60 升降档 + `ops_center` 监控）研发与红蓝对抗完整审计档案见 [`docs/strategies/perm_regime_v2_research.md`](docs/strategies/perm_regime_v2_research.md) 、[`docs/strategies/dividend_enhance_v2_research.md`](docs/strategies/dividend_enhance_v2_research.md) 与 [`docs/strategies/ic_min_margin_v1_research.md`](docs/strategies/ic_min_margin_v1_research.md)（`/dual` 最小保证金策略 20 年全历史研发与红蓝审计）。
 2. **健康探针**（均为 JSON）：
    - `/healthz`：快照基准日与组合数；
    - `/ops-healthz`：作战中心当日 action/warn/watch 条数、历史条数与逐项指令；
