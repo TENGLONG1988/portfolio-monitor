@@ -315,6 +315,60 @@ def run_first_principle_unit_checks():
     expect("UNIT-PIT-ST-INCLUSION", ok_pit_st,
            "buys={} sells={}".format(buys_st, sells_st))
 
+    # 7. 已退市股票纳入回测与最后交易日强制清仓测试（不留僵尸持仓）
+    dl_stocks = [{"code": "600614", "name": "退市鹏起", "industry": "国防军工", "delisted": True}]
+    dl_prices = {"600614": {
+        "2020-06-01": 10.00,
+        "2020-06-02": 10.00,  # T+1 买入
+        "2020-06-03": 2.00,   # 最后交易日强制清仓
+    }, "600001": {
+        "2020-06-01": 10.00,
+        "2020-06-02": 10.00,
+        "2020-06-03": 10.00,
+        "2020-06-04": 10.00,
+    }}
+    dl_divs = {
+        "600614": [{"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-15",
+                    "cash10": 5.0, "bonus10": 0.0} for y in range(2015, 2020)],
+        "600001": [],
+    }
+    dl_fin = {
+        "600614": [{"report": "2020-03-31", "notice": "2020-04-20", "sjltz": 5.0, "deps": 1.0}],
+        "600001": [{"report": "2020-03-31", "notice": "2020-04-20", "sjltz": 5.0, "deps": 1.0}],
+    }
+    res_dl = dc.simulate(
+        dl_prices, dl_divs, dl_fin,
+        dl_stocks + [{"code": "600001", "name": "对照股", "industry": "金融-银行"}],
+        params={
+            "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
+            "fee_rate": 0.0, "stamp_tax": 0.0, "slippage": 0.0,
+            "div_tax_ultra_short": 0.0, "div_tax_short": 0.0,
+            "entry_ma_days": 0, "rebal_qtr": False, "next_day_exec": True,
+        },
+    )
+    dl_sells = [t for t in (res_dl or {}).get("trades", []) if t["action"] == "卖出" and t["code"] == "600614"]
+    expect(
+        "UNIT-DELISTED-INCLUSION",
+        bool(res_dl)
+        and len(dl_sells) == 1
+        and dl_sells[0]["date"] == "2020-06-03"
+        and "退市" in dl_sells[0]["reason"]
+        and all(h["code"] != "600614" for h in res_dl["holdings"])
+        and all(w["code"] != "600614" for w in res_dl["watchlist"]),
+        "sells={}".format(dl_sells),
+    )
+
+    # 8. 东财 push2his 北交所 920xxx secid 映射与日线解析单元测试
+    parsed_em = dd._parse_em_klines({"data": {"klines": ["2020-12-23,11.50", "2020-12-24,12.10"]}})
+    expect(
+        "UNIT-EM-KLINE-FALLBACK",
+        dd._em_secid("920000") == "0.920000"
+        and dd._em_secid("830799") == "0.830799"
+        and dd._em_secid("600519") == "1.600519"
+        and dd._em_secid("000001") == "0.000001"
+        and parsed_em == {"2020-12-23": 11.5, "2020-12-24": 12.1},
+    )
+
 
 def _prev_raw_day(pm, day):
     """原始行情中严格早于 day 的最近交易日。"""
@@ -477,7 +531,7 @@ def audit(r, data, uni, html, st_events=None):
                 fails.append("DUP: {} {} 重复买入".format(c, t["date"]))
             shares[c] = shares.get(c, 0) + t["shares"]
         else:
-            if y >= prm["sell_yield"] and not qbad and not st_on_sig:
+            if y >= prm["sell_yield"] and not qbad and not st_on_sig and "退市" not in str(t.get("reason", "")):
                 fails.append("SELL: {} {} 股息率 {:.2f} 未破卖出线且季报未恶化".format(
                     c, t["date"], y))
             if qbad:
@@ -526,7 +580,7 @@ def audit(r, data, uni, html, st_events=None):
         if indep_is_st(w.get("name", "")):
             fails.append("ST-WL: 候补池含 ST 股 {}".format(w["code"]))
         if w.get("yield", 0) < prm["buy_yield"] or w.get("yield", 0) > prm["max_yield"]:
-            fails.append("YIELD-WL: {} 候补股息率 {} 不合规范".format(w["code"], w["yield"]))
+            fails.append("YIELD-WL: {} 候补股息率 {} 不合规范".format(w["code"], w.get("yield")))
         if max_debt is not None and indep_primary_ind(w.get("industry", "")) != "金融":
             if w.get("debt_ratio") is not None and w["debt_ratio"] > max_debt:
                 fails.append("DEBT-WL: {} 候补负债率超 {}".format(w["code"], max_debt))
