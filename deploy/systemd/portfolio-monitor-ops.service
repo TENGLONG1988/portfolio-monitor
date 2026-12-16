@@ -1,0 +1,13 @@
+[Unit]
+Description=Portfolio Monitor Daily Ops (IV Update + Backup + Watchdog)
+After=network-online.target portfolio-monitor.service
+
+[Service]
+Type=oneshot
+User=portfolio
+Group=portfolio
+WorkingDirectory=/opt/portfolio-monitor
+EnvironmentFile=-/opt/portfolio-monitor/deploy/.env
+Environment=DATA_DIR=/var/lib/portfolio-monitor
+Environment=PM_BASE_URL=http://127.0.0.1:3000
+ExecStart=/bin/sh -c '/usr/bin/python3 scripts/update_iv_signals.py && /usr/bin/python3 scripts/backup_data.py && /usr/bin/python3 scripts/alert_watchdog.py'

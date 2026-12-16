@@ -1,0 +1,13 @@
+.git
+.github
+__pycache__
+*.pyc
+.page_cache
+.dividend_*_raw.json
+.dividend_cache.json
+.ic_bars_cache.json
+.perm_nav_cache.json
+.newgen_nav_cache.json
+.roll_futures_cache.json
+.env
+backups

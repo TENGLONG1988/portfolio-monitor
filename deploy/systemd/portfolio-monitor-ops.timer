@@ -1,0 +1,9 @@
+[Unit]
+Description=Run Portfolio Monitor Daily Ops at 16:30 Asia/Shanghai
+
+[Timer]
+OnCalendar=Mon..Fri 16:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
