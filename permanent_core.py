@@ -6,7 +6,7 @@
 - 线程安全 Singleflight TTL 缓存 + 原子磁盘缓存（cache_io）。
 - 修复 1 月跨年增量缺口：回看 30 天跨越自然年时，自动抓取 [start_year..this_year] 全部涉及年份。
 - 统计口径统一调用 metrics.nav_stats；前端图表复用 PMChart 共用内核。
-- 页脚如实标注东财 LJJZ（累计净值，处理拆分、未含分红再投资）。
+- 净值口径升级为复权净值 FQJZ（按东财官方 JZZZL 分红再投资日收益率连乘还原；缺失时回退 LJJZ）。
 """
 import datetime
 import json
@@ -14,7 +14,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from cache_io import TTLCache, atomic_write_json, http_get_text, read_json
+from cache_io import TTLCache, atomic_write_json, data_path, http_get_text, read_json
 from metrics import RF, nav_stats
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -45,7 +45,7 @@ REBAL_BANDS = [
 
 _CACHE = TTLCache(ttl=1800)
 _TTL = 1800
-_NAV_CACHE = os.path.join(BASE, ".perm_nav_cache.json")
+_NAV_CACHE = data_path(".perm_nav_cache.json", base_dir=BASE)
 
 
 def _fetch_page(code, p, s, e, retries=3):
@@ -59,20 +59,65 @@ def _fetch_page(code, p, s, e, retries=3):
         return None
 
 
+def build_fqjz_series(raw_rows, anchor_nav=None):
+    """将东财逐日 {date: {'ljjz': float, 'jzzzl': float|None}} 还原为分红再投资复权净值 FQJZ。
+
+    - 优先按东财官方分红再投资日收益率 JZZZL（%）连乘：fq[t] = fq[t-1] * (1 + jzzzl / 100)。
+    - 若某日缺 JZZZL 或输入为旧版纯浮点字典，自动回退 LJJZ 比值。
+    """
+    if not raw_rows:
+        return {}
+    dates = sorted(raw_rows)
+    out = {}
+    prev_fq = None
+    prev_ljjz = None
+    for d in dates:
+        rec = raw_rows[d]
+        if isinstance(rec, dict):
+            ljjz = rec.get("ljjz")
+            jzzzl = rec.get("jzzzl")
+        else:
+            ljjz = float(rec)
+            jzzzl = None
+        if prev_fq is None:
+            fq = float(anchor_nav) if anchor_nav is not None else float(ljjz if ljjz is not None else 1.0)
+        elif jzzzl is not None and jzzzl > -99.0:
+            fq = prev_fq * (1.0 + float(jzzzl) / 100.0)
+        elif ljjz is not None and prev_ljjz and prev_ljjz > 0:
+            fq = prev_fq * (float(ljjz) / float(prev_ljjz))
+        else:
+            fq = prev_fq
+        out[d] = round(fq, 6)
+        prev_fq = fq
+        if ljjz is not None:
+            prev_ljjz = float(ljjz)
+    return out
+
+
 def _extract_rows(data, seg):
     rows = (data.get("Data") or {}).get("LSJZList") or []
     for x in rows:
         raw_v = x.get("LJJZ")
-        if x.get("FSRQ") and raw_v:
+        fsrq = x.get("FSRQ")
+        if not fsrq or not raw_v:
+            continue
+        try:
+            ljjz = float(raw_v)
+        except (TypeError, ValueError):
+            continue
+        jzzzl = None
+        raw_r = x.get("JZZZL")
+        if raw_r not in (None, "", "--"):
             try:
-                seg[x["FSRQ"]] = float(raw_v)
+                jzzzl = float(raw_r)
             except (TypeError, ValueError):
-                continue
+                jzzzl = None
+        seg[fsrq] = {"ljjz": ljjz, "jzzzl": jzzzl}
     return len(rows)
 
 
-def _fetch_range(code, s, e):
-    """抓指定日期区间累计净值 [s, e]（首页获总条数后并发翻页）。返回 {date: nav}；None 表示该段不完整。"""
+def _fetch_range_raw(code, s, e):
+    """抓指定日期区间原始净值记录 [s, e]（含 LJJZ 与 JZZZL）。None 表示该段不完整。"""
     first = _fetch_page(code, 1, s, e)
     if first is None:
         return None
@@ -105,13 +150,21 @@ def _fetch_range(code, s, e):
     return seg
 
 
+def _fetch_range(code, s, e):
+    """抓指定日期区间复权净值 FQJZ [s, e]。返回 {date: fqjz}；None 表示该段不完整。"""
+    raw = _fetch_range_raw(code, s, e)
+    if raw is None:
+        return None
+    return build_fqjz_series(raw)
+
+
 def _fetch_seg(code, year):
-    """抓某一自然年累计净值。返回 {date: nav}；None 表示该段不完整。"""
-    return _fetch_range(code, "{}-01-01".format(year), "{}-12-31".format(year))
+    """抓某一自然年原始净值记录。返回 {date: {'ljjz', 'jzzzl'}}；None 表示该段不完整。"""
+    return _fetch_range_raw(code, "{}-01-01".format(year), "{}-12-31".format(year))
 
 
 def _fetch_one(code):
-    """抓单只全部历史累计净值 -> {date: nav}（按自然年并发加速冷启动）。"""
+    """抓单只全部历史并还原为分红再投资复权净值 FQJZ -> {date: fqjz}。"""
     this_year = time.localtime().tm_year
     years = list(range(2010, this_year + 1))
 
@@ -122,26 +175,34 @@ def _fetch_one(code):
                 return seg
         raise RuntimeError("{} {} 年数据抓取失败".format(code, year))
 
-    out = {}
+    raw_all = {}
     with ThreadPoolExecutor(max_workers=min(6, len(years))) as ex:
         for seg in ex.map(_one_year, years):
-            out.update(seg)
-    return out
+            raw_all.update(seg)
+    return build_fqjz_series(raw_all)
 
 
 def fetch_incremental_codes(codes, cached):
-    """增量抓取指定基金列表（精确区间回看 30 天，天然支持跨年且仅 1-2 页）。"""
+    """增量抓取指定基金列表（回看 30 天，按重叠锚点无缝续接 FQJZ 复权净值）。"""
     last = min(max(cached[c]) for c in codes)
     start = (datetime.date.fromisoformat(last) - datetime.timedelta(days=30)).isoformat()
     end = datetime.date.today().isoformat()
 
     with ThreadPoolExecutor(max_workers=min(len(codes), 8)) as ex:
-        segs = list(ex.map(lambda code: _fetch_range(code, start, end), codes))
+        segs = list(ex.map(lambda code: _fetch_range_raw(code, start, end), codes))
     if any(s is None for s in segs):
         raise RuntimeError("增量抓取失败")
     navs = {c: dict(cached[c]) for c in codes}
-    for c, seg in zip(codes, segs):
-        navs[c].update({k: v for k, v in seg.items() if k >= start})
+    for c, raw_seg in zip(codes, segs):
+        overlap = sorted(d for d in raw_seg if d in navs[c])
+        if overlap:
+            anchor_d = overlap[0]
+            sub_raw = {d: raw_seg[d] for d in raw_seg if d >= anchor_d}
+            stitched = build_fqjz_series(sub_raw, anchor_nav=navs[c][anchor_d])
+            navs[c].update({k: v for k, v in stitched.items() if k >= anchor_d})
+        else:
+            stitched = build_fqjz_series(raw_seg)
+            navs[c].update({k: v for k, v in stitched.items() if k >= start})
     return navs
 
 
@@ -657,7 +718,7 @@ def render_block(series, iv_series=None):
         + iv_rule_html +
         '</div>'
         '<div class="pf-note">起点 {start}（{nlegs} 只标的共同首日）· 本板块数据截至 {end} · '
-        '东财累计净值（严格 LJJZ，含拆分、不含分红再投资；触发次日执行，计单边万 5 摩擦；未涵盖 QDII 场内溢价与限购）。'
+        '东财复权净值（FQJZ，按官方 JZZZL 分红再投资日收益率连乘还原，含拆分与分红再投资；触发次日执行，计单边万 5 摩擦；未涵盖 QDII 场内溢价与限购）。'
         '夏普率按日收益算术年化（无风险利率 {rf:.0f}%），年化列为几何年化（CAGR）。'
         '两者取不同净值源，日期不同属正常。</div>'
         '</section>'

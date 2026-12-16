@@ -20,6 +20,7 @@
 6. 严格零依赖 dividend_core，独立缓存与冷启动，避免拖慢页面。
 """
 import datetime
+import math
 import html as _html
 import json
 import os
@@ -149,6 +150,10 @@ def simulate_perm_regime_v2(
     extreme_pct=EXTREME_PCT, exit_arm_pct=EXIT_ARM_PCT,
     min_hold_days=MIN_HOLD_DAYS, cooldown_days=COOLDOWN_DAYS,
     leg_runner=None,
+    stage_switch_friction=None,
+    integer_lots=False,
+    account_capital=2_000_000.0,
+    ic_mult=200.0,
 ):
     """永久增强两档策略严格 T+1 状态机回测（支持 2.0× 实盘与 2.5× 对比）。
 
@@ -295,8 +300,21 @@ def simulate_perm_regime_v2(
     seg_meta = []
 
     for s_idx, (st, i0, i1) in enumerate(segments):
+        prev_st = segments[s_idx - 1][0] if s_idx > 0 else None
+        open_fee_scale = 1.0
         if s_idx > 0:
-            cur_val *= (1.0 - switch_friction)
+            if prev_st in ("IC_1X", "IC_HIGH") and st in ("IC_1X", "IC_HIGH"):
+                prev_lev = STAGE1_LEV if prev_st == "IC_1X" else lev_stage2
+                new_lev = STAGE1_LEV if st == "IC_1X" else lev_stage2
+                if new_lev > prev_lev:
+                    open_fee_scale = max(0.0, (new_lev - prev_lev) / max(new_lev, 1e-9))
+                    fric = stage_switch_friction if stage_switch_friction is not None else switch_friction * open_fee_scale
+                else:
+                    open_fee_scale = 0.0
+                    fric = stage_switch_friction if stage_switch_friction is not None else switch_friction * (abs(new_lev - prev_lev) / max(prev_lev, 1e-9))
+            else:
+                fric = switch_friction
+            cur_val *= (1.0 - fric)
         rot_nav[i0] = cur_val
         if i1 <= i0:
             seg_meta.append({"state": st, "i0": i0, "i1": i1, "max_risk": 0.0, "draws": 0, "min_perm": 100.0, "liq": False})
@@ -308,8 +326,31 @@ def simulate_perm_regime_v2(
             cur_val = rot_nav[i1]
             seg_meta.append({"state": st, "i0": i0, "i1": i1, "max_risk": 0.0, "draws": 0, "min_perm": 100.0, "liq": False})
         else:
-            lev = STAGE1_LEV if st == "IC_1X" else lev_stage2
-            leg_res = leg_runner(dates[i0], dates[i1], lev) if leg_runner else None
+            target_lev = STAGE1_LEV if st == "IC_1X" else lev_stage2
+            lev = target_lev
+            lots_used = None
+            if integer_lots:
+                equity_rmb = float(account_capital) * (cur_val / 100.0)
+                one_lot_notional = float(spot_map[dates[i0]]) * float(ic_mult)
+                lots_used = int(math.floor(equity_rmb * target_lev / max(one_lot_notional, 1e-9)))
+                if lots_used <= 0:
+                    base_p = perm_norm[i0]
+                    for j in range(i0 + 1, i1 + 1):
+                        rot_nav[j] = cur_val * (perm_norm[j] / base_p)
+                    cur_val = rot_nav[i1]
+                    seg_meta.append({
+                        "state": st, "i0": i0, "i1": i1, "max_risk": 0.0, "draws": 0,
+                        "min_perm": 100.0, "liq": False, "lots": 0, "eff_lev": 0.0, "target_lev": target_lev,
+                    })
+                    continue
+                lev = (lots_used * one_lot_notional) / max(equity_rmb, 1e-9)
+            if leg_runner:
+                try:
+                    leg_res = leg_runner(dates[i0], dates[i1], lev, open_fee_scale=open_fee_scale)
+                except TypeError:
+                    leg_res = leg_runner(dates[i0], dates[i1], lev)
+            else:
+                leg_res = None
             if leg_res and leg_res.get("nav") and len(leg_res["nav"]) == (i1 - i0 + 1):
                 lnav = leg_res["nav"]
                 base_l = lnav[0]
@@ -324,7 +365,7 @@ def simulate_perm_regime_v2(
                 total_draws += dr
                 min_perm_ratio_all = min(min_perm_ratio_all, mp)
                 any_liq = any_liq or lq
-                seg_meta.append({"state": st, "i0": i0, "i1": i1, "max_risk": mr, "draws": dr, "min_perm": mp, "liq": lq})
+                seg_meta.append({"state": st, "i0": i0, "i1": i1, "max_risk": mr, "draws": dr, "min_perm": mp, "liq": lq, **({"lots": lots_used, "eff_lev": round(lev, 4), "target_lev": target_lev} if integer_lots else {})})
             else:
                 # 离线单测无合约引擎时的代理收益：用 dual_ref_map（1.0×）或现货杠杆放大
                 base_p = perm_norm[i0]
@@ -464,6 +505,8 @@ def simulate_perm_regime_v2(
         "rot_stats": rot_stats,
         "perm_stats": perm_stats,
         "events": events,
+        "seg_meta": seg_meta,
+        "integer_lots": bool(integer_lots),
         "cycles": cycles,
         "defense_pct": round(def_days / float(n) * 100.0, 1),
         "stage1_pct": round(s1_days / float(n) * 100.0, 1),
@@ -566,7 +609,7 @@ def _compute_uncached():
         if fp and sp and dl > 0:
             ic_ann_disc[d] = fe.ann_discount(sp, fp, dl)
 
-    def _run_ic_leg(start_d, end_d, lev):
+    def _run_ic_leg(start_d, end_d, lev, open_fee_scale=1.0):
         sub_d = [d for d in common_dates if start_d <= d <= end_d]
         if len(sub_d) < 2:
             return None
@@ -579,6 +622,7 @@ def _compute_uncached():
             use_iv_linkage=False,
             perm_weights=OFFENSE_PERM_WEIGHTS,
             roll_mode="term_slope",
+            open_fee_scale=open_fee_scale,
         )
 
     # 1) 实盘执行主策略：两档 2.0×（对称连续 5 日升降档）
