@@ -59,10 +59,11 @@ PERM_WEIGHTS = {leg["code"]: leg["weight"] for leg in pc.LEGS}
 PERM_CODES = [leg["code"] for leg in pc.LEGS]
 
 
-def _build_dual_stress_dates(iv_series, dates):
-    """返回严格因果的前一日美股+黄金双 stress 集合（日期 d 仅看 <= d-1 的状态）。"""
-    if not iv_series or iv_series.get("iv_stale") or iv_series.get("signal_blocked"):
-        return set()
+def _build_dual_stress_info(iv_series, dates):
+    """返回 (严格因果前一日双 stress 日期集合, iv_degraded 降级标志)。"""
+    if (not iv_series or iv_series.get("iv_stale")
+            or iv_series.get("signal_blocked") or iv_series.get("iv_degraded")):
+        return set(), True
     # 由 iv_series['events'] 重建逐日状态（normal / stress）
     ev_by_date = {}
     for e in iv_series.get("events") or []:
@@ -81,7 +82,13 @@ def _build_dual_stress_dates(iv_series, dates):
     for i in range(1, len(dates)):
         if dual_on_day.get(dates[i - 1], False):
             out.add(dates[i])
-    return out
+    return out, False
+
+
+def _build_dual_stress_dates(iv_series, dates):
+    """返回严格因果的前一日美股+黄金双 stress 集合（向后兼容接口）。"""
+    stress_dates, _ = _build_dual_stress_info(iv_series, dates)
+    return stress_dates
 
 
 def _sell_perm_waterfall(shares, nav_today, amount_needed, perm_weights=None):
@@ -165,7 +172,8 @@ def _buy_perm_underweight(shares, nav_today, cash_in, perm_weights=None):
 def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_map, q_map,
                        dual_stress_dates=None, capital_ratio=1.0,
                        use_bridge=True, dynamic_target=True, use_iv_linkage=True,
-                       perm_weights=None, broker_margin=None, roll_mode="gap"):
+                       perm_weights=None, broker_margin=None, roll_mode="gap",
+                       iv_degraded=False, open_fee_scale=1.0):
     """单品种 1 手双池 Return Stacking 历史回测（严格 T+1 ETF 交收 + 零未来函数）。
 
     参数：
@@ -210,8 +218,9 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
     nav0 = {c: perm_navs[c][d0] for c in PERM_CODES}
     perm_shares = {c: (perm_init_cash * w_map.get(c, 0.0)) / nav0[c] for c in PERM_CODES}
 
-    # 首日期货建仓手续费 + 1 腿滑点
-    fut_fee_total = px0 * mult * fe.FEE_RATE + fe.SLIPPAGE_PTS * mult
+    # 首日期货建仓手续费 + 1 腿滑点（升降档仅对增量腿计费：open_fee_scale ∈ [0, 1]）
+    scale_open = max(0.0, float(open_fee_scale))
+    fut_fee_total = (px0 * mult * fe.FEE_RATE + fe.SLIPPAGE_PTS * mult) * scale_open
     fut_cash -= fut_fee_total
     etf_fee_total = 0.0
     bridge_interest_total = 0.0
@@ -417,6 +426,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
         "low_basis_pct": round(low_basis_days / max(1, len(dates) - 1) * 100.0, 1),
         "min_perm_ratio": round(min_perm_ratio * 100.0, 1),
         "stale_pos_days": stale_pos_days,
+        "iv_degraded": bool(iv_degraded),
     }
 
 
@@ -427,7 +437,7 @@ def run_benchmark_report():
     if not rf_cache or not perm:
         raise RuntimeError("缺少本地期货或永久组合缓存")
     perm_navs = pc.read_json(pc._NAV_CACHE)["navs"]
-    iv_series = ivc.compute(perm)
+    iv_series = ivc.compute()
 
     print(f"{'品种/方案':<22} {'窗口':<23} {'累计%':>7} {'年化%':>7} {'回撤%':>7} {'夏普':>6} {'最大风险度':>9} {'抽血/过桥/回血':>14} {'强平':>4} {'低贴水%':>7}")
     print("-" * 118)

@@ -393,6 +393,10 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
     prev_close = None
     liquidated = False
     liquidated_date = None
+    stale_pos_days = 0
+    cur_consec_stale = 0
+    max_consec_stale_days = 0
+    stale_dates = []
 
     roll_lead = early_days if mode == "term_slope" else roll_lead_days
 
@@ -438,6 +442,7 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
 
         px_pos = _close_of(fut.get(pos, {}).get(d))
         if px_pos is not None:
+            cur_consec_stale = 0
             # 1) 当日正常盯市
             cum += (px_pos - prev_close) * mult
             prev_close = px_pos
@@ -471,7 +476,12 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
                     fee_total += (px_pos + nxt_px) * mult * fee_rate + 2.0 * slippage_pts * mult
                     pos, cur_exp, prev_close = nxt, meta[nxt], nxt_px
         else:
-            # 兜底：若持仓合约在 d 日无报价（数据缺口/已退市），切至当日候选
+            # 持仓合约在 d 日缺巴：累计缺巴天数与连续缺巴计数，杜绝静默冻结掩盖保证金风险
+            stale_pos_days += 1
+            cur_consec_stale += 1
+            if cur_consec_stale > max_consec_stale_days:
+                max_consec_stale_days = cur_consec_stale
+            stale_dates.append({"d": d, "code": pos})
             if (cur_exp - dd).days <= roll_lead:
                 nxt, side, extra = _pick(d, dd, pos, prev_d)
                 nxt_px = _close_of(fut.get(nxt, {}).get(d)) if nxt else None
@@ -486,6 +496,7 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
                     rolls.append(ev)
                     fee_total += (prev_close + nxt_px) * mult * fee_rate + 2.0 * slippage_pts * mult
                     pos, cur_exp, prev_close = nxt, meta[nxt], nxt_px
+                    cur_consec_stale = 0
 
         daily_pnl[i] = cum
         cum_fee[i] = fee_total
@@ -498,4 +509,8 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
         "holdings": holdings_eod,
         "liquidated": liquidated,
         "liquidated_date": liquidated_date,
+        "stale_pos_days": stale_pos_days,
+        "max_consec_stale_days": max_consec_stale_days,
+        "tail_consec_stale_days": cur_consec_stale,
+        "stale_dates": stale_dates,
     }
