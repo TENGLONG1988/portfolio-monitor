@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import alert_watchdog
 import backup_data
 import dividend_data as dd
+import fetch_delisted_baostock
 import reconcile_positions
 import server
 
@@ -93,9 +94,11 @@ def test_reconcile():
     sample_path = os.path.join(ROOT, "deploy", "broker_positions.sample.json")
     with open(sample_path, encoding="utf-8") as f:
         acct = json.load(f)
+    # 250万 * 1.0 / (6150 * 200 = 123万) = floor(2.03) = 2 手 -> 无差异
     r_ok = reconcile_positions.reconcile_account(
         acct, target_leverage=1.0, ic_spot=6150.0, target_weights=acct.get("target_weights")
     )
+    # 若目标 2.0x -> 目标 4 手，实盘仅 2 手 -> 必须报 P0 差异
     r_drift = reconcile_positions.reconcile_account(
         acct, target_leverage=2.0, ic_spot=6150.0, target_weights=acct.get("target_weights")
     )
@@ -131,6 +134,31 @@ def test_deploy_files():
     check("PROD-DEPLOY-FILES", not missing, "missing=" + ",".join(missing))
 
 
+
+def test_delisted_parsers():
+    ev = fetch_delisted_baostock.parse_baostock_dividend(
+        {"dividPlanAnnounceDate": "2018-04-20", "dividOperateDate": "2018-06-05",
+         "dividCashPsBeforeTax": "0.5", "dividStocksPs": "0.2", "dividReserveToStockPs": "0.3"},
+        2017,
+    )
+    fins = fetch_delisted_baostock.parse_baostock_profit([
+        {"pubDate": "2017-04-20", "statDate": "2016-12-31", "netProfit": "100", "epsTTM": "1.0"},
+        {"pubDate": "2018-04-20", "statDate": "2017-12-31", "netProfit": "80", "epsTTM": "0.8"},
+    ])
+    debts = fetch_delisted_baostock.parse_baostock_balance([
+        {"pubDate": "2018-04-20", "statDate": "2017-12-31", "liabilityToAsset": "0.52"},
+    ])
+    ok = (
+        fetch_delisted_baostock.is_ashare_bs_code("sh.600614")
+        and fetch_delisted_baostock.is_ashare_bs_code("sz.000018")
+        and not fetch_delisted_baostock.is_ashare_bs_code("sh.000001")
+        and ev is not None and ev["cash10"] == 5.0 and ev["bonus10"] == 5.0
+        and len(fins) == 2 and fins[-1]["sjltz"] == -20.0
+        and len(debts) == 1 and debts[0]["dar"] == 52.0
+    )
+    check("PROD-DELISTED-PARSERS", ok)
+
+
 def main():
     print("=== 生产工程化回归审计 ===")
     test_server_auth()
@@ -139,6 +167,7 @@ def main():
     test_reconcile()
     test_pit_st_data()
     test_deploy_files()
+    test_delisted_parsers()
     print("=== 结论 ===", "PASS" if not FAILS else "FAIL " + str(FAILS))
     return 0 if not FAILS else 1
 

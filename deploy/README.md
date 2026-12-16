@@ -42,3 +42,11 @@ python3 scripts/reconcile_positions.py \
 cp docs/ci.workflow.yml .github/workflows/ci.yml
 git add .github/workflows/ci.yml && git commit -m "ci: enable github actions" && git push
 ```
+
+## 补全全量已退市 A 股 + 北交所 920xxx 日线数据（零幸存者偏差）
+
+```bash
+pip install baostock
+python3 scripts/fetch_delisted_baostock.py
+python3 -c "import dividend_data; dividend_data.rebuild_all(use_raw=False)"
+```

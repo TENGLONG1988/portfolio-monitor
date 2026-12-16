@@ -130,11 +130,13 @@ def _is_st_on(st_c, day):
 
 
 def survivorship_audit(uni, st_events=None):
-    """量化核查股息率样本池的退市股缺失与 Point-in-Time ST 覆盖情况。"""
+    """量化核查股息率样本池的退市股纳入、北交所覆盖与 Point-in-Time ST 覆盖情况。"""
     stocks = (uni or {}).get("stocks") or []
     candidate_total = int((uni or {}).get("candidate_total") or len(stocks))
     excluded_no_price = int((uni or {}).get("excluded_no_price") or max(0, candidate_total - len(stocks)))
     active_count = len(stocks)
+    bse_count = sum(1 for s in stocks if str(s.get("code", "")).startswith(("4", "8", "92")))
+    delisted_count = sum(1 for s in stocks if s.get("delisted"))
     st_stocks = [s for s in stocks if _is_st(s.get("name", ""))]
     st_count = len(st_stocks)
     st_events = st_events or {}
@@ -144,17 +146,20 @@ def survivorship_audit(uni, st_events=None):
     return {
         "candidate_total": candidate_total,
         "active_stocks": active_count,
+        "bse_included": bse_count,
+        "delisted_included": delisted_count,
         "excluded_no_price": excluded_no_price,
         "excluded_ratio_pct": excluded_pct,
         "st_or_delist_named": st_count,
         "st_ratio_pct": st_pct,
         "pit_st_enabled": True,
         "pit_st_covered": pit_covered,
-        "has_survivorship_bias": bool(excluded_no_price > 0),
+        "has_survivorship_bias": bool(excluded_no_price > 0 or delisted_count == 0),
         "note": (
-            "候选总数 {}，其中 {} 只（{:.2f}%）因退市/缺日线无法回测；在市池中 {} 只（{:.2f}%）ST/退市风险股已全部纳入历史回测"
-            "（Point-in-Time 公告覆盖 {}/{}，戴帽前正常参与、戴帽次日强制清仓）。"
-            .format(candidate_total, excluded_no_price, excluded_pct, st_count, st_pct, pit_covered, st_count)
+            "样本池共 {} 只（含北交所 {} 只、历史已退市 {} 只，缺日线 {} 只/{:.2f}%）；"
+            "ST/退市风险股 {} 只（{:.2f}%）已全部纳入历史回测（PIT 公告覆盖 {}/{}，戴帽次日强制清仓，退市末日强制结算）。"
+            .format(active_count, bse_count, delisted_count, excluded_no_price, excluded_pct,
+                    st_count, st_pct, pit_covered, st_count)
         ),
     }
 
@@ -385,6 +390,8 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
         return None
     info = {s["code"]: {**s, "ind1": _primary_industry(s.get("industry", ""))}
             for s in valid_stocks}
+    delisted_set = {s["code"] for s in valid_stocks if s.get("delisted")}
+    last_trade_day = {c: max(prices[c]) for c in codes if prices.get(c)}
     evs = {c: _div_events(c, divs) for c in codes}
     tbl = {c: _year_table(evs[c]) for c in codes}
     fins = {c: sorted(fin.get(c, []), key=lambda x: (x["notice"], x.get("report", "")))
@@ -665,6 +672,15 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
                 _exec_rebal(d, px, prev_px_map, total)
 
         sold_today = False
+        # 退市股在最后交易日强制结算清仓，避免已退市标的永久占用槽位与僵尸估值
+        for code in list(shares):
+            if code in delisted_set and d == last_trade_day.get(code) and code in px:
+                y_del, _, _, _ = _eval_div_state(vis_tl[code], d, px[code],
+                                                 p["max_yield"], p["spike_ratio"])
+                pending_sells.pop(code, None)
+                _exec_sell(d, code, px[code], "退市最后交易日强制清仓", y_del)
+                sold_today = True
+
         for code in list(shares):
             if code not in px or code in pending_sells:
                 continue
@@ -698,6 +714,8 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
             if code in shares or code not in px:
                 continue
             if _is_st_on(st_tl[code], d):
+                continue
+            if code in delisted_set and d >= last_trade_day.get(code, ""):
                 continue
             qbad, _ = _qtr_state(q_tl[code], d)
             if qbad:
@@ -788,7 +806,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
     for code in codes:
         if code in shares:
             continue
-        if _is_st_on(st_tl[code], end_day) or _is_st(info[code]["name"]):
+        if code in delisted_set or _is_st_on(st_tl[code], end_day) or _is_st(info[code]["name"]):
             continue
         p_now = prices.get(code, {}).get(end_day) or last_px.get(code)
         if not p_now or p_now <= 0:
