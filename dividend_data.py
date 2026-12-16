@@ -49,6 +49,14 @@ EM_API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 # 恰等于每股派息 0.321，与腾讯/东财口径一致，不含前复权回放，分红不会重复入账。
 SINA_KLINE = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
               "CN_MarketData.getKLineData?symbol={code}&scale=240&ma=no&datalen=6000")
+EM_KLINE = ("https://{HOST}/api/qt/stock/kline/get?secid={secid}"
+            "&fields1=f1,f2,f3&fields2=f51,f53&klt=101&fqt=0&beg=20010101&end=20500101")
+EM_KLINE_HOSTS = (
+    "push2his.eastmoney.com",
+    "82.push2his.eastmoney.com",
+    "61.push2his.eastmoney.com",
+    "push2his.eastmoney.com",
+)
 START = "20170101"
 MIN_DIV_YEARS = 5       # 候选池门槛：历史累计现金分红年数 >= 5
 CACHE_MAX_AGE_DAYS = 7  # 磁盘缓存最大有效自然日；超过则判定陈旧并触发刷新/fail-closed
@@ -117,8 +125,42 @@ def _tx_code(code):
     return "sz" + s
 
 
-def _fetch_kline(code):
-    """新浪未复权日线收盘价（date -> close）。逐只失败由上层隔离。"""
+def _em_secid(code):
+    """映射东财 secid：北交所(4/8/92)与深市(0/3)用 0.code，沪市(6/900)用 1.code。"""
+    s = str(code or "").strip()
+    if s.startswith(("4", "8", "92")):
+        return "0." + s
+    if s.startswith(("6", "9")):
+        return "1." + s
+    return "0." + s
+
+
+def _parse_em_klines(payload):
+    """解析东财 push2his 未复权日线返回为 {date: close}。"""
+    klines = ((payload or {}).get("data") or {}).get("klines") or []
+    out = {}
+    for line in klines:
+        parts = str(line).split(",")
+        if len(parts) < 2:
+            continue
+        try:
+            px = float(parts[1])
+            if px > 0:
+                out[parts[0][:10]] = px
+        except (ValueError, TypeError):
+            continue
+    return out
+
+
+def _fetch_kline_em(code):
+    """东财 push2his 未复权日线（覆盖北交所 920xxx 全历史与退市股兜底）。"""
+    url = EM_KLINE.format(HOST="{HOST}", secid=_em_secid(code))
+    txt = _http(url, retries=4, hosts=EM_KLINE_HOSTS)
+    return _parse_em_klines(json.loads(txt))
+
+
+def _fetch_kline_sina(code):
+    """新浪未复权日线收盘价（date -> close）。"""
     url = SINA_KLINE.format(code=_tx_code(code))
     txt = _http(url, retries=3)
     rows = json.loads(txt)
@@ -130,7 +172,25 @@ def _fetch_kline(code):
                 out[str(x["day"])[:10]] = px
         except (ValueError, TypeError, KeyError):
             continue
-    return code, out
+    return out
+
+
+def _fetch_kline(code):
+    """未复权日线收盘价：北交所优先东财全历史，沪深优先新浪并自动回退东财。"""
+    s = str(code or "").strip()
+    is_bse = s.startswith(("4", "8", "92"))
+    order = (_fetch_kline_em, _fetch_kline_sina) if is_bse else (_fetch_kline_sina, _fetch_kline_em)
+    last_err = None
+    for fn in order:
+        try:
+            out = fn(s)
+            if out:
+                return code, out
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    return code, {}
 
 
 def _fetch_industry(code):
@@ -343,6 +403,16 @@ RAW_FIN = data_path(".dividend_fin_raw.json", BASE)
 RAW_DEBT = data_path(".dividend_debt_raw.json", BASE)
 RAW_IND = data_path(".dividend_industry_raw.json", BASE)
 RAW_PX = data_path(".dividend_price_raw.json", BASE)
+RAW_DELISTED = data_path(".dividend_delisted_raw.json", BASE)
+
+
+def load_delisted_raw():
+    """加载已退市高息 A 股历史事实源（由 scripts/fetch_delisted_baostock.py 生成）。"""
+    for path in (RAW_DELISTED, os.path.join(BASE, ".dividend_delisted_raw.json")):
+        d = read_json(path)
+        if isinstance(d, dict) and isinstance(d.get("stocks"), list):
+            return d
+    return None
 
 
 def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
@@ -355,26 +425,68 @@ def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
     debt = {c: [d for d in ds if d["notice"] <= as_of]
             for c, ds in _debt_from_rows(debtrows, cand).items()}
     keep = [c for c in cand if prices.get(c) and divs.get(c) and fin.get(c)]
+    keep_set = set(keep)
     stocks = [{"code": c, "name": names.get(c, c), "industry": inds.get(c, "未知")}
               for c in keep]
+    prices_out = {c: prices[c] for c in keep}
+    divs_out = {c: divs[c] for c in keep}
+    fin_out = {c: fin[c] for c in keep}
+    debt_out = {c: debt.get(c, []) for c in keep}
+
+    # 合并历史已退市高息 A 股（由 scripts/fetch_delisted_baostock.py 免费拉取）
+    delisted_included = 0
+    delisted_raw = load_delisted_raw()
+    if delisted_raw:
+        d_px = delisted_raw.get("prices") or {}
+        d_dv = delisted_raw.get("divs") or {}
+        d_fn = delisted_raw.get("fin") or {}
+        d_db = delisted_raw.get("debt") or {}
+        for item in delisted_raw.get("stocks") or []:
+            c = str(item.get("code") or "").strip()
+            if not c or c in keep_set:
+                continue
+            px_c = d_px.get(c)
+            dv_c = [e for e in (d_dv.get(c) or []) if e.get("ex_date", "") <= as_of]
+            fn_c = [f for f in (d_fn.get(c) or []) if f.get("notice", "") <= as_of]
+            db_c = [x for x in (d_db.get(c) or []) if x.get("notice", "") <= as_of]
+            if not (px_c and dv_c and fn_c):
+                continue
+            keep_set.add(c)
+            prices_out[c] = px_c
+            divs_out[c] = dv_c
+            fin_out[c] = fn_c
+            debt_out[c] = db_c
+            stocks.append({
+                "code": c,
+                "name": item.get("name") or c,
+                "industry": item.get("industry") or "未知",
+                "delisted": True,
+                "last_trade_day": item.get("last_trade_day") or max(px_c),
+            })
+            delisted_included += 1
+
+    bse_included = sum(1 for st_i in stocks if str(st_i["code"]).startswith(("4", "8", "92")))
     uni = {
         "source": "https://xueqiu.com/5956645909/132703196",
         "strategy": "A 股红利低波质量增强策略（D8）",
         "note": ("全市场扫描：候选池由分红数据派生（历史有现金分红≥{}个年度）"
-                 "作宽松超集，非人工样本股；回测{}只（剔除无日线标的{}只）。实际买入按"
+                 "作宽松超集，非人工样本股；回测{}只（含北交所{}只、已退市{}只，缺日线{}只）。实际买入按"
                  "「连续分红≥{}年 + 扣非同比>-10% + 非金融负债率<=65% + TR-MA60」逐日严格判定。"
-                 ).format(MIN_DIV_YEARS, len(stocks), len(cand) - len(keep), MIN_DIV_YEARS),
+                 ).format(MIN_DIV_YEARS, len(stocks), bse_included, delisted_included,
+                          len(cand) - len(keep), MIN_DIV_YEARS),
         "min_div_years": MIN_DIV_YEARS,
-        "candidate_total": len(cand),
+        "candidate_total": len(cand) + delisted_included,
         "excluded_no_price": len(cand) - len(keep),
+        "bse_included": bse_included,
+        "delisted_included": delisted_included,
         "stocks": stocks,
     }
     atomic_write_json(UNIVERSE, uni)
-    data = {"prices": {c: prices[c] for c in keep},
-            "divs": {c: divs[c] for c in keep},
-            "fin": {c: fin[c] for c in keep},
-            "debt": {c: debt.get(c, []) for c in keep},
-            "price_end": max(max(prices[c]) for c in keep),
+    data = {"prices": prices_out,
+            "divs": divs_out,
+            "fin": fin_out,
+            "debt": debt_out,
+            "price_end": max(max(p) for p in prices_out.values() if p),
             "updated": datetime.date.today().isoformat(),
             "market_scan": True}
     atomic_write_json(CACHE_PATH, data)
