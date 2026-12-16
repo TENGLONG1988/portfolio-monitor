@@ -1,14 +1,61 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""共用底层基础设施：原子磁盘缓存、无锁阻塞 SWR/Singleflight TTL 内存缓存、有界重试 HTTP 抓取。
+"""共用底层基础设施：原子磁盘缓存、DATA_DIR 路径解析、主机级熔断器、无锁阻塞 SWR/Singleflight TTL 内存缓存、有界重试 HTTP 抓取。
 
 零第三方依赖，供全站所有核心模块共用，避免重复造轮子与并发竞态。
 """
 import json
+import logging
 import os
 import threading
 import time
+import urllib.parse
 import urllib.request
+
+_LOG = logging.getLogger("portfolio.cache_io")
+
+DEFAULT_UA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+
+
+def get_data_dir(base_dir=None):
+    """返回运行期缓存与快照目录：优先读取环境变量 DATA_DIR，未设置时回退到仓库根目录。"""
+    env_dir = (os.environ.get("DATA_DIR") or "").strip()
+    if env_dir:
+        return os.path.abspath(env_dir)
+    if base_dir:
+        return os.path.abspath(base_dir)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def data_path(filename, base_dir=None, fallback_to_base=True):
+    """解析运行期数据文件路径（优先 DATA_DIR；读不存在且启用 fallback 时回退仓库根目录）。"""
+    d = get_data_dir(base_dir)
+    p = os.path.join(d, filename)
+    if fallback_to_base and base_dir:
+        base_p = os.path.join(os.path.abspath(base_dir), filename)
+        if not os.path.exists(p) and os.path.exists(base_p):
+            return base_p
+    return p
+
+
+def resolve_snapshot_path(base_dir=None, allow_sample=None):
+    """定位 snapshot.json：依次检查 DATA_DIR、仓库根目录，缺失且允许样本回退时使用 tests/fixtures/snapshot.sample.json。"""
+    root = os.path.abspath(base_dir) if base_dir else os.path.dirname(os.path.abspath(__file__))
+    candidates = []
+    env_dir = (os.environ.get("DATA_DIR") or "").strip()
+    if env_dir:
+        candidates.append(os.path.join(os.path.abspath(env_dir), "snapshot.json"))
+    candidates.append(os.path.join(root, "snapshot.json"))
+    for p in candidates:
+        if os.path.exists(p):
+            return p, False
+    if allow_sample is None:
+        allow_sample = (os.environ.get("PORTFOLIO_ALLOW_SAMPLE_SNAPSHOT", "").strip().lower() in ("1", "true", "yes"))
+    if allow_sample:
+        sample = os.path.join(root, "tests", "fixtures", "snapshot.sample.json")
+        if os.path.exists(sample):
+            return sample, True
+    return candidates[0], False
 
 
 def read_json(path):
@@ -60,17 +107,95 @@ def atomic_write_bytes(path, data):
         return False
 
 
-def http_get_text(url, headers=None, timeout=20, retries=3, pause=0.15):
-    """带有限退避重试的 HTTP/HTTPS 文本抓取；重试耗尽返回 None。"""
-    hdr = headers or {"User-Agent": "Mozilla/5.0"}
-    for i in range(retries):
+class _HostCircuitBreaker:
+    """按主机名隔离的轻量熔断器：连续失败达到阈值后进入冷却期快速降级，冷却结束自动半开试探。"""
+
+    def __init__(self, fail_threshold=5, cooldown_sec=60.0):
+        self.fail_threshold = int(fail_threshold)
+        self.cooldown_sec = float(cooldown_sec)
+        self._lock = threading.Lock()
+        self._state = {}  # host -> {"fails": int, "open_until": float}
+
+    def allow(self, host):
+        if not host:
+            return True
+        now = time.time()
+        with self._lock:
+            st = self._state.get(host)
+            if not st:
+                return True
+            if st["open_until"] > now:
+                return False
+            return True
+
+    def record_success(self, host):
+        if not host:
+            return
+        with self._lock:
+            self._state.pop(host, None)
+
+    def record_failure(self, host):
+        if not host:
+            return
+        now = time.time()
+        with self._lock:
+            st = self._state.setdefault(host, {"fails": 0, "open_until": 0.0})
+            st["fails"] += 1
+            if st["fails"] >= self.fail_threshold:
+                st["open_until"] = now + self.cooldown_sec
+                _LOG.warning("circuit_open host=%s fails=%d cooldown=%.0fs",
+                             host, st["fails"], self.cooldown_sec)
+
+    def reset(self):
+        with self._lock:
+            self._state.clear()
+
+    def snapshot(self):
+        now = time.time()
+        with self._lock:
+            return {
+                h: {"fails": st["fails"], "open": st["open_until"] > now,
+                    "remaining_sec": round(max(0.0, st["open_until"] - now), 1)}
+                for h, st in self._state.items()
+            }
+
+
+_BREAKER = _HostCircuitBreaker(fail_threshold=5, cooldown_sec=60.0)
+
+
+def reset_circuit_breakers():
+    """重置所有主机熔断状态（供单测与手动恢复使用）。"""
+    _BREAKER.reset()
+
+
+def circuit_breaker_status():
+    """返回当前所有主机的熔断器状态快照。"""
+    return _BREAKER.snapshot()
+
+
+def http_get_text(url, headers=None, timeout=15, retries=3, pause=0.15, use_breaker=True):
+    """带主机级熔断与有限退避重试的 HTTP/HTTPS 文本抓取；熔断或重试耗尽返回 None。"""
+    host = urllib.parse.urlsplit(url).netloc if use_breaker else ""
+    if use_breaker and not _BREAKER.allow(host):
+        return None
+    hdr = dict(headers) if headers else {"User-Agent": DEFAULT_UA}
+    hdr.setdefault("User-Agent", DEFAULT_UA)
+    eff_timeout = max(1.0, min(float(timeout), 30.0))
+    for i in range(max(1, int(retries))):
         try:
             req = urllib.request.Request(url, headers=hdr)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", "replace")
-        except Exception:
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                text = resp.read().decode("utf-8", "replace")
+            if use_breaker:
+                _BREAKER.record_success(host)
+            return text
+        except Exception as exc:
             if i < retries - 1:
                 time.sleep(pause * (i + 1))
+            else:
+                _LOG.warning("http_get_failed host=%s err=%s", host or url[:48], type(exc).__name__)
+    if use_breaker:
+        _BREAKER.record_failure(host)
     return None
 
 

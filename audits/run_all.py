@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 
+os.environ.setdefault("PORTFOLIO_ALLOW_SAMPLE_SNAPSHOT", "1")
 DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = [
     "test_retry.py",
