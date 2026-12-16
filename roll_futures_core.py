@@ -24,7 +24,7 @@ if _BASE not in sys.path:
     sys.path.insert(0, _BASE)
 
 import futures_engine as fe
-from cache_io import TTLCache, atomic_write_json, read_json
+from cache_io import TTLCache, atomic_write_json, http_get_text, read_json
 from metrics import RF, futures_stats
 
 SPECS = fe.SPECS
@@ -51,6 +51,7 @@ SPOT_WARMUP_ANCHOR = datetime.date(2018, 1, 1)
 
 CACHE_FILE = os.path.join(_BASE, ".roll_futures_cache.json")
 _CACHE = TTLCache(ttl=1800)
+_LIVE_CACHE = TTLCache(ttl=30)
 
 COLORS = {
     "IC": "var(--rf-ic)", "IF": "var(--rf-if)",
@@ -138,6 +139,14 @@ font-size:var(--text-sm);color:var(--strong);line-height:1.68;margin-bottom:12px
 .rf-table tr:last-child td{border-bottom:0}
 .rf-table td.up{color:var(--over);font-weight:650}
 .rf-table td.down{color:var(--under);font-weight:650}
+.rf-live{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;
+background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:10px 14px;margin-bottom:12px;
+font-size:var(--text-sm);color:var(--strong);font-variant-numeric:tabular-nums}
+.rf-live-info{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;line-height:1.55}
+.rf-live-info b{color:var(--ink);font-weight:660}
+.rf-live-btn{background:var(--card);color:var(--ink);border:1px solid var(--line-strong);border-radius:6px;
+padding:4px 10px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.rf-live-btn:hover{border-color:var(--futu);color:var(--futu)}
 @media(max-width:960px){.rf-metrics.cols-3{grid-template-columns:1fr}}
 @media(max-width:720px){.rf-panel{padding:14px 12px}.rf-metrics{grid-template-columns:1fr;gap:10px}
 .rf-chart canvas{height:240px}.pm-range{margin-left:0}}
@@ -176,6 +185,18 @@ def _fetch_all():
     out["ic_spot_ext"] = spot_ext
     atomic_write_json(CACHE_FILE, out)
     return out
+
+
+def _display_term_slope(fut, spot, meta, d, dd, cur_hold, in_roll_window):
+    """展示用期限结构斜率：换月窗口内排除旧持仓；非换月日排除 ≤EARLY_DAYS 临期交割月，展示有效近月 vs 季月。"""
+    if in_roll_window:
+        sig = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=cur_hold, slope_thresh=SLOPE_THRESH) or {}
+        cands = {c["code"]: c for c in fe.candidates(fut, spot, meta, d, dd) if c["code"] != cur_hold}
+        return sig, cands
+    valid_meta = {c: exp for c, exp in meta.items() if (exp - dd).days > EARLY_DAYS}
+    sig = fe.pick_term_slope(fut, spot, valid_meta, d, dd, cur_code=None, slope_thresh=SLOPE_THRESH) or {}
+    cands = {c["code"]: c for c in fe.candidates(fut, spot, valid_meta, d, dd)}
+    return sig, cands
 
 
 def _compute_ic_top(fut_ic, spot_ic, spot_ext):
@@ -401,8 +422,14 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
     last_d = ic_dates[-1]
     last_sig = sig_map[last_d]
     last_dd = datetime.date.fromisoformat(last_d)
-    sig_last = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, last_d, last_dd,
-                                  cur_code=pos, slope_thresh=SLOPE_THRESH) or {}
+    cur_exp_last = meta_ic.get(pos) if pos else None
+    dl_ic = (cur_exp_last - last_dd).days if cur_exp_last else None
+    in_roll_ic = (dl_ic is not None and dl_ic <= EARLY_DAYS)
+    sig_last, cands_ic = _display_term_slope(
+        fut_ic, spot_ic, meta_ic, last_d, last_dd, pos, in_roll_ic
+    )
+    n_ic, f_ic = sig_last.get("near"), sig_last.get("far")
+    nc_ic, fc_ic = cands_ic.get(n_ic) or {}, cands_ic.get(f_ic) or {}
     waterline_pct = (MIN_MAINT_MARGIN + max(MIN_FLOOR_BUF, MIN_K_SIGMA * (last_sig["vol20"] / math.sqrt(252.0)))) * 100.0
 
     excess_1x = st_1x["ret"] - st_sp["ret"]
@@ -470,6 +497,17 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
             "waterline_pct": waterline_pct,
             "holding": pos or "空仓避险",
             "target": sig_last.get("pick") or "—",
+            "in_roll_window": in_roll_ic,
+            "near": n_ic,
+            "far": f_ic,
+            "near_days": nc_ic.get("days"),
+            "far_days": fc_ic.get("days"),
+            "near_pts": (last_sig["sp"] - nc_ic["fut"]) if "fut" in nc_ic else None,
+            "far_pts": (last_sig["sp"] - fc_ic["fut"]) if "fut" in fc_ic else None,
+            "near_ann": sig_last.get("near_ann"),
+            "far_ann": sig_last.get("far_ann"),
+            "slope": sig_last.get("slope"),
+            "side": sig_last.get("side"),
         },
     }
 
@@ -545,15 +583,24 @@ def _compute_uncached():
         cur_hold = sim["holdings"].get(last_d)
         cur_exp = meta.get(cur_hold) if cur_hold else None
         days_left = (cur_exp - last_dd).days if cur_exp else None
-        sig_last = fe.pick_term_slope(fut, spot, meta, last_d, last_dd,
-                                      cur_code=cur_hold, slope_thresh=SLOPE_THRESH) or {}
+        in_roll_win = (days_left is not None and days_left <= EARLY_DAYS)
+        sig_last, cands_last = _display_term_slope(
+            fut, spot, meta, last_d, last_dd, cur_hold, in_roll_win
+        )
         near_last = sig_last.get("near")
         far_last = sig_last.get("far")
+        nc_last = cands_last.get(near_last) or {}
+        fc_last = cands_last.get(far_last) or {}
+        sp_last = spot.get(last_d)
         tgt_side = sig_last.get("side", "near")
         tgt_code = sig_last.get("pick")
         near_ann = round(sig_last["near_ann"], 2) if "near_ann" in sig_last else None
         far_ann = round(sig_last["far_ann"], 2) if "far_ann" in sig_last else None
         slope_last = round(sig_last["slope"], 2) if "slope" in sig_last else None
+        near_days = nc_last.get("days")
+        far_days = fc_last.get("days")
+        near_pts = round(sp_last - nc_last["fut"], 2) if (sp_last is not None and "fut" in nc_last) else None
+        far_pts = round(sp_last - fc_last["fut"], 2) if (sp_last is not None and "fut" in fc_last) else None
         rolled_today = next((r for r in reversed(sim["rolls"]) if r["d"] == last_d), None)
         lines[code] = {
             "key": code, "label": "{} {}".format(code, spec["name"]),
@@ -565,6 +612,9 @@ def _compute_uncached():
                 "days_left": days_left,
                 "near": near_last, "far": far_last,
                 "near_ann": near_ann, "far_ann": far_ann, "slope": slope_last,
+                "near_days": near_days, "far_days": far_days,
+                "near_pts": near_pts, "far_pts": far_pts,
+                "in_roll_window": in_roll_win,
                 "target_side": tgt_side, "target": tgt_code,
                 "rolled_today": rolled_today,
             },
@@ -596,6 +646,87 @@ def _compute_uncached():
 def compute(force=False):
     """产出滚 IC 顶部对比 + 四品种对比结果（线程安全 Singleflight TTL 缓存）。失败返回 None。"""
     return _CACHE.get_or_compute(_compute_uncached, force=force)
+
+
+def _fetch_live_basis_uncached():
+    """抓取中证 500 现货与 IC 下月/季月盘中实时快照，计算实时年化贴水率与期限斜率（fail-soft）。"""
+    try:
+        s = compute()
+        if not s:
+            return None
+        ic_lt = (s.get("lines", {}).get("IC") or {}).get("latest") or {}
+        near_code = ic_lt.get("near")
+        far_code = ic_lt.get("far")
+        if not near_code or not far_code:
+            return None
+        codes = [near_code] if near_code == far_code else [near_code, far_code]
+        syms = ["sh000905"] + ["CFF_RE_" + c for c in codes]
+        url = "https://hq.sinajs.cn/list=" + ",".join(syms)
+        raw = http_get_text(
+            url,
+            headers={"Referer": "https://finance.sina.com.cn/",
+                     "User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"},
+            timeout=4, retries=1,
+        )
+        if not raw:
+            return None
+        parsed = {}
+        for line in raw.strip().splitlines():
+            if "=" not in line or '"' not in line:
+                continue
+            k_part, v_part = line.split("=", 1)
+            key = k_part.replace("var hq_str_", "").strip()
+            vals = v_part.split('"')[1].split(",")
+            parsed[key] = vals
+        sp_vals = parsed.get("sh000905") or []
+        if len(sp_vals) < 32:
+            return None
+        spot_px = float(sp_vals[3])
+        ts_date, ts_time = sp_vals[30], sp_vals[31]
+        if spot_px <= 0:
+            return None
+        today = datetime.date.fromisoformat(ts_date)
+
+        def _leg(code):
+            fv = parsed.get("CFF_RE_" + code) or []
+            if len(fv) < 4:
+                return None
+            px = float(fv[3])
+            if px <= 0:
+                return None
+            exp = fe.contract_expiry(code)
+            dl = (exp - today).days
+            if dl <= 0:
+                return None
+            pts = spot_px - px
+            ann = fe.ann_discount(spot_px, px, dl)
+            return {"code": code, "px": round(px, 2), "days": dl,
+                    "pts": round(pts, 2), "ann": round(ann, 2)}
+
+        near_leg = _leg(near_code)
+        far_leg = _leg(far_code)
+        if not near_leg or not far_leg:
+            return None
+        slope = round(far_leg["ann"] - near_leg["ann"], 2)
+        side = "far" if (far_leg["code"] != near_leg["code"] and slope >= SLOPE_THRESH) else "near"
+        pick = far_leg["code"] if side == "far" else near_leg["code"]
+        return {
+            "ok": True,
+            "ts": "{} {}".format(ts_date, ts_time),
+            "spot": round(spot_px, 2),
+            "near": near_leg,
+            "far": far_leg,
+            "slope": slope,
+            "side": side,
+            "pick": pick,
+        }
+    except Exception:
+        return None
+
+
+def fetch_live_basis(force=False):
+    """返回盘中实时贴水对比快照（30 秒 TTL 缓存），失败返回 None。"""
+    return _LIVE_CACHE.get_or_compute(_fetch_live_basis_uncached, force=force)
 
 
 def _top_chart_payload(ic_top):
@@ -753,6 +884,30 @@ def _render_top_section(ic_top):
         '<button type="button" data-span="3y">近3年</button>'
         '<button type="button" data-span="all" class="on">全部</button></div>'
     )
+    if live.get("near") and live.get("far") and live.get("near_ann") is not None:
+        side_cn = "季月" if live.get("side") == "far" else "下月"
+        close_snap_txt = (
+            "最新收盘结构（{d}）：下月 <b>{nc}</b>（剩{nd}天，贴 {np:+.1f} 点 / 年化 {na:.2f}%）vs "
+            "季月 <b>{fc}</b>（剩{fd}天，贴 {fp:+.1f} 点 / 年化 {fa:.2f}%），斜率 <b>{sl:+.2f}pp</b>（{sc}{tg}）"
+        ).format(
+            d=live["date"],
+            nc=live["near"], nd=live.get("near_days") or 0, np=live.get("near_pts") or 0.0, na=live["near_ann"],
+            fc=live["far"], fd=live.get("far_days") or 0, fp=live.get("far_pts") or 0.0, fa=live["far_ann"],
+            sl=live.get("slope") or 0.0, sc="偏" if not live.get("in_roll_window") else "换月指向", tg=side_cn,
+        )
+    else:
+        close_snap_txt = "最新收盘结构（{}）：暂无".format(live["date"])
+
+    live_box = (
+        '<div class="rf-live" id="icLiveBox">'
+        '<div class="rf-live-info" id="icLiveInfo">'
+        '<span>' + close_snap_txt + '</span>'
+        '<span id="icLiveSnap">盘中实时贴水：点击右侧按钮拉取最新盘口（换月日 14:45–14:55 复核用）</span>'
+        '</div>'
+        '<button type="button" class="rf-live-btn" id="icLiveBtn">刷新实时贴水</button>'
+        '</div>'
+    )
+
     return (
         '<section class="rf-panel" id="icTopPanel">'
         + head +
@@ -761,6 +916,7 @@ def _render_top_section(ic_top):
         + range_bar + '</div>'
         + chart
         + _top_metric_cards(ic_top) +
+        live_box +
         '<div class="rf-risk is-safe">' + risk + '</div>'
         + _top_yearly_table(ic_top) +
         '<div class="rf-note"><b>策略口径：</b>' + note + '</div>'
@@ -931,6 +1087,36 @@ RF_CHART_JS = r"""
     fsCloseId: 'rfFsClose', fsResetId: 'rfFsReset',
     rangeId: 'rfRange', legendId: 'rfLegend'
   });
+  var liveBtn = document.getElementById('icLiveBtn');
+  var liveSnap = document.getElementById('icLiveSnap');
+  function loadLiveBasis() {
+    if (!liveSnap || !window.fetch) return;
+    if (liveBtn) liveBtn.disabled = true;
+    fetch('/ic-live-basis', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d || !d.ok) {
+          liveSnap.textContent = '盘中实时贴水：当前非交易时段或行情接口暂不可用';
+          return;
+        }
+        var sideTxt = d.side === 'far' ? '季月' : '下月';
+        liveSnap.innerHTML = '盘中实时（' + d.ts + ' · 现货 ' + d.spot.toFixed(2) + '）：' +
+          '下月 <b>' + d.near.code + '</b>（剩' + d.near.days + '天，贴 ' +
+          (d.near.pts >= 0 ? '+' : '') + d.near.pts.toFixed(1) + ' 点 / 年化 ' + d.near.ann.toFixed(2) + '%）vs ' +
+          '季月 <b>' + d.far.code + '</b>（剩' + d.far.days + '天，贴 ' +
+          (d.far.pts >= 0 ? '+' : '') + d.far.pts.toFixed(1) + ' 点 / 年化 ' + d.far.ann.toFixed(2) + '%），' +
+          '实时斜率 <b>' + (d.slope >= 0 ? '+' : '') + d.slope.toFixed(2) + 'pp</b>（实时指向 ' + sideTxt + ' ' + d.pick + '）';
+      })
+      .catch(function () {
+        if (liveSnap) liveSnap.textContent = '盘中实时贴水：拉取失败';
+      })
+      .finally(function () {
+        if (liveBtn) liveBtn.disabled = false;
+      });
+  }
+  if (liveBtn) {
+    liveBtn.addEventListener('click', loadLiveBasis);
+  }
 })();
 """
 

@@ -265,9 +265,25 @@ def _eval_roll_futures(rf, today=None):
     tgt = ic_lt.get("target") or "—"
     rolled = ic_lt.get("rolled_today")
 
+    near_code = ic_lt.get("near")
+    far_code = ic_lt.get("far")
+    near_days = ic_lt.get("near_days")
+    far_days = ic_lt.get("far_days")
+    near_pts = ic_lt.get("near_pts")
+    far_pts = ic_lt.get("far_pts")
     if near_ann is not None and far_ann is not None and slope is not None:
-        sig_desc = "季月年化贴水 {:.1f}% vs 下月 {:.1f}%（斜率 {:+.1f}pp，阈值 {:+.1f}%）".format(
-            float(far_ann), float(near_ann), float(slope), slope_thresh)
+        if near_code and far_code and near_days is not None and far_days is not None and near_pts is not None and far_pts is not None:
+            sig_desc = (
+                "季月 {}（剩{}天，贴 {:+.1f} 点 / 年化 {:.1f}%）vs "
+                "下月 {}（剩{}天，贴 {:+.1f} 点 / 年化 {:.1f}%）（斜率 {:+.1f}pp，阈值 {:+.1f}%）"
+            ).format(
+                far_code, far_days, float(far_pts), float(far_ann),
+                near_code, near_days, float(near_pts), float(near_ann),
+                float(slope), slope_thresh,
+            )
+        else:
+            sig_desc = "季月年化贴水 {:.1f}% vs 下月 {:.1f}%（斜率 {:+.1f}pp，阈值 {:+.1f}%）".format(
+                float(far_ann), float(near_ann), float(slope), slope_thresh)
     else:
         q_txt = "{:.1f}%".format(q_pct) if q_pct is not None else "—"
         sig_desc = "500 日点差分位 {}（阈值 {:.0f}%）".format(q_txt, hi_pct)
@@ -334,8 +350,9 @@ def _eval_roll_futures(rf, today=None):
         level = "watch"
     else:
         dl_txt = "{} 天".format(dl) if dl is not None else "—"
-        title = "滚 IC 今日无需操作（当前持有 {}）".format(hold)
-        detail = "到期日 {}（剩 {}，提前 {} 天换月）；当前 {}，指向 {} {}。".format(
+        wait_txt = "，距换月窗口还有 {} 天".format(eff_dl - early_days) if (eff_dl is not None and eff_dl > early_days) else ""
+        title = "滚 IC 今日无需操作（当前持有 {}{}）".format(hold, wait_txt)
+        detail = "到期日 {}（剩 {}，提前 {} 天换月）；当前市场结构：{}，结构偏{} {}（非换月日不调仓）。".format(
             exp, dl_txt, early_days, sig_desc, side_txt, tgt)
         level = "ok"
 

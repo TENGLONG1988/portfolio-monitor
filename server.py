@@ -818,6 +818,15 @@ class Handler(BaseHTTPRequestHandler):
                                    "failed": len(s["failed"]), "normal": s["normal"]},
                                   ensure_ascii=False).encode("utf-8"))
             return
+        if path == "/ic-live-basis":
+            live = roll_futures_core.fetch_live_basis()
+            if not live:
+                self._send(200, "application/json; charset=utf-8",
+                           b'{"ok":false,"reason":"live basis unavailable"}')
+                return
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps(live, ensure_ascii=False).encode("utf-8"))
+            return
         if path == "/dq-healthz":
             d = roll_futures_core.compute()
             if not d:
