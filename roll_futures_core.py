@@ -24,7 +24,7 @@ if _BASE not in sys.path:
     sys.path.insert(0, _BASE)
 
 import futures_engine as fe
-from cache_io import TTLCache, atomic_write_json, http_get_text, read_json
+from cache_io import TTLCache, atomic_write_json, data_path, http_get_text, read_json
 from metrics import RF, futures_stats
 
 SPECS = fe.SPECS
@@ -49,7 +49,7 @@ MIN_BUBBLE_ARM = 0.30        # 偏离 MA200 >= 30% 武装急跌防线
 MIN_BUBBLE_DISARM = 0.10     # 偏离 MA200 <= 10% 解除急跌防线
 SPOT_WARMUP_ANCHOR = datetime.date(2018, 1, 1)
 
-CACHE_FILE = os.path.join(_BASE, ".roll_futures_cache.json")
+CACHE_FILE = data_path(".roll_futures_cache.json", base_dir=_BASE)
 _CACHE = TTLCache(ttl=1800)
 _LIVE_CACHE = TTLCache(ttl=30)
 
@@ -306,6 +306,9 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
     occ_min = [fut_eq / cash0 * 100.0]
     liq_min = False
     liq_date_min = None
+    stale_pos_days_min = 0
+    cur_consec_stale_min = 0
+    max_consec_stale_min = 0
 
     for i in range(1, len(ic_dates)):
         d = ic_dates[i]
@@ -316,7 +319,15 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
             continue
 
         if in_pos:
-            px = fe._close_of(fut_ic.get(pos, {}).get(d)) or prev_px
+            px_raw = fe._close_of(fut_ic.get(pos, {}).get(d))
+            if px_raw is None:
+                stale_pos_days_min += 1
+                cur_consec_stale_min += 1
+                max_consec_stale_min = max(max_consec_stale_min, cur_consec_stale_min)
+                px = prev_px
+            else:
+                cur_consec_stale_min = 0
+                px = px_raw
             cnot = px * mult
             fut_eq += (px - prev_px) * mult
             prev_px = px
@@ -485,6 +496,9 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
         "n_rolls_min": n_rolls_min,
         "n_switches_min": n_switches,
         "fee_min": fee_min,
+        "stale_pos_days": stale_pos_days_min,
+        "max_consec_stale_days": max_consec_stale_min,
+        "tail_consec_stale_days": cur_consec_stale_min,
         "live": {
             "date": last_d,
             "spot": last_sig["sp"],
@@ -508,6 +522,9 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
             "far_ann": sig_last.get("far_ann"),
             "slope": sig_last.get("slope"),
             "side": sig_last.get("side"),
+            "stale_pos_days": stale_pos_days_min,
+            "max_consec_stale_days": max_consec_stale_min,
+            "tail_consec_stale_days": cur_consec_stale_min,
         },
     }
 
@@ -547,6 +564,7 @@ def _compute_uncached():
     dd0 = datetime.date.fromisoformat(d0)
     lines = {}
     blowups = []
+    stale_alerts = []
     for code in ORDER:
         spec = SPECS[code]
         fut, spot, meta = data[code]["fut"], data[code]["spot"], metas[code]
@@ -602,6 +620,16 @@ def _compute_uncached():
         near_pts = round(sp_last - nc_last["fut"], 2) if (sp_last is not None and "fut" in nc_last) else None
         far_pts = round(sp_last - fc_last["fut"], 2) if (sp_last is not None and "fut" in fc_last) else None
         rolled_today = next((r for r in reversed(sim["rolls"]) if r["d"] == last_d), None)
+        stale_days = int(sim.get("stale_pos_days") or 0)
+        max_consec_stale = int(sim.get("max_consec_stale_days") or 0)
+        tail_consec_stale = int(sim.get("tail_consec_stale_days") or 0)
+        if tail_consec_stale > 1 or max_consec_stale > 1:
+            stale_alerts.append({
+                "code": code, "holding": cur_hold,
+                "stale_pos_days": stale_days,
+                "max_consec_stale_days": max_consec_stale,
+                "tail_consec_stale_days": tail_consec_stale,
+            })
         lines[code] = {
             "key": code, "label": "{} {}".format(code, spec["name"]),
             "color": COLORS[code], "width": 1.9,
@@ -617,6 +645,9 @@ def _compute_uncached():
                 "in_roll_window": in_roll_win,
                 "target_side": tgt_side, "target": tgt_code,
                 "rolled_today": rolled_today,
+                "stale_pos_days": stale_days,
+                "max_consec_stale_days": max_consec_stale,
+                "tail_consec_stale_days": tail_consec_stale,
             },
             "ret": st["ret"], "ann": st["ann"], "mdd": st["mdd"],
             "vol": st["vol"], "sharpe": st["sharpe"], "calmar": st["calmar"],
@@ -626,6 +657,9 @@ def _compute_uncached():
             "n_rolls": len(sim["rolls"]),
             "fee_total": fees[-1] if fees else 0.0,
             "pnl": daily[-1],
+            "stale_pos_days": stale_days,
+            "max_consec_stale_days": max_consec_stale,
+            "tail_consec_stale_days": tail_consec_stale,
         }
 
     return {
@@ -639,6 +673,7 @@ def _compute_uncached():
         "mult": {k: SPECS[k]["mult"] for k in ORDER},
         "margin_rate": MARGIN_RATE * 100.0, "rf": RF * 100.0,
         "order": list(ORDER), "blowups": blowups,
+        "stale_alerts": stale_alerts,
         "ic_top": ic_top,
     }
 
