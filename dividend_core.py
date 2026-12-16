@@ -88,7 +88,7 @@ NOTES = [
     "准入排雷：连续现金分红 >= 5 年（仅计已完结财年），剔除 ST/退市、股息率 > 15%、3 倍异常特别分红及非金融资产负债率 > 65% 的标的。",
     "仓位与再平衡：按「股息率 / 120日波动率」降序选满 25 只，单股 <= 4%、一级行业 <= 20%；每季初用分红现金按低波权重（1/Vol120）再平衡（偏离 > 1.5% 触发）。",
     "执行与税费：信号日盘后判定、严格次日执行（含涨跌停不可成交保护与单边 0.15% 滑点）；财报严格取公告次日可见（零盘后前视）；计双边万 2.5 佣金、卖出万 5 印花税及卖出时结算的差异化红利税（≤30天20% / 31~365天10% / >1年免税）。",
-    "数据边界：受公开接口限制，ST 过滤基于最新简称且不含已退市无日线标的，存在幸存者偏差，回测仅供参考。",
+    "数据边界：回测已纳入全部历史 ST 股前期数据，并按官方风险警示公告日（notice < day）做 Point-in-Time 戴帽清仓与 5% 跌停板约束（消除 ST 前视偏差）；仅不含已退市无日线标的，回测仅供参考。",
 ]
 
 
@@ -105,14 +105,40 @@ def _is_st(name):
     return ("ST" in t) or ("退" in (name or ""))
 
 
-def survivorship_audit(uni):
-    """量化核查股息率样本池的退市股缺失与 ST 简称幸存者偏差边界。"""
+def _build_st_timelines(codes, st_events):
+    """构建 Point-in-Time ST 状态时间线：{code: ([notice_date, ...], [is_st, ...])}。"""
+    st_events = st_events or {}
+    out = {}
+    for c in codes:
+        raw = st_events.get(c) or []
+        pts = sorted(
+            (str(ev[0])[:10], bool(ev[1]))
+            for ev in raw
+            if isinstance(ev, (list, tuple)) and len(ev) >= 2 and len(str(ev[0])) >= 10
+        )
+        out[c] = ([p[0] for p in pts], [p[1] for p in pts])
+    return out
+
+
+def _is_st_on(st_c, day):
+    """严格零前视判定交易日 day 是否处于 ST/风险警示状态（仅使用 notice_date < day 的公告）。"""
+    sd, sv = st_c
+    if not sd:
+        return False
+    i = bisect.bisect_left(sd, day) - 1
+    return bool(sv[i]) if i >= 0 else False
+
+
+def survivorship_audit(uni, st_events=None):
+    """量化核查股息率样本池的退市股缺失与 Point-in-Time ST 覆盖情况。"""
     stocks = (uni or {}).get("stocks") or []
     candidate_total = int((uni or {}).get("candidate_total") or len(stocks))
     excluded_no_price = int((uni or {}).get("excluded_no_price") or max(0, candidate_total - len(stocks)))
     active_count = len(stocks)
     st_stocks = [s for s in stocks if _is_st(s.get("name", ""))]
     st_count = len(st_stocks)
+    st_events = st_events or {}
+    pit_covered = sum(1 for s in st_stocks if st_events.get(s.get("code")))
     excluded_pct = round(excluded_no_price / candidate_total * 100.0, 2) if candidate_total else 0.0
     st_pct = round(st_count / active_count * 100.0, 2) if active_count else 0.0
     return {
@@ -122,22 +148,25 @@ def survivorship_audit(uni):
         "excluded_ratio_pct": excluded_pct,
         "st_or_delist_named": st_count,
         "st_ratio_pct": st_pct,
-        "has_survivorship_bias": bool(excluded_no_price > 0 or st_count > 0),
+        "pit_st_enabled": True,
+        "pit_st_covered": pit_covered,
+        "has_survivorship_bias": bool(excluded_no_price > 0),
         "note": (
-            "候选总数 {}，其中 {} 只（{:.2f}%）因退市/缺日线被剔除，在市池中含 {} 只（{:.2f}%）ST/退市风险股按最新简称静态过滤，存在幸存者偏差。"
-            .format(candidate_total, excluded_no_price, excluded_pct, st_count, st_pct)
+            "候选总数 {}，其中 {} 只（{:.2f}%）因退市/缺日线无法回测；在市池中 {} 只（{:.2f}%）ST/退市风险股已全部纳入历史回测"
+            "（Point-in-Time 公告覆盖 {}/{}，戴帽前正常参与、戴帽次日强制清仓）。"
+            .format(candidate_total, excluded_no_price, excluded_pct, st_count, st_pct, pit_covered, st_count)
         ),
     }
 
 
-def _board_limit(code):
-    """按 A 股板块返回涨跌幅上限（含 1% 除权容差）：北交所 31%、双创 21%、主板 11%。"""
+def _board_limit(code, is_st=False):
+    """按 A 股板块与 ST 状态返回涨跌幅上限（含容差）：北交所 31%、双创 21%、主板 ST 5.5%、主板普通 11%。"""
     c = str(code or "")
     if c.startswith(("4", "8", "92")):
         return 0.31
     if c.startswith(("300", "301", "688", "689")):
         return 0.21
-    return 0.11
+    return 0.055 if is_st else 0.11
 
 
 def _div_events(code, divs):
@@ -343,13 +372,14 @@ def _qtr_state(q_c, day):
     return bool(qbad_v[i]), qyoy_v[i]
 
 
-def simulate(prices, divs, fin, stocks, params=None, debt=None):
-    """按 D8（2.0 红利低波质量增强）规则跑通全市场自动量化组合。"""
+def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
+    """按 D8（2.0 红利低波质量增强）规则跑通全市场自动量化组合（含 Point-in-Time ST 历史纳入）。"""
     p = dict(DEFAULTS)
     p.update(params or {})
     debt = debt or {}
 
-    valid_stocks = [s for s in stocks if not _is_st(s.get("name", ""))]
+    # 不再按最新简称静态剔除 ST 股，全部纳入历史回测以消除 ST 前视幸存者偏差
+    valid_stocks = list(stocks)
     codes = [s["code"] for s in valid_stocks]
     if not codes:
         return None
@@ -363,6 +393,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
              for c in codes}
     vis_tl, q_tl, debt_tl = _build_timelines(
         codes, tbl, fins, debts, p["qtr_sell"], use_deduct=bool(p["use_deduct"]), evs=evs)
+    st_tl = _build_st_timelines(codes, st_events)
     ma_ok, vol_map = _build_tr_signals(
         codes, prices, evs, int(p["entry_ma_days"]), int(p["vol_window"]))
 
@@ -395,16 +426,20 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
     pending_buys = []        # [(code, sig_yield)]
     pending_rebal = False
 
-    def _is_limit_down(code, cur_p, prev_p):
+    def _is_limit_down(code, cur_p, prev_p, day=None):
         if not prev_p or prev_p <= 0:
             return False
-        guard = _board_limit(code) - 0.015
+        st_flag = _is_st_on(st_tl[code], day) if day else False
+        lim = _board_limit(code, is_st=st_flag)
+        guard = (lim - 0.008) if st_flag and lim < 0.1 else (lim - 0.015)
         return (cur_p / prev_p - 1.0) <= -guard
 
-    def _is_limit_up(code, cur_p, prev_p):
+    def _is_limit_up(code, cur_p, prev_p, day=None):
         if not prev_p or prev_p <= 0:
             return False
-        guard = _board_limit(code) - 0.015
+        st_flag = _is_st_on(st_tl[code], day) if day else False
+        lim = _board_limit(code, is_st=st_flag)
+        guard = (lim - 0.008) if st_flag and lim < 0.1 else (lim - 0.015)
         return (cur_p / prev_p - 1.0) >= guard
 
     def _settle_div_tax(code, sell_day, frac=1.0):
@@ -463,7 +498,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
         band_mv = total * p["rebal_band"]
         q_trims, q_adds = [], []
         for c in tradable:
-            if next_day_exec and _is_limit_down(c, px[c], prev_px_map.get(c)):
+            if next_day_exec and _is_limit_down(c, px[c], prev_px_map.get(c), d):
                 continue
             cur_mv = shares[c] * px[c]
             diff = cur_mv - tgt_mv[c]
@@ -478,7 +513,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
                 rebal_count += 1
                 q_trims.append("{} {}".format(c, info[c]["name"]))
         for c in tradable:
-            if next_day_exec and _is_limit_up(c, px[c], prev_px_map.get(c)):
+            if next_day_exec and _is_limit_up(c, px[c], prev_px_map.get(c), d):
                 continue
             need = tgt_mv[c] - shares[c] * px[c]
             if need > band_mv and cash > 1e-6:
@@ -582,7 +617,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
                 for code, (reason, sig_y) in pending_sells.items():
                     if code not in shares:
                         continue
-                    if code not in px or _is_limit_down(code, px[code], prev_px_map.get(code)):
+                    if code not in px or _is_limit_down(code, px[code], prev_px_map.get(code), d):
                         still_pending[code] = (reason, sig_y)
                         continue
                     _exec_sell(d, code, px[code], reason, sig_y)
@@ -598,7 +633,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
                 for code, sig_y in pending_buys:
                     if len(shares) >= p["slots"]:
                         break
-                    if code not in px or _is_limit_up(code, px[code], prev_px_map.get(code)):
+                    if code not in px or _is_limit_up(code, px[code], prev_px_map.get(code), d):
                         continue
                     if _exec_buy(d, code, px[code], sig_y, cur_total_buy):
                         bought_any = True
@@ -636,8 +671,11 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
             y, _, _, _ = _eval_div_state(vis_tl[code], d, px[code],
                                          p["max_yield"], p["spike_ratio"])
             qbad, _ = _qtr_state(q_tl[code], d)
-            if y < p["sell_yield"] or qbad:
-                if qbad:
+            st_now = _is_st_on(st_tl[code], d)
+            if st_now or y < p["sell_yield"] or qbad:
+                if st_now:
+                    reason = "戴帽ST/风险警示清仓"
+                elif qbad:
                     reason = "扣非/季报同比<={:.0f}%".format(p["qtr_sell"])
                 elif y <= 0:
                     reason = "年度分红断档停派"
@@ -658,6 +696,8 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
         ma_days = int(p["entry_ma_days"])
         for code in codes:
             if code in shares or code not in px:
+                continue
+            if _is_st_on(st_tl[code], d):
                 continue
             qbad, _ = _qtr_state(q_tl[code], d)
             if qbad:
@@ -748,6 +788,8 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None):
     for code in codes:
         if code in shares:
             continue
+        if _is_st_on(st_tl[code], end_day) or _is_st(info[code]["name"]):
+            continue
         p_now = prices.get(code, {}).get(end_day) or last_px.get(code)
         if not p_now or p_now <= 0:
             continue
@@ -829,15 +871,17 @@ def _compute_uncached(force=False, params=None):
     uni = dd.load_universe()
     if not all(data.get("fin", {}).get(s["code"]) for s in uni["stocks"]):
         return None
+    st_events = dd.load_st_events()
     out = simulate(data["prices"], data["divs"], data.get("fin", {}),
-                   uni["stocks"], params, debt=data.get("debt", {}))
+                   uni["stocks"], params, debt=data.get("debt", {}),
+                   st_events=st_events)
     if not out:
         return None
     out["source"] = uni["source"]
     out["spec_url"] = SPEC_URL
     out["strategy"] = "A 股红利低波质量增强策略（D8）"
     out["universe_note"] = uni["note"]
-    out["survivorship_audit"] = survivorship_audit(uni)
+    out["survivorship_audit"] = survivorship_audit(uni, st_events=st_events)
     out["price_end"] = data.get("price_end", "")
     out["market_scan"] = bool(data.get("market_scan"))
     out["candidate_total"] = uni.get("candidate_total", len(uni["stocks"]))

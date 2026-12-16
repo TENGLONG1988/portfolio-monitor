@@ -28,3 +28,6 @@ preview/
 .DS_Store
 *.swp
 *~
+deploy/.env
+.alert_watchdog_state.json
+backups/

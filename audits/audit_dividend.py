@@ -49,6 +49,17 @@ def indep_is_st(name):
     return ("ST" in t) or ("退" in (name or ""))
 
 
+def indep_is_st_on(st_events, code, day):
+    evs = sorted((str(e[0])[:10], bool(e[1])) for e in (st_events or {}).get(code, []))
+    st = False
+    for dt, flag in evs:
+        if dt < day:
+            st = flag
+        else:
+            break
+    return st
+
+
 def indep_primary_ind(ind):
     return (ind or "未知").split("-")[0].strip() or "未知"
 
@@ -264,6 +275,46 @@ def run_first_principle_unit_checks():
            and dd._tx_code("600519") == "sh600519"
            and dd._tx_code("000001") == "sz000001")
 
+    # 6. Point-in-Time ST 历史纳入与戴帽清仓/5%跌停锁死测试（零前视幸存者偏差）
+    st_stocks = [{"code": "600370", "name": "*ST三房", "industry": "基础化工"}]
+    st_prices = {"600370": {
+        "2024-06-03": 10.00,  # 戴帽前满足 >=4% 股息率 -> 盘后出买入信号
+        "2024-06-04": 10.00,  # T+1 买入成交（虽然最新简称叫 *ST三房，但此时尚未戴帽）
+        "2024-06-05": 10.00,  # 盘后公告实施 ST（notice=2024-06-05），当日不可见
+        "2024-06-06": 9.80,   # notice < 2024-06-06 可见 -> 盘后触发「戴帽ST/风险警示清仓」
+        "2024-06-07": 9.31,   # -5.0% ST 跌停板锁死，T+1 无法卖出
+        "2024-06-10": 9.10,   # -2.26% 打开跌停，顺利清仓卖出
+        "2024-06-11": 9.10,   # 仍处于 ST 状态，即使股息率 > 5% 也不得再买
+    }}
+    st_divs = {"600370": [
+        {"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-15",
+         "cash10": 5.0, "bonus10": 0.0} for y in range(2019, 2024)
+    ]}
+    st_fin = {"600370": [{"report": "2024-03-31", "notice": "2024-04-20", "sjltz": 5.0, "deps": 1.0}]}
+    st_evs = {"600370": [["2024-06-05", True]]}
+    res_st = dc.simulate(
+        st_prices, st_divs, st_fin, st_stocks,
+        params={
+            "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
+            "fee_rate": 0.0, "stamp_tax": 0.0, "slippage": 0.0,
+            "div_tax_ultra_short": 0.0, "div_tax_short": 0.0,
+            "entry_ma_days": 0, "rebal_qtr": False, "next_day_exec": True,
+        },
+        st_events=st_evs,
+    )
+    buys_st = [t for t in (res_st or {}).get("trades", []) if t["action"] == "买入"]
+    sells_st = [t for t in (res_st or {}).get("trades", []) if t["action"] == "卖出"]
+    ok_pit_st = (
+        bool(res_st)
+        and len(buys_st) == 1 and buys_st[0]["date"] == "2024-06-04"
+        and len(sells_st) == 1 and sells_st[0]["date"] == "2024-06-10"
+        and "ST" in sells_st[0]["reason"]
+        and len(res_st["holdings"]) == 0
+        and len(res_st["watchlist"]) == 0
+    )
+    expect("UNIT-PIT-ST-INCLUSION", ok_pit_st,
+           "buys={} sells={}".format(buys_st, sells_st))
+
 
 def _prev_raw_day(pm, day):
     """原始行情中严格早于 day 的最近交易日。"""
@@ -310,7 +361,7 @@ def sig_day_for(code, action, i, dates, prices, triggered=None):
     return dates[i - 1] if i > 0 else _prev_raw_day(pm, dates[0])
 
 
-def audit(r, data, uni, html):
+def audit(r, data, uni, html, st_events=None):
     fails = []
     codes = [s["code"] for s in uni["stocks"]]
     meta = {s["code"]: s for s in uni["stocks"]}
@@ -368,8 +419,7 @@ def audit(r, data, uni, html):
         if t["date"] not in idx or c not in meta:
             fails.append("TRADE: 日期或代码非法 {}".format(t))
             continue
-        if indep_is_st(meta[c]["name"]):
-            fails.append("ST-TRADE: ST/退市风险股 {} {} 不应参与交易".format(c, meta[c]["name"]))
+        # Point-in-Time ST：历史允许戴帽前买入，仅禁止戴帽后买入
         i = idx[t["date"]]
         p = px_all[c].get(t["date"])
         slip = float(prm.get("slippage", 0.0))
@@ -384,7 +434,8 @@ def audit(r, data, uni, html):
                                  prm["max_yield"], prm["spike_ratio"])[0]
             qq = indep_qtr_bad(data["fin"][c], dd_, prm["qtr_sell"],
                                use_deduct=use_deduct, divs_c=data["divs"].get(c))
-            return yy < prm["sell_yield"] or qq
+            ss = indep_is_st_on(st_events, c, dd_)
+            return yy < prm["sell_yield"] or qq or ss
 
         sig_d = t["date"] if not prm.get("next_day_exec", True) else sig_day_for(
             c, t["action"], i, dates, px_all,
@@ -400,7 +451,10 @@ def audit(r, data, uni, html):
         qbad = indep_qtr_bad(data["fin"][c], sig_d, prm["qtr_sell"],
                              use_deduct=use_deduct, divs_c=data["divs"].get(c))
         ind1 = indep_primary_ind(meta[c].get("industry", ""))
+        st_on_sig = indep_is_st_on(st_events, c, sig_d)
         if t["action"] == "买入":
+            if st_on_sig:
+                fails.append("ST-BUY: {} {} 信号日 {} 已处于 ST 不应买入".format(c, t["date"], sig_d))
             if y < prm["buy_yield"] - 1e-9:
                 fails.append("BUY: {} {} 股息率 {:.2f} 未达买入线".format(c, t["date"], y))
             if unsust:
@@ -423,7 +477,7 @@ def audit(r, data, uni, html):
                 fails.append("DUP: {} {} 重复买入".format(c, t["date"]))
             shares[c] = shares.get(c, 0) + t["shares"]
         else:
-            if y >= prm["sell_yield"] and not qbad:
+            if y >= prm["sell_yield"] and not qbad and not st_on_sig:
                 fails.append("SELL: {} {} 股息率 {:.2f} 未破卖出线且季报未恶化".format(
                     c, t["date"], y))
             if qbad:
@@ -472,7 +526,7 @@ def audit(r, data, uni, html):
         if indep_is_st(w.get("name", "")):
             fails.append("ST-WL: 候补池含 ST 股 {}".format(w["code"]))
         if w.get("yield", 0) < prm["buy_yield"] or w.get("yield", 0) > prm["max_yield"]:
-            fails.append("YIELD-WL: {} 候补股息率 {} 不合规范".format(w["code"], w.get("yield")))
+            fails.append("YIELD-WL: {} 候补股息率 {} 不合规范".format(w["code"], w["yield"]))
         if max_debt is not None and indep_primary_ind(w.get("industry", "")) != "金融":
             if w.get("debt_ratio") is not None and w["debt_ratio"] > max_debt:
                 fails.append("DEBT-WL: {} 候补负债率超 {}".format(w["code"], max_debt))
@@ -542,7 +596,8 @@ def main():
     r = dc.compute()
     html = dc.render_block(r)
     print("=== 正常审计 ===")
-    f = audit(r, data, uni, html)
+    st_events = dd.load_st_events()
+    f = audit(r, data, uni, html, st_events=st_events)
     for x in f:
         print("  FAIL", x)
     print("  正常审计:", "PASS" if not f else "FAIL ({} 项)".format(len(f)))

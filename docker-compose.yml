@@ -1,0 +1,69 @@
+services:
+  app:
+    build: .
+    container_name: portfolio-monitor-app
+    restart: unless-stopped
+    env_file:
+      - ./deploy/.env
+    environment:
+      - PORT=3000
+      - BIND_HOST=0.0.0.0
+      - DATA_DIR=/data
+      - MAX_WORKERS=32
+      - REQUEST_TIMEOUT=15
+    volumes:
+      - pm_data:/data
+    expose:
+      - "3000"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  ops-scheduler:
+    build: .
+    container_name: portfolio-monitor-ops
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    env_file:
+      - ./deploy/.env
+    environment:
+      - DATA_DIR=/data
+      - PM_BASE_URL=http://app:3000
+      - WATCHDOG_INTERVAL_SEC=600
+      - DAILY_OPS_HOUR=16
+      - DAILY_OPS_MINUTE=30
+      - BACKUP_KEEP_DAYS=30
+    volumes:
+      - pm_data:/data
+    command: ["python3", "scripts/scheduler.py"]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: portfolio-monitor-caddy
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    env_file:
+      - ./deploy/.env
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pm_data:
+  caddy_data:
+  caddy_config:

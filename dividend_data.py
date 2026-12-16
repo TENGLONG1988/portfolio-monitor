@@ -36,11 +36,12 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from cache_io import atomic_write_json, read_json
+from cache_io import atomic_write_json, data_path, read_json
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 UNIVERSE = os.path.join(BASE, "dividend_stock_universe.json")
-CACHE_PATH = os.path.join(BASE, ".dividend_cache.json")
+CACHE_PATH = data_path(".dividend_cache.json", BASE)
+ST_EVENTS_PATH = os.path.join(BASE, "dividend_st_events.json")
 
 EM_API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 # 价格源：新浪未复权日线收盘价（东财 push2his 限流封禁；腾讯深市代码 501）。
@@ -336,12 +337,12 @@ def _div_records(allrows, codes, as_of=None):
     return out
 
 
-RAW_DIV = os.path.join(BASE, ".dividend_div_raw.json")
-RAW_UNI = os.path.join(BASE, ".dividend_universe_raw.json")
-RAW_FIN = os.path.join(BASE, ".dividend_fin_raw.json")
-RAW_DEBT = os.path.join(BASE, ".dividend_debt_raw.json")
-RAW_IND = os.path.join(BASE, ".dividend_industry_raw.json")
-RAW_PX = os.path.join(BASE, ".dividend_price_raw.json")
+RAW_DIV = data_path(".dividend_div_raw.json", BASE)
+RAW_UNI = data_path(".dividend_universe_raw.json", BASE)
+RAW_FIN = data_path(".dividend_fin_raw.json", BASE)
+RAW_DEBT = data_path(".dividend_debt_raw.json", BASE)
+RAW_IND = data_path(".dividend_industry_raw.json", BASE)
+RAW_PX = data_path(".dividend_price_raw.json", BASE)
 
 
 def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
@@ -442,6 +443,16 @@ def _rebuild_network(t0):
 
 
 # ---------- 对外接口 ----------
+
+
+def load_st_events():
+    """加载 Point-in-Time ST 戴帽/摘帽历史时间线（{code: [[date, is_st], ...]}）。"""
+    for p in (data_path("dividend_st_events.json", BASE), ST_EVENTS_PATH):
+        d = read_json(p)
+        if isinstance(d, dict) and isinstance(d.get("events"), dict):
+            return d["events"]
+    return {}
+
 
 def load_universe():
     d = read_json(UNIVERSE)
