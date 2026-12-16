@@ -18,10 +18,10 @@ import json
 import os
 import threading
 
-from cache_io import atomic_write_json, read_json
+from cache_io import atomic_write_json, data_path, read_json
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-HISTORY_FILE = os.path.join(BASE, ".ops_history.json")
+HISTORY_FILE = data_path(".ops_history.json", base_dir=BASE)
 MAX_HISTORY = 200
 _HISTORY_LOCK = threading.Lock()
 
@@ -362,6 +362,23 @@ def _eval_roll_futures(rf, today=None):
             level = "action"
             title = "滚期指今日换月：" + "；".join(other_rolls)
 
+    stale_warns = []
+    for code in rf.get("order") or ("IC",):
+        ln = rf["lines"].get(code) or {}
+        lt = ln.get("latest") or {}
+        tail_st = int(lt.get("tail_consec_stale_days") or ln.get("tail_consec_stale_days") or 0)
+        max_st = int(lt.get("max_consec_stale_days") or ln.get("max_consec_stale_days") or 0)
+        if tail_st > 1 or max_st > 1:
+            stale_warns.append("{}({} 连续缺巴 {} 天/历史最大 {} 天)".format(
+                code, lt.get("holding") or "—", tail_st, max_st))
+    if stale_warns:
+        warn_msg = "持仓合约行情连续缺巴超过 1 天（{}），静默沿用前价可能掩盖真实保证金穿仓风险，请立即核查行情源。".format(
+            "、".join(stale_warns))
+        detail = detail + " " + warn_msg
+        if level != "action":
+            level = "warn"
+            title = "滚期指持仓合约连续缺巴告警（需核查行情与保证金）"
+
     items.append({
         "key": "ic_roll", "cat": "futures", "module": "滚 IC / 期指", "link": "/dual",
         "level": level, "date": d, "title": title, "detail": detail,
@@ -429,7 +446,12 @@ def _eval_permanent(perm, iv_series=None):
             trig_parts.append("今日触发 {}（{} 偏离 {:.2f}{}，次一交易日收盘执行）".format(
                 label, ev["leg"], float(ev["dev"]), u))
 
-    iv_blocked = bool((iv_series or {}).get("signal_blocked") or (iv_series or {}).get("iv_stale"))
+    iv_blocked = bool(
+        (iv_series or {}).get("signal_blocked")
+        or (iv_series or {}).get("iv_stale")
+        or (iv_series or {}).get("iv_degraded")
+        or ((iv_series or {}).get("latest_state") or {}).get("signal_blocked")
+    )
     iv_today = [] if iv_blocked else [
         e for e in iv_events if e.get("date") == as_of or e.get("exec_date") == as_of
     ]
@@ -463,6 +485,15 @@ def _eval_permanent(perm, iv_series=None):
             "level": "action", "date": as_of,
             "title": "永久投资组合触发调仓指令",
             "detail": "；".join(act_list) + "。" + w_hint + stale_note,
+        })
+    elif iv_blocked:
+        iv_end_txt = (iv_series or {}).get("iv_end") or "未知"
+        items.append({
+            "key": "permanent", "cat": "permanent", "module": "永久投资组合", "link": "/permanent",
+            "level": "warn", "date": as_of,
+            "title": "永久组合 IV 风控信号已过期降级（双池压力收紧已失效）",
+            "detail": "IV 快照止于 {}，已超过最大允许滞后天数，已阻断 IV 调仓并触发双池降级告警；请运行 scripts/update_iv_signals.py 刷新 VIX/GVZ/MOVE。原生相对偏离 {:.1f}%、组合偏离 {:.2f}pp。".format(
+                iv_end_txt, float(nat_dev or 0), float(c_dev or 0)),
         })
     elif (nat_dev is not None and nat_dev >= 32.0) or (c_dev is not None and c_dev >= 8.0):
         items.append({

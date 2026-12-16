@@ -17,6 +17,7 @@ import re
 import sys
 
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("PORTFOLIO_ALLOW_SAMPLE_SNAPSHOT", "1")
 sys.path.insert(0, PROJ)
 import basis_core
 import newgen_core

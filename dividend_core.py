@@ -105,6 +105,31 @@ def _is_st(name):
     return ("ST" in t) or ("退" in (name or ""))
 
 
+def survivorship_audit(uni):
+    """量化核查股息率样本池的退市股缺失与 ST 简称幸存者偏差边界。"""
+    stocks = (uni or {}).get("stocks") or []
+    candidate_total = int((uni or {}).get("candidate_total") or len(stocks))
+    excluded_no_price = int((uni or {}).get("excluded_no_price") or max(0, candidate_total - len(stocks)))
+    active_count = len(stocks)
+    st_stocks = [s for s in stocks if _is_st(s.get("name", ""))]
+    st_count = len(st_stocks)
+    excluded_pct = round(excluded_no_price / candidate_total * 100.0, 2) if candidate_total else 0.0
+    st_pct = round(st_count / active_count * 100.0, 2) if active_count else 0.0
+    return {
+        "candidate_total": candidate_total,
+        "active_stocks": active_count,
+        "excluded_no_price": excluded_no_price,
+        "excluded_ratio_pct": excluded_pct,
+        "st_or_delist_named": st_count,
+        "st_ratio_pct": st_pct,
+        "has_survivorship_bias": bool(excluded_no_price > 0 or st_count > 0),
+        "note": (
+            "候选总数 {}，其中 {} 只（{:.2f}%）因退市/缺日线被剔除，在市池中含 {} 只（{:.2f}%）ST/退市风险股按最新简称静态过滤，存在幸存者偏差。"
+            .format(candidate_total, excluded_no_price, excluded_pct, st_count, st_pct)
+        ),
+    }
+
+
 def _board_limit(code):
     """按 A 股板块返回涨跌幅上限（含 1% 除权容差）：北交所 31%、双创 21%、主板 11%。"""
     c = str(code or "")
@@ -812,6 +837,7 @@ def _compute_uncached(force=False, params=None):
     out["spec_url"] = SPEC_URL
     out["strategy"] = "A 股红利低波质量增强策略（D8）"
     out["universe_note"] = uni["note"]
+    out["survivorship_audit"] = survivorship_audit(uni)
     out["price_end"] = data.get("price_end", "")
     out["market_scan"] = bool(data.get("market_scan"))
     out["candidate_total"] = uni.get("candidate_total", len(uni["stocks"]))

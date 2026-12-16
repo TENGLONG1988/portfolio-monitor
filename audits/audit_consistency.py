@@ -11,11 +11,14 @@
 import json, re, sys
 import os
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("PORTFOLIO_ALLOW_SAMPLE_SNAPSHOT", "1")
 sys.path.insert(0, PROJ)
+from cache_io import read_json, resolve_snapshot_path
 import server, permanent_core as p
 
-SNAP = json.load(open(PROJ + "/snapshot.json", encoding="utf-8"))
-CACHE = json.load(open(PROJ + "/.perm_nav_cache.json", encoding="utf-8"))
+_SNAP_PATH, _USING_SAMPLE = resolve_snapshot_path(PROJ, allow_sample=True)
+SNAP = json.load(open(_SNAP_PATH, encoding="utf-8"))
+CACHE = read_json(p._NAV_CACHE) or {}
 
 
 def live_common_end():
@@ -44,7 +47,7 @@ def build(mgr=None):
     r, s, stale = server.compute_once()
     perm = p.compute()
     # compute() 会回写增量缓存；重读磁盘，验证缓存与实际使用数据一致
-    CACHE = json.load(open(PROJ + "/.perm_nav_cache.json", encoding="utf-8"))
+    CACHE = read_json(p._NAV_CACHE) or {}
     # 拆页后：组合列表与永久组合在两页，审计分别渲染再逐页核对（不拼接造假）。
     html = server.render_html(r, s, mgr or {}, active="/")
     html_perm = server._shell("本板块数据截至 " + perm["end"],
@@ -191,7 +194,8 @@ if __name__ == "__main__":
     # 1) 把某组合走势末点改回旧值（模拟旧 bug）
     import copy
     s2 = copy.deepcopy(s)
-    s2["combos"]["七曜"]["history"][-1]["rate"] = s2["combos"]["七曜"]["history"][-1]["rate"] + 0.5
+    target_combo = "七曜" if "七曜" in s2["combos"] else next(iter(s2["combos"]))
+    s2["combos"][target_combo]["history"][-1]["rate"] = s2["combos"][target_combo]["history"][-1]["rate"] + 0.5
     h2 = server.render_html(r, s2, {}, active="/")
     ok &= expect("TIP", h2)
     # 2) 事件列表砍掉 3 条（模拟旧 bug）——注入到永久组合页
@@ -204,11 +208,13 @@ if __name__ == "__main__":
     h4 = html.replace('<i>pp</i>', '<i>%</i>', 1)
     ok &= expect("UNIT", h4)
     # 4) 初始监控改回补齐窗口起点（模拟旧 bug）
-    h5 = html.replace('初始监控 2026-11-20', '初始监控 2026-10-27', 1)
+    first_init = SNAP["combos"][target_combo]["history"][0]["date"]
+    h5 = html.replace('初始监控 %s' % first_init, '初始监控 2020-01-01', 1)
     ok &= expect("INIT", h5)
-    # 5) 顶部基准日改成永久组合日期（模拟抹平数字）
+    # 5) 顶部基准日改成其他日期（模拟抹平数字）
+    bad_asof = perm["end"] if perm["end"] != s["updated_at"] else "2020-01-01"
     h6 = html.replace('组合数据截至 <b>%s</b>' % s["updated_at"],
-                      '组合数据截至 <b>%s</b>' % perm["end"], 1)
+                      '组合数据截至 <b>%s</b>' % bad_asof, 1)
     ok &= expect("ASOF", h6)
     print("=== 验证器自证 ===", "PASS" if ok and not F else "FAIL")
     sys.exit(0 if ok and not F else 1)

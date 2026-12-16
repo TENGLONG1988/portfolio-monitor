@@ -21,14 +21,14 @@ import bisect
 import datetime
 import os
 
-from cache_io import TTLCache, read_json
+from cache_io import TTLCache, data_path, read_json
 from metrics import RF, nav_stats
 
 import permanent_core as pc
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-IV_RAW = os.path.join(BASE, ".iv_signals_raw.json")
-NAV_CACHE = os.path.join(BASE, ".perm_nav_cache.json")
+IV_RAW = data_path(".iv_signals_raw.json", base_dir=BASE)
+NAV_CACHE = data_path(".perm_nav_cache.json", base_dir=BASE)
 
 # 扩展窗口 95 / 70 分位兜底值（历史样本不足 MIN_QUANTILE_SAMPLES 时使用）
 HIGH_Q = 0.95
@@ -321,6 +321,7 @@ def _compute_uncached():
         "bond_eff_duration": BOND_EFF_DURATION,
         "exec_mode": "next_day_close",
         "iv_end": iv_end, "iv_stale": iv_stale,
+        "signal_blocked": bool(iv_stale), "iv_degraded": bool(iv_stale),
         "exec_cost_rate": TRADE_COST_RATE,
         "signal_role": "advisory_only",
         "latest_state": {

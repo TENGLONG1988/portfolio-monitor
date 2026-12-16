@@ -19,6 +19,7 @@
    - 页面同步展示「1.0× 主线」与「2.0× 两档对照」相对真实股息率 D8 的独立现实放行门，由实盘 D8 净值直接裁决。
 """
 import datetime
+import math
 import html as _html
 import json
 import os
@@ -460,6 +461,9 @@ def simulate_dividend_enhance_2x(
     extreme_pct=EXTREME_PCT, exit_arm_pct=EXIT_ARM_PCT,
     min_hold_days=MIN_HOLD_DAYS, cooldown_days=COOLDOWN_DAYS,
     leg_runner=None,
+    integer_lots=False,
+    account_capital=2_000_000.0,
+    ic_mult=200.0,
 ):
     """「股息增强 · 对称 5 日 MA60 两档 2.0× 对照引擎」（严格 T+1 零未来函数 + 区分防守/档内双摩擦）。"""
     n = len(dates)
@@ -582,9 +586,16 @@ def simulate_dividend_enhance_2x(
     seg_meta = []
 
     for s_idx, (st, i0, i1) in enumerate(segments):
+        open_fee_scale = 1.0
         if s_idx > 0:
             prev_st = segments[s_idx - 1][0]
-            fric = def_switch_friction if (prev_st == "DIVIDEND" or st == "DIVIDEND") else stage_switch_friction
+            if prev_st == "DIVIDEND" or st == "DIVIDEND":
+                fric = def_switch_friction
+            else:
+                prev_lev = STAGE1_LEV if prev_st == "IC_1X" else lev_stage2
+                new_lev = STAGE1_LEV if st == "IC_1X" else lev_stage2
+                open_fee_scale = max(0.0, (new_lev - prev_lev) / max(new_lev, 1e-9)) if new_lev > prev_lev else 0.0
+                fric = stage_switch_friction
             cur_val *= (1.0 - fric)
         rot_nav[i0] = cur_val
         if i1 <= i0:
@@ -597,8 +608,31 @@ def simulate_dividend_enhance_2x(
             cur_val = rot_nav[i1]
             seg_meta.append({"state": st, "i0": i0, "i1": i1, "max_risk": 0.0, "draws": 0, "min_perm": 100.0, "liq": False})
         else:
-            lev = STAGE1_LEV if st == "IC_1X" else lev_stage2
-            leg_res = leg_runner(dates[i0], dates[i1], lev) if leg_runner else None
+            target_lev = STAGE1_LEV if st == "IC_1X" else lev_stage2
+            lev = target_lev
+            lots_used = None
+            if integer_lots:
+                equity_rmb = float(account_capital) * (cur_val / 100.0)
+                one_lot_notional = float(vals[i0]) * float(ic_mult)
+                lots_used = int(math.floor(equity_rmb * target_lev / max(one_lot_notional, 1e-9)))
+                if lots_used <= 0:
+                    base_d = div_norm[i0]
+                    for j in range(i0 + 1, i1 + 1):
+                        rot_nav[j] = cur_val * (div_norm[j] / base_d)
+                    cur_val = rot_nav[i1]
+                    seg_meta.append({
+                        "state": st, "i0": i0, "i1": i1, "max_risk": 0.0, "draws": 0,
+                        "min_perm": 100.0, "liq": False, "lots": 0, "eff_lev": 0.0, "target_lev": target_lev,
+                    })
+                    continue
+                lev = (lots_used * one_lot_notional) / max(equity_rmb, 1e-9)
+            if leg_runner:
+                try:
+                    leg_res = leg_runner(dates[i0], dates[i1], lev, open_fee_scale=open_fee_scale)
+                except TypeError:
+                    leg_res = leg_runner(dates[i0], dates[i1], lev)
+            else:
+                leg_res = None
             if leg_res and leg_res.get("nav") and len(leg_res["nav"]) == (i1 - i0 + 1):
                 lnav = leg_res["nav"]
                 base_l = lnav[0]
@@ -613,7 +647,7 @@ def simulate_dividend_enhance_2x(
                 total_draws += dr
                 min_perm_all = min(min_perm_all, mp)
                 any_liq = any_liq or lq
-                seg_meta.append({"state": st, "i0": i0, "i1": i1, "max_risk": mr, "draws": dr, "min_perm": mp, "liq": lq})
+                seg_meta.append({"state": st, "i0": i0, "i1": i1, "max_risk": mr, "draws": dr, "min_perm": mp, "liq": lq, **({"lots": lots_used, "eff_lev": round(lev, 4), "target_lev": target_lev} if integer_lots else {})})
             else:
                 # 离线单测代理：按现货杠杆 + 剩余底仓近似
                 for j in range(i0 + 1, i1 + 1):
@@ -706,6 +740,8 @@ def simulate_dividend_enhance_2x(
             "wins": wins,
             "total": len(cycles),
         },
+        "seg_meta": seg_meta,
+        "integer_lots": bool(integer_lots),
         "risk_meta": {
             "max_risk_deg": round(max_risk_all, 1),
             "l1_draws": total_draws,
@@ -814,7 +850,7 @@ def _compute_uncached():
     dual_map = dict(zip(common_dates, dual_res["nav"]))
 
     # 2) 每轮进攻窗口独立按目标杠杆复位模拟（去短债 3 资产 + term_slope 最佳实践）
-    def _run_ic_leg(start_d, end_d, lev=1.0):
+    def _run_ic_leg(start_d, end_d, lev=1.0, open_fee_scale=1.0):
         sub_d = [d for d in common_dates if start_d <= d <= end_d]
         if len(sub_d) < 2:
             return None
@@ -822,6 +858,7 @@ def _compute_uncached():
             "IC", fut, spot, meta, perm_navs, sub_d, near, far, qmap,
             capital_ratio=1.0 / float(lev), use_bridge=False, dynamic_target=True,
             use_iv_linkage=False, perm_weights=OFFENSE_PERM_WEIGHTS, roll_mode="term_slope",
+            open_fee_scale=open_fee_scale,
         )
 
     # 3) 纯永久组合基准（同窗口）

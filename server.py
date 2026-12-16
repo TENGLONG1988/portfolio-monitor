@@ -17,12 +17,15 @@ import gzip
 import hashlib
 import html as _html
 import json
+import logging
 import os
 import re
+import signal
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import basis_core
 import chart_core
@@ -33,10 +36,20 @@ import newgen_core
 import ops_center
 import permanent_core
 import roll_futures_core
-from cache_io import TTLCache, atomic_write_bytes, atomic_write_json, read_json
+from cache_io import TTLCache, atomic_write_bytes, atomic_write_json, circuit_breaker_status, data_path, read_json, resolve_snapshot_path
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-_SNAP_PATH = os.path.join(BASE, "snapshot.json")
+
+_LOG_LEVEL = getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO)
+_logger = logging.getLogger("portfolio_monitor")
+if not _logger.handlers:
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    _logger.addHandler(_handler)
+_logger.setLevel(_LOG_LEVEL)
+_logger.propagate = False
+
+_SNAP_PATH, _USING_SAMPLE_SNAPSHOT = resolve_snapshot_path(BASE)
 if os.path.exists(_SNAP_PATH):
     with open(_SNAP_PATH, encoding="utf-8") as _f:
         SNAP = json.load(_f)
@@ -588,7 +601,7 @@ def render_html(results, store, mgr=None, active="/", stale=None, ng=None, ops=N
 
 _PAGE_TTL = 300
 _PAGE_CACHES = {p: TTLCache(ttl=_PAGE_TTL) for p in _PAGE_NAMES}
-_PAGE_CACHE_DIR = os.path.join(BASE, ".page_cache")
+_PAGE_CACHE_DIR = data_path(".page_cache", base_dir=BASE)
 _PAGE_SLUGS = {
     "/": "index",
     "/permanent": "permanent",
@@ -785,8 +798,13 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0] or "/"
         if path == "/healthz":
             self._send(200, "application/json; charset=utf-8",
-                       json.dumps({"ok": True, "as_of": SNAP["as_of"] if SNAP else None,
-                                   "combos": len(COMBO_NAMES)}).encode("utf-8"))
+                       json.dumps({
+                           "ok": True,
+                           "as_of": SNAP["as_of"] if SNAP else None,
+                           "combos": len(COMBO_NAMES),
+                           "sample_snapshot": _USING_SAMPLE_SNAPSHOT,
+                           "circuit_breakers": circuit_breaker_status(),
+                       }).encode("utf-8"))
             return
         if path == "/ops-healthz":
             results, _, _ = compute_once() if SNAP is not None else ([], {}, [])
@@ -833,13 +851,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(503, "application/json; charset=utf-8",
                            b'{"ok":false,"reason":"roll_futures compute failed"}')
                 return
+            stale_alerts = d.get("stale_alerts") or []
             self._send(200, "application/json; charset=utf-8",
                        json.dumps({
                            "ok": True, "page": "roll-futures",
                            "start": d["start"], "end": d["end"], "points": d["points"],
+                           "stale_alert": bool(stale_alerts),
+                           "stale_alerts": stale_alerts,
                            "products": {
-                               k: {"ret": round(d["lines"][k]["ret"], 2),
-                                   "n_rolls": d["lines"][k]["n_rolls"]}
+                               k: {
+                                   "ret": round(d["lines"][k]["ret"], 2),
+                                   "n_rolls": d["lines"][k]["n_rolls"],
+                                   "stale_pos_days": int(d["lines"][k].get("stale_pos_days", 0)),
+                                   "max_consec_stale_days": int(d["lines"][k].get("max_consec_stale_days", 0)),
+                                   "tail_consec_stale_days": int(d["lines"][k].get("tail_consec_stale_days", 0)),
+                               }
                                for k in d["order"]
                            },
                        }, ensure_ascii=False).encode("utf-8"))
@@ -894,6 +920,7 @@ class Handler(BaseHTTPRequestHandler):
             etag = item[2] if len(item) > 2 else None
             self._send(200, "text/html; charset=utf-8", raw, pre_gz=gz, etag=etag)
         except Exception as e:
+            _logger.exception("page render failed path=%s error=%s", path, e)
             body = ("<!DOCTYPE html><meta charset='utf-8'><title>大龙的基金组合监控</title>"
                     "<h2>数据暂时不可用</h2><p>现算失败，未展示可能过期或错误的数据。</p>"
                     "<pre>{}</pre>").format(_esc(e))
@@ -930,7 +957,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, fmt, *args):
-        pass
+        try:
+            msg = fmt % args
+        except Exception:
+            msg = str(fmt)
+        _logger.info("http client=%s %s", self.address_string(), msg)
 
 
 def _warmup_all():
@@ -966,10 +997,40 @@ def _warmup_all():
         time.sleep(240)
 
 
-class _FastHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
+class _BoundedHTTPServer(HTTPServer):
+    """有界线程池 HTTP 服务：限制最大并发线程数并强制单连接读写超时。"""
     request_queue_size = 64
     allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers=None, socket_timeout=None):
+        self.max_workers = max(2, int(max_workers or os.environ.get("MAX_WORKERS", "32")))
+        self.socket_timeout = max(1.0, float(socket_timeout or os.environ.get("REQUEST_TIMEOUT", "15")))
+        self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="http-worker")
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        try:
+            request.settimeout(self.socket_timeout)
+        except Exception:
+            pass
+        self._pool.submit(self._process_request_worker, request, client_address)
+
+    def _process_request_worker(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            self._pool.shutdown(wait=False)
+
+
+_FastHTTPServer = _BoundedHTTPServer
 
 
 def main():
@@ -980,12 +1041,30 @@ def main():
         try:
             _PAGE_CACHES["/"].seed(_render_page_bytes("/", fast_boot=True), ts=0.0)
         except Exception as exc:
-            print("seed / fast_boot failed: {}".format(exc), flush=True)
-    srv = _FastHTTPServer(("0.0.0.0", port), Handler)
+            _logger.warning("seed / fast_boot failed: %s", exc)
+    srv = _BoundedHTTPServer(("0.0.0.0", port), Handler)
+
+    def _handle_shutdown(signum, _frame):
+        _logger.info("received signal=%s initiating graceful shutdown", signum)
+        threading.Thread(target=srv.shutdown, name="graceful-shutdown", daemon=True).start()
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _handle_shutdown)
+        except Exception:
+            pass
+
     threading.Thread(target=_warmup_all, name="warmup-pages", daemon=True).start()
-    print("serving on 0.0.0.0:{} as_of={} combos={} disk_pages={}".format(
-        port, SNAP["as_of"] if SNAP else "none", len(COMBO_NAMES), loaded), flush=True)
-    srv.serve_forever()
+    _logger.info(
+        "serving host=0.0.0.0 port=%s as_of=%s combos=%s disk_pages=%s max_workers=%s timeout=%ss sample_snapshot=%s",
+        port, SNAP["as_of"] if SNAP else "none", len(COMBO_NAMES), loaded,
+        srv.max_workers, srv.socket_timeout, _USING_SAMPLE_SNAPSHOT,
+    )
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+        _logger.info("server stopped cleanly")
 
 
 if __name__ == "__main__":

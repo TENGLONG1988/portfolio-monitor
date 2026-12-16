@@ -11,12 +11,12 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 import permanent_core as pc
-from cache_io import TTLCache, atomic_write_json, read_json
+from cache_io import TTLCache, atomic_write_json, data_path, read_json, resolve_snapshot_path
 from metrics import RF, nav_stats
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SNAPSHOT = os.path.join(BASE, "snapshot.json")
-NAV_CACHE = os.path.join(BASE, ".newgen_nav_cache.json")
+NAV_CACHE = data_path(".newgen_nav_cache.json", base_dir=BASE)
 COMBO = "新生代"
 REBAL_COST_RATE = 0.003  # 单边 0.3%（模拟场外基金申购/赎回摩擦）
 
@@ -32,7 +32,8 @@ _TTL = 1800
 
 
 def _legs_from_snapshot():
-    d = read_json(SNAPSHOT)
+    snap_path, _ = resolve_snapshot_path(BASE)
+    d = read_json(snap_path)
     if not isinstance(d, dict):
         return None
     try:
