@@ -13,8 +13,10 @@
 - 零运行态写盘：首页渲染纯内存完成（不再写 .mem_report.html）；HTML 时间一律来自数据基准日。
 - 严格 HTTP 语义：仅 200 HTML 带 60s 缓存，503 错误页与 JSON 探针一律 Cache-Control: no-store。
 """
+import base64
 import gzip
 import hashlib
+import hmac
 import html as _html
 import json
 import logging
@@ -791,11 +793,39 @@ def get_page_cached(path, force=False, include_slow=True):
     return cache.get_swr(lambda: _render_page_bytes(path, fast_boot=False, include_slow=bg_slow))
 
 
+
+def _check_auth(headers, path):
+    """可选生产鉴权：支持 PM_AUTH_TOKEN (Bearer) 与 PM_BASIC_AUTH (user:pass)；/healthz 豁免供存活探针使用。"""
+    if path == "/healthz":
+        return True, None
+    token = os.environ.get("PM_AUTH_TOKEN", "").strip()
+    basic = os.environ.get("PM_BASIC_AUTH", "").strip()
+    if not token and not basic:
+        return True, None
+    auth = (headers.get("Authorization") or "").strip() if headers else ""
+    if token and auth.startswith("Bearer "):
+        if hmac.compare_digest(auth[7:].strip(), token):
+            return True, None
+    if basic and auth.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(auth[6:].strip()).decode("utf-8")
+            if hmac.compare_digest(decoded, basic):
+                return True, None
+        except Exception:
+            pass
+    return False, ('Basic realm="portfolio-monitor"' if basic else 'Bearer realm="portfolio-monitor"')
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
         path = self.path.split("?", 1)[0] or "/"
+        authed, challenge = _check_auth(self.headers, path)
+        if not authed:
+            self._send(401, "text/plain; charset=utf-8", b"unauthorized",
+                       extra_headers={"WWW-Authenticate": challenge} if challenge else None)
+            return
         if path == "/healthz":
             self._send(200, "application/json; charset=utf-8",
                        json.dumps({
@@ -926,7 +956,7 @@ class Handler(BaseHTTPRequestHandler):
                     "<pre>{}</pre>").format(_esc(e))
             self._send(503, "text/html; charset=utf-8", body.encode("utf-8"))
 
-    def _send(self, code, ctype, body, pre_gz=None, etag=None):
+    def _send(self, code, ctype, body, pre_gz=None, etag=None, extra_headers=None):
         is_html_ok = (code == 200 and ctype.startswith("text/html"))
         cc = "public, max-age=60" if is_html_ok else "no-store"
         if is_html_ok and etag:
@@ -953,6 +983,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         # 仅 200 HTML 允许浏览器短缓存；503 错误页、404 与 JSON 探针一律 no-store
         self.send_header("Cache-Control", cc)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for hk, hv in (extra_headers or {}).items():
+            self.send_header(hk, hv)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1034,6 +1069,7 @@ _FastHTTPServer = _BoundedHTTPServer
 
 
 def main():
+    host = os.environ.get("BIND_HOST", "0.0.0.0").strip() or "0.0.0.0"
     port = int(os.environ.get("PORT", "3000"))
     loaded = _preload_disk_pages()
     # 监听前即用 snapshot.json 纯内存预填首页 `/`，确保无磁盘缓存的首次冷访问也 < 5ms
@@ -1042,7 +1078,7 @@ def main():
             _PAGE_CACHES["/"].seed(_render_page_bytes("/", fast_boot=True), ts=0.0)
         except Exception as exc:
             _logger.warning("seed / fast_boot failed: %s", exc)
-    srv = _BoundedHTTPServer(("0.0.0.0", port), Handler)
+    srv = _BoundedHTTPServer((host, port), Handler)
 
     def _handle_shutdown(signum, _frame):
         _logger.info("received signal=%s initiating graceful shutdown", signum)
@@ -1056,8 +1092,8 @@ def main():
 
     threading.Thread(target=_warmup_all, name="warmup-pages", daemon=True).start()
     _logger.info(
-        "serving host=0.0.0.0 port=%s as_of=%s combos=%s disk_pages=%s max_workers=%s timeout=%ss sample_snapshot=%s",
-        port, SNAP["as_of"] if SNAP else "none", len(COMBO_NAMES), loaded,
+        "serving host=%s port=%s as_of=%s combos=%s disk_pages=%s max_workers=%s timeout=%ss sample_snapshot=%s",
+        host, port, SNAP["as_of"] if SNAP else "none", len(COMBO_NAMES), loaded,
         srv.max_workers, srv.socket_timeout, _USING_SAMPLE_SNAPSHOT,
     )
     try:
