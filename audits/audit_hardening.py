@@ -119,8 +119,12 @@ def main():
     assert abs(fq["2026-01-03"] - 2.04) < 1e-6 and abs(fq["2026-01-04"] - 2.04 * (2.04 / 2.02)) < 1e-4
 
     sa = dc.survivorship_audit(dd.load_universe())
-    assert sa["candidate_total"] > 0 and sa["has_survivorship_bias"] is True
-    print("  [PASS] P1 INTEGER_LOTS_INCREMENTAL_FEE_FQJZ_SURVIVORSHIP")
+    # PR#12：零幸存者偏差。已纳入历史退市股与北交所 920xxx，且无因缺日线被剔除的标的。
+    # 证伪：移除 delisted/bse 或制造缺价都会令 has_survivorship_bias 翻 True，断言必红。
+    assert sa["candidate_total"] > 0 and sa["has_survivorship_bias"] is False
+    assert sa["delisted_included"] > 0 and sa["bse_included"] > 0
+    assert sa["excluded_no_price"] == 0
+    print("  [PASS] P1 INTEGER_LOTS_INCREMENTAL_FEE_FQJZ_SURVIVORSHIP-ZERO-BIAS")
 
     # 5) P2: 熔断器 + DATA_DIR + 有界 HTTP 服务
     cb = cache_io._HostCircuitBreaker(fail_threshold=5, cooldown_sec=60.0)
