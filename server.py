@@ -920,6 +920,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(503, "application/json; charset=utf-8",
                            b'{"ok":false,"reason":"dividend compute failed"}')
                 return
+            uni = dv.dd.load_universe()
+            sa = dv.survivorship_audit(uni)
+            _cache_p = dv.dd.CACHE_PATH
+            try:
+                _cache_mtime = time.strftime(
+                    "%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(_cache_p)))
+            except OSError:
+                _cache_mtime = None
             self._send(200, "application/json; charset=utf-8",
                        json.dumps({
                            "ok": True, "page": "dividend",
@@ -930,6 +938,13 @@ class Handler(BaseHTTPRequestHandler):
                            "mdd": round(d["stats"].get("mdd", 0), 2),
                            "trades": d["trade_count"],
                            "holdings": len(d["holdings"]),
+                           "universe_stocks": len(uni["stocks"]),
+                           "universe_note": d.get("universe_note"),
+                           "bse_included": sa.get("bse_included"),
+                           "delisted_included": sa.get("delisted_included"),
+                           "excluded_no_price": sa.get("excluded_no_price"),
+                           "data_dir_set": bool(os.environ.get("DATA_DIR", "").strip()),
+                           "cache_updated": _cache_mtime,
                        }, ensure_ascii=False).encode("utf-8"))
             return
         if path in ("/index.html", "/home"):
