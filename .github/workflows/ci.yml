@@ -23,7 +23,19 @@ jobs:
           python-version: "3.11"
 
       - name: Refresh IV signals (VIX / GVZ / MOVE)
-        run: python3 scripts/update_iv_signals.py || true
+        # 外部源失败必须报红（fail-closed）：旧 || true 会静默吞错，
+        # 曾掩盖数据源长期不可达（Yahoo 不可达却无人发现，IV 停在 12-07）。
+        # 3 次有界尝试（首次 + 2 次重试），任一序列失败即非零退出，绝不用 || true。
+        run: |
+          for attempt in 1 2 3; do
+            echo "IV signals refresh attempt ${attempt}/3"
+            if python3 scripts/update_iv_signals.py; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 10; fi
+          done
+          echo "FATAL: IV signals refresh failed after 3 attempts" >&2
+          exit 1
 
       - name: Rebuild roll futures cache (network, 2 bounded retries)
         # 干净 checkout 无 .roll_futures_cache.json（派生缓存不入库）。
