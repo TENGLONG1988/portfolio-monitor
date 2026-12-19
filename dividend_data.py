@@ -100,6 +100,9 @@ def _em_paged(report_name, columns, filt, workers=8):
             "&filter=" + filt + "&pageNumber={p}&pageSize=500")
     first = _em_json(base.format(p=1))
     res = first.get("result")
+    if res is None and first.get("success") is False and "为空" in str(first.get("message") or ""):
+        # 东财正常业务语义：该报告期无披露数据（如未发布/无披露的报告期，如 2001-03-31）
+        return []
     if not isinstance(res, dict) or not isinstance(res.get("data"), list):
         raise RuntimeError("东财接口无数据 " + report_name + " " + filt)
     pages = res.get("pages", 1) or 1
