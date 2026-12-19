@@ -59,12 +59,12 @@ EM_KLINE_HOSTS = (
 )
 START = "20170101"
 MIN_DIV_YEARS = 5       # 候选池门槛：历史累计现金分红年数 >= 5
-CACHE_MAX_AGE_DAYS = 7  # 磁盘缓存最大有效自然日；超过则判定陈旧并触发刷新/fail-closed
+CACHE_MAX_AGE_DAYS = 1  # 磁盘缓存最大有效自然日（按 price_end 校验）；超过则判定陈旧并触发刷新/fail-closed
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
       "Referer": "https://data.eastmoney.com/"}
 
 _TTL = 1800
-_MEM = {"data": None, "ts": 0.0}
+_MEM = {"data": None, "ts": 0.0, "sig": None}
 _LOCK = threading.Lock()
 
 
@@ -490,7 +490,7 @@ def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
             "updated": datetime.date.today().isoformat(),
             "market_scan": True}
     atomic_write_json(CACHE_PATH, data)
-    _MEM["data"], _MEM["ts"] = data, time.time()
+    _MEM["data"], _MEM["ts"], _MEM["sig"] = data, time.time(), _disk_sig()
     print("[dividend] 组装完成: universe {} 只 cache {:.0f}MB ({:.0f}s)".format(
         len(stocks), os.path.getsize(CACHE_PATH) / 1024 / 1024, time.time() - t0), flush=True)
     return data
@@ -573,15 +573,27 @@ def load_universe():
     return d
 
 
+def _disk_sig(path=None):
+    """返回磁盘缓存文件的轻量指纹 (mtime_ns, size, ino)，用于 O(1) 检测外部进程刷新。"""
+    target = path or CACHE_PATH
+    try:
+        st = os.stat(target)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
 def _is_fresh(disk, max_age_days=CACHE_MAX_AGE_DAYS):
-    """检查磁盘缓存是否在有效自然日窗口内（避免静默永久复用过期缓存）。"""
+    """检查磁盘缓存是否在有效自然日窗口内（严格按真实行情截止日 price_end 校验，防止复用旧 raw 续命）。"""
     if max_age_days is None:
         return True
-    upd = disk.get("updated") or disk.get("price_end") or ""
-    if not isinstance(upd, str) or len(upd) < 10:
+    if not isinstance(disk, dict):
+        return False
+    pe = disk.get("price_end") or ""
+    if not isinstance(pe, str) or len(pe) < 10:
         return False
     try:
-        dt = datetime.date.fromisoformat(upd[:10])
+        dt = datetime.date.fromisoformat(pe[:10])
     except ValueError:
         return False
     return (datetime.date.today() - dt).days <= max_age_days
@@ -601,14 +613,16 @@ def load_data(force=False, allow_network=True, max_age_days=CACHE_MAX_AGE_DAYS):
     """
     with _LOCK:
         now = time.time()
-        if not force and _MEM["data"] and now - _MEM["ts"] < _TTL:
-            if _is_fresh(_MEM["data"], max_age_days):
-                return _MEM["data"]
+        cur_sig = _disk_sig(CACHE_PATH)
+        if (not force and _MEM["data"] and now - _MEM["ts"] < _TTL
+                and _MEM.get("sig") == cur_sig
+                and _is_fresh(_MEM["data"], max_age_days)):
+            return _MEM["data"]
         uni = load_universe()
         codes = [s["code"] for s in uni["stocks"]]
         disk = read_json(CACHE_PATH)
         if not force and _valid(disk, codes) and _is_fresh(disk, max_age_days):
-            _MEM["data"], _MEM["ts"] = disk, now
+            _MEM["data"], _MEM["ts"], _MEM["sig"] = disk, now, cur_sig
             return disk
         if not allow_network:
             return {"stale": True,

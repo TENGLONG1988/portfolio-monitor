@@ -11,11 +11,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
+import datetime
 import alert_watchdog
 import backup_data
+import dividend_core as dc
 import dividend_data as dd
 import fetch_delisted_baostock
 import reconcile_positions
+import scheduler
 import server
 
 FAILS = []
@@ -159,6 +162,100 @@ def test_delisted_parsers():
     check("PROD-DELISTED-PARSERS", ok)
 
 
+
+
+def test_dividend_daily_update():
+    today = datetime.date.today()
+    yest = (today - datetime.timedelta(days=1)).isoformat()
+    stale = (today - datetime.timedelta(days=3)).isoformat()
+    # 1. CACHE_MAX_AGE_DAYS == 1 & _is_fresh 按 price_end 校验（忽视 updated）
+    ok_age = (dd.CACHE_MAX_AGE_DAYS == 1)
+    ok_fresh = (
+        dd._is_fresh({"price_end": today.isoformat(), "updated": stale})
+        and dd._is_fresh({"price_end": yest, "updated": stale})
+        and (not dd._is_fresh({"price_end": stale, "updated": today.isoformat()}))
+        and (not dd._is_fresh({"updated": today.isoformat()}))
+        and (not dd._is_fresh(None))
+    )
+    check("PROD-DIV-FRESHNESS", ok_age and ok_fresh,
+          f"age={dd.CACHE_MAX_AGE_DAYS} fresh={ok_fresh}")
+
+    # 2. scheduler 每日盘后包含股息率全量重建（含超时与失败告警）
+    calls_ok = []
+
+    def _fake_ok(cmd, timeout=300):
+        calls_ok.append((list(cmd), timeout))
+        return 0
+
+    res_ok = scheduler._run_daily_ops(run_fn=_fake_ok, div_timeout=900)
+    div_cmds_ok = [c for c in calls_ok if any("rebuild_all(use_raw=False)" in str(x) for x in c[0])]
+
+    calls_fail = []
+
+    def _fake_fail(cmd, timeout=300):
+        calls_fail.append((list(cmd), timeout))
+        if any("rebuild_all(use_raw=False)" in str(x) for x in cmd):
+            return 124
+        return 0
+
+    res_fail = scheduler._run_daily_ops(run_fn=_fake_fail, div_timeout=900)
+    alert_called = any(
+        any("alert_watchdog.py" in str(x) for x in c[0]) for c in calls_fail
+    )
+    check(
+        "PROD-DIV-SCHEDULER",
+        res_ok.get("dividend") == 0
+        and len(div_cmds_ok) == 1
+        and div_cmds_ok[0][1] == 900
+        and res_fail.get("dividend") == 124
+        and alert_called,
+        f"div_cmds={len(div_cmds_ok)} alert={alert_called}",
+    )
+
+    # 3. dividend_core._CACHE 在磁盘缓存指纹或 price_end 变化时自动失效
+    old_path = dd.CACHE_PATH
+    old_meta = dict(dc._CACHE_META)
+    old_mem = dict(dd._MEM)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            fake_cache = os.path.join(td, ".dividend_cache.json")
+            with open(fake_cache, "w", encoding="utf-8") as f:
+                json.dump({"price_end": yest}, f)
+            dd.CACHE_PATH = fake_cache
+            dc._CACHE.clear()
+            dc._CACHE.get_or_compute(lambda: {"price_end": yest})
+            dc._CACHE_META["sig"] = dd._disk_sig(fake_cache)
+            dc._CACHE_META["price_end"] = yest
+            inv_same = dc._maybe_invalidate_cache()
+
+            # 原子替换为新文件（模拟 scheduler 盘后刷新）
+            tmp_cache = fake_cache + ".tmp"
+            with open(tmp_cache, "w", encoding="utf-8") as f:
+                json.dump({"price_end": today.isoformat(), "extra": "fresh"}, f)
+            os.replace(tmp_cache, fake_cache)
+            inv_disk = dc._maybe_invalidate_cache()
+
+            # 模拟同指纹下 dd._MEM price_end 推进
+            dc._CACHE.get_or_compute(lambda: {"price_end": yest})
+            dc._CACHE_META["sig"] = dd._disk_sig(fake_cache)
+            dc._CACHE_META["price_end"] = yest
+            dd._MEM["data"] = {"price_end": today.isoformat()}
+            inv_pe = dc._maybe_invalidate_cache()
+
+            check(
+                "PROD-DIV-CACHE-INVAL",
+                (not inv_same) and inv_disk and inv_pe and dc._CACHE.peek() is None,
+                f"same={inv_same} disk={inv_disk} pe={inv_pe}",
+            )
+    finally:
+        dd.CACHE_PATH = old_path
+        dc._CACHE.clear()
+        dc._CACHE_META.clear()
+        dc._CACHE_META.update(old_meta)
+        dd._MEM.clear()
+        dd._MEM.update(old_mem)
+
+
 def main():
     print("=== 生产工程化回归审计 ===")
     test_server_auth()
@@ -168,6 +265,7 @@ def main():
     test_pit_st_data()
     test_deploy_files()
     test_delisted_parsers()
+    test_dividend_daily_update()
     print("=== 结论 ===", "PASS" if not FAILS else "FAIL " + str(FAILS))
     return 0 if not FAILS else 1
 
