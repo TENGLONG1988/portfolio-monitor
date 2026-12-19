@@ -879,6 +879,34 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
 
 
 _CACHE = TTLCache(ttl=1800)
+_CACHE_META = {"sig": None, "price_end": ""}
+
+
+def _disk_cache_sig():
+    """读取磁盘 .dividend_cache.json 的轻量指纹，用于检测调度刷新并自动失效内存缓存。"""
+    return dd._disk_sig(dd.CACHE_PATH)
+
+
+def _maybe_invalidate_cache():
+    """若磁盘缓存文件指纹或已加载数据 price_end 变化，清空进程内 _CACHE。"""
+    cached = _CACHE.peek()
+    if cached is None:
+        return False
+    sig = _disk_cache_sig()
+    if sig is not None and _CACHE_META.get("sig") is not None and sig != _CACHE_META.get("sig"):
+        _CACHE.clear()
+        return True
+    if sig is not None and _CACHE_META.get("sig") is None:
+        _CACHE.clear()
+        return True
+    mem_data = dd._MEM.get("data")
+    if isinstance(mem_data, dict):
+        mem_pe = mem_data.get("price_end") or ""
+        cached_pe = _CACHE_META.get("price_end") or ""
+        if mem_pe and cached_pe and mem_pe != cached_pe:
+            _CACHE.clear()
+            return True
+    return False
 
 
 def _compute_uncached(force=False, params=None):
@@ -907,10 +935,19 @@ def _compute_uncached(force=False, params=None):
 
 
 def compute(force=False, params=None):
-    """统一入口：无自定义参数时命中进程内 Singleflight TTL 缓存。"""
+    """统一入口：无自定义参数时命中进程内 Singleflight TTL 缓存；磁盘缓存更新时自动失效。"""
     if params is not None:
         return _compute_uncached(force=force, params=params)
-    return _CACHE.get_or_compute(lambda: _compute_uncached(force=force), force=force)
+    _maybe_invalidate_cache()
+
+    def _build():
+        out = _compute_uncached(force=force)
+        if isinstance(out, dict):
+            _CACHE_META["sig"] = _disk_cache_sig()
+            _CACHE_META["price_end"] = out.get("price_end") or ""
+        return out
+
+    return _CACHE.get_or_compute(_build, force=force)
 
 
 DV_CSS = """
