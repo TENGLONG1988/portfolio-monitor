@@ -30,11 +30,11 @@ if _BASE not in sys.path:
     sys.path.insert(0, _BASE)
 
 import futures_engine as fe
-from cache_io import TTLCache, atomic_write_json, read_json
+from cache_io import TTLCache, atomic_write_json, data_path, read_json
 
 BARS_CACHE_FILE = os.path.join(_BASE, ".ic_bars_cache.json")
 LEGACY_IC_CACHE = os.path.join(_BASE, ".ic_nav_cache.json")
-ROLL_CACHE_FILE = os.path.join(_BASE, ".roll_futures_cache.json")
+ROLL_CACHE_FILE = data_path(".roll_futures_cache.json", base_dir=_BASE)
 
 DIVIDEND_YIELD = 0.018  # 中证500 年化股息率假设（保留供后端兼容与审计校验）
 RISK_FREE = 0.02        # 无风险利率假设

@@ -1,29 +1,3 @@
-name: CI Audits
-
-on:
-  push:
-    branches: ["main"]
-  pull_request:
-    branches: ["main"]
-
-jobs:
-  audit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      PORTFOLIO_ALLOW_SAMPLE_SNAPSHOT: "1"
-      DATA_DIR: /tmp/portfolio_ci_data
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Refresh IV signals (VIX / GVZ / MOVE)
-        run: python3 scripts/update_iv_signals.py || true
-
-      - name: Run full audit suite (13/13 gates + P0/P1/P2 hardening)
-        run: python3 audits/run_all.py && python3 audits/audit_hardening.py
+# CI workflow 的单一事实源已迁移至 .github/workflows/ci.yml（2026-12-18）。
+# 本文件仅作历史路径占位，勿在此维护第二份定义，避免双写漂移。
+# 变更 CI 只需改 .github/workflows/ci.yml；此文件不再承载可执行配置。

@@ -27,7 +27,7 @@ import futures_engine as fe
 import roll_futures_core as rfc
 import server
 
-CACHE_PATH = os.path.join(PROJ, ".roll_futures_cache.json")
+CACHE_PATH = rfc.CACHE_FILE  # 与运行时写入同源：随 DATA_DIR 解析，消除 CI/本地路径漂移
 FEE = rfc.FEE_RATE
 ORDER = list(rfc.ORDER)
 TOP_ORDER = list(rfc.TOP_ORDER)

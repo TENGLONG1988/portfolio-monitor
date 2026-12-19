@@ -25,5 +25,20 @@ jobs:
       - name: Refresh IV signals (VIX / GVZ / MOVE)
         run: python3 scripts/update_iv_signals.py || true
 
-      - name: Run full audit suite (13/13 gates + P0/P1/P2 hardening)
+      - name: Rebuild roll futures cache (network, 2 bounded retries)
+        # 干净 checkout 无 .roll_futures_cache.json（派生缓存不入库）。
+        # 联网重建到 DATA_DIR，与 audit_dual/basis_core 读写同源；
+        # 保留 deep 独立复算与故障注入，绝不跳过。失败立即报红，不用 || true。
+        run: |
+          for attempt in 1 2 3; do
+            echo "roll cache rebuild attempt ${attempt}/3"
+            if python3 -c "import os,json,roll_futures_core as r; d=r.compute(force=True); assert d,'compute failed'; c=json.load(open(r.CACHE_FILE)); assert all(k in c for k in r.ORDER),'incomplete cache'; assert os.path.getsize(r.CACHE_FILE)>1000,'cache file too small'; print('rebuilt',os.path.getsize(r.CACHE_FILE),'bytes')"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 10; fi
+          done
+          echo "FATAL: roll cache rebuild failed after 3 attempts" >&2
+          exit 1
+
+      - name: Run full audit suite (run_all.py + audit_hardening.py)
         run: python3 audits/run_all.py && python3 audits/audit_hardening.py
