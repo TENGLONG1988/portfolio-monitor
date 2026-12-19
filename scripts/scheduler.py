@@ -24,11 +24,19 @@ def _handle_stop(signum, _frame):
     print(f"[scheduler] received signal={signum}, stopping cleanly", flush=True)
 
 
-def _run(cmd):
-    print(f"[scheduler] exec: {' '.join(cmd)}", flush=True)
-    p = subprocess.run(cmd, cwd=ROOT)
-    print(f"[scheduler] rc={p.returncode} cmd={cmd[1] if len(cmd) > 1 else cmd[0]}", flush=True)
-    return p.returncode
+def _run(cmd, timeout=300):
+    name = cmd[1] if len(cmd) > 1 else cmd[0]
+    print(f"[scheduler] exec: {' '.join(cmd)} (timeout={timeout}s)", flush=True)
+    try:
+        p = subprocess.run(cmd, cwd=ROOT, timeout=timeout)
+        print(f"[scheduler] rc={p.returncode} cmd={name}", flush=True)
+        return p.returncode
+    except subprocess.TimeoutExpired:
+        print(f"[scheduler] timeout after {timeout}s cmd={name}", flush=True)
+        return 124
+    except Exception as exc:
+        print(f"[scheduler] error={type(exc).__name__}: {exc} cmd={name}", flush=True)
+        return 1
 
 
 def main():
@@ -54,17 +62,17 @@ def main():
         week_id = now.strftime("%Y-W%W")
 
         # 1. 定时健康巡检 + 告警
-        _run([sys.executable, "scripts/alert_watchdog.py"])
+        _run([sys.executable, "scripts/alert_watchdog.py"], timeout=120)
 
         # 2. 每日盘后：更新 IV 信号 + 原子备份
         if (now.hour, now.minute) >= (daily_hour, daily_min) and last_daily_date != today:
-            _run([sys.executable, "scripts/update_iv_signals.py"])
+            _run([sys.executable, "scripts/update_iv_signals.py"], timeout=600)
             _run([sys.executable, "scripts/backup_data.py"])
             last_daily_date = today
 
         # 3. 每周六刷新 ST 历史时间线
         if now.weekday() == 5 and last_st_week != week_id:
-            _run([sys.executable, "scripts/update_st_events.py"])
+            _run([sys.executable, "scripts/update_st_events.py"], timeout=600)
             last_st_week = week_id
 
         for _ in range(interval):

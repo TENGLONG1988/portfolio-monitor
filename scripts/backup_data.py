@@ -28,6 +28,8 @@ BACKUP_TARGETS = (
     "snapshot.json",
     ".iv_signals_raw.json",
     "dividend_st_events.json",
+    ".ops_history.json",
+    ".dividend_cache.json",
     ".roll_futures_cache.json",
     ".perm_nav_cache.json",
     ".newgen_nav_cache.json",
