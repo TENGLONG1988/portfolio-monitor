@@ -793,6 +793,12 @@ def get_page_cached(path, force=False, include_slow=True):
     return cache.get_swr(lambda: _render_page_bytes(path, fast_boot=False, include_slow=bg_slow))
 
 
+_STOP_EVENT = threading.Event()
+
+
+def _auth_enabled():
+    return bool(os.environ.get("PM_AUTH_TOKEN", "").strip() or os.environ.get("PM_BASIC_AUTH", "").strip())
+
 
 def _check_auth(headers, path):
     """可选生产鉴权：支持 PM_AUTH_TOKEN (Bearer) 与 PM_BASIC_AUTH (user:pass)；/healthz 豁免供存活探针使用。"""
@@ -973,7 +979,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, ctype, body, pre_gz=None, etag=None, extra_headers=None):
         is_html_ok = (code == 200 and ctype.startswith("text/html"))
-        cc = "public, max-age=60" if is_html_ok else "no-store"
+        cc = ("private, max-age=60" if _auth_enabled() else "public, max-age=60") if is_html_ok else "no-store"
         if is_html_ok and etag:
             inm = self.headers.get("If-None-Match", "").strip()
             if inm == etag:
@@ -1016,10 +1022,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def _warmup_all():
     """后台错峰无阻塞预热与定时保鲜：低并发防 GIL 与接口限流争抢，首页实盘优先。"""
-    time.sleep(1.5)
+    if _STOP_EVENT.wait(1.5):
+        return
     sub_pages = ("/usd-bond", "/basis", "/dual", "/permanent")
 
     def warm_one(p, include_slow=True):
+        if _STOP_EVENT.is_set():
+            return False
         try:
             get_page_cached(p, force=True, include_slow=include_slow)
             return True
@@ -1028,23 +1037,32 @@ def _warmup_all():
             return False
 
     first_round = True
-    while True:
+    while not _STOP_EVENT.is_set():
         # 1. 独占通道先刷新首页 `/` 实盘净值（不与 /permanent、/dividend 抢 GIL 和东财限流）
         warm_one("/", include_slow=False)
+        if _STOP_EVENT.is_set():
+            break
         # 2. 低并发（max_workers=2）错峰预热 4 个快页，避免 5 线程并发抢 GIL
-        with ThreadPoolExecutor(max_workers=2) as ex:
+        ex = ThreadPoolExecutor(max_workers=2)
+        try:
             list(ex.map(lambda p: warm_one(p, include_slow=True), sub_pages))
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+        if _STOP_EVENT.is_set():
+            break
         # 3. 4 个快页入缓存后预热不依赖股息率的 /perm-regime，并快速回刷一次首页操作指令
         warm_one("/perm-regime", include_slow=True)
         warm_one("/", include_slow=False)
+        if _STOP_EVENT.is_set():
+            break
         # 4. 最后单线程隔离预热最耗 CPU 的 /dividend，完成后再合入首页
-        if warm_one("/dividend", include_slow=True):
+        if warm_one("/dividend", include_slow=True) and not _STOP_EVENT.is_set():
             warm_one("/regime", include_slow=True)
             warm_one("/", include_slow=True)
         print("warmup pages done (round={})".format("init" if first_round else "refresh"),
               flush=True)
         first_round = False
-        time.sleep(240)
+        _STOP_EVENT.wait(240)
 
 
 class _BoundedHTTPServer(HTTPServer):
@@ -1097,6 +1115,7 @@ def main():
 
     def _handle_shutdown(signum, _frame):
         _logger.info("received signal=%s initiating graceful shutdown", signum)
+        _STOP_EVENT.set()
         threading.Thread(target=srv.shutdown, name="graceful-shutdown", daemon=True).start()
 
     for _sig in (signal.SIGTERM, signal.SIGINT):
@@ -1116,6 +1135,10 @@ def main():
     finally:
         srv.server_close()
         _logger.info("server stopped cleanly")
+        if _STOP_EVENT.is_set():
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
 
 
 if __name__ == "__main__":

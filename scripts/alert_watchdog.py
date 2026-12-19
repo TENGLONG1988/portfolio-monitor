@@ -80,7 +80,7 @@ def evaluate_probes(healthz, dq_healthz, ops_healthz):
             lvl = str(item.get("level") or "").lower()
             title = str(item.get("title") or "")
             mod = str(item.get("module") or "")
-            if lvl in ("warn", "action", "error", "critical") or "IV" in title or "过期" in title or "缺巴" in title:
+            if lvl in ("warn", "action", "error", "critical") or "过期" in title or "缺巴" in title or "降级" in title:
                 sev = "P0" if ("过期" in title or "缺巴" in title or "降级" in title) else "P1"
                 issues.append({"severity": sev, "code": f"OPS_{mod.upper()}", "message": f"[{mod}] {title}"})
 
@@ -122,7 +122,8 @@ def run_check(base_url, webhook_url="", webhook_type="feishu", cooldown_sec=3600
             probes[key] = None
 
     issues = evaluate_probes(probes["healthz"], probes["dq"], probes["ops"])
-    fp = hashlib.sha256(json.dumps(issues, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16] if issues else ""
+    fp_keys = sorted((x.get("severity", ""), x.get("code", "")) for x in issues)
+    fp = hashlib.sha256(json.dumps(fp_keys, ensure_ascii=False).encode("utf-8")).hexdigest()[:16] if issues else ""
     now = time.time()
     prev = read_json(state_path) or {}
     ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -133,21 +134,29 @@ def run_check(base_url, webhook_url="", webhook_type="feishu", cooldown_sec=3600
         in_cooldown = same_fp and ((now - float(prev.get("last_sent_ts") or 0)) < cooldown_sec)
         title = f"[Portfolio-Monitor 告警] 发现 {len(issues)} 项异常 ({ts_str})"
         lines = [f"- [{x['severity']}] {x['code']}: {x['message']}" for x in issues]
+        webhook_error = ""
         if webhook_url and not dry_run and not in_cooldown:
-            send_webhook(webhook_url, webhook_type, title, lines)
-            sent = True
-            atomic_write_json(state_path, {"fingerprint": fp, "last_sent_ts": now, "issue_count": len(issues)})
+            try:
+                send_webhook(webhook_url, webhook_type, title, lines)
+                sent = True
+                atomic_write_json(state_path, {"fingerprint": fp, "last_sent_ts": now, "issue_count": len(issues)})
+            except Exception as exc:
+                webhook_error = f"{type(exc).__name__}: {exc}"
+                print(f"[alert_watchdog] webhook_failed: {webhook_error}", file=sys.stderr, flush=True)
         elif not in_cooldown and not dry_run:
             atomic_write_json(state_path, {"fingerprint": fp, "last_sent_ts": now, "issue_count": len(issues)})
-        return {"ok": False, "issues": issues, "sent": sent, "in_cooldown": in_cooldown}
+        return {"ok": False, "issues": issues, "sent": sent, "in_cooldown": in_cooldown, "webhook_error": webhook_error}
 
     # 从异常恢复时发送一次恢复通知
     if prev.get("fingerprint"):
         title = f"[Portfolio-Monitor 恢复] 全部健康探针已恢复正常 ({ts_str})"
         lines = ["- /healthz、/dq-healthz、/ops-healthz 均正常"]
         if webhook_url and not dry_run:
-            send_webhook(webhook_url, webhook_type, title, lines)
-            sent = True
+            try:
+                send_webhook(webhook_url, webhook_type, title, lines)
+                sent = True
+            except Exception as exc:
+                print(f"[alert_watchdog] recovery_webhook_failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         if not dry_run:
             atomic_write_json(state_path, {"fingerprint": "", "last_sent_ts": now, "issue_count": 0})
     return {"ok": True, "issues": [], "sent": sent, "in_cooldown": False}
