@@ -95,7 +95,7 @@
 ## 4. 使用方法
 
 1. **页面入口**：`/`（及 `/index.html`）、`/permanent`、`/usd-bond`、`/basis`、`/dual`、`/dividend`、`/regime`、`/perm-regime`（`/newgen` 302 跳转至 `/#newgen`）。
-   - `/perm-regime`（永久增强 · 两档 IC 进攻策略 v2：实盘 `2.0×` / 对比 `2.5×` + 对称 5 日 MA60 升降档 + `ops_center` 监控）研发与红蓝对抗完整审计档案见 [`docs/strategies/perm_regime_v2_research.md`](docs/strategies/perm_regime_v2_research.md) 、[`docs/strategies/dividend_enhance_v2_research.md`](docs/strategies/dividend_enhance_v2_research.md) 与 [`docs/strategies/ic_min_margin_v1_research.md`](docs/strategies/ic_min_margin_v1_research.md)（`/dual` 最小保证金策略 20 年全历史研发与红蓝审计）。
+   - `/perm-regime`（永久增强 · 两档 IC 进攻策略 v2：实盘 `1.7×` 主线 · 18% 提保 + 4.5σ + 急跌阀 + 对称 5 日 MA60 升降档 + `ops_center` 监控）研发与红蓝对抗完整审计档案见 [`docs/strategies/perm_regime_v2_research.md`](docs/strategies/perm_regime_v2_research.md) 、[`docs/strategies/dividend_enhance_v2_research.md`](docs/strategies/dividend_enhance_v2_research.md) 与 [`docs/strategies/ic_min_margin_v1_research.md`](docs/strategies/ic_min_margin_v1_research.md)（`/dual` 最小保证金策略 20 年全历史研发与红蓝审计）。
 2. **健康探针**（均为 JSON）：
    - `/healthz`：快照基准日与组合数；
    - `/ops-healthz`：作战中心当日 action/warn/watch 条数、历史条数与逐项指令；

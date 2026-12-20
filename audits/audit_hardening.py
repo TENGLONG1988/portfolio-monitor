@@ -95,7 +95,12 @@ def main():
         integer_lots=True, account_capital=2_500_000.0, ic_mult=200.0,
     )
     scales = [c[3] for c in calls]
-    assert sim_int["integer_lots"] is True and 1.0 in scales and 0.5 in scales and 0.0 in scales
+    # 期望 open_fee_scale 从单一事实源派生：(新杠杆 - 1.0) / 新杠杆；
+    # 旧 2.0× 时为 0.5、当前 1.7× 时为 0.4118 —— 禁止写死具体数值。
+    exp_up_scale = (prc.STAGE2_LIVE_LEV - prc.STAGE1_LEV) / prc.STAGE2_LIVE_LEV
+    assert sim_int["integer_lots"] is True and 1.0 in scales and 0.0 in scales \
+        and any(abs(s - exp_up_scale) < 1e-4 for s in scales), \
+        "P1 增量腿手续费缩放未按杠杆派生: scales={}, expected={}".format(scales, exp_up_scale)
 
     calls2 = []
     def spy_runner2(s, e, lev, open_fee_scale=1.0):
@@ -109,7 +114,11 @@ def main():
         integer_lots=True, account_capital=2_500_000.0, ic_mult=200.0,
     )
     scales2 = [c[3] for c in calls2]
-    assert sim_div_int["integer_lots"] is True and 1.0 in scales2 and 0.5 in scales2 and 0.0 in scales2
+    # 同上：股息增强两档上限从单一事实源派生，禁止写死 0.5/0.4118。
+    exp_up_scale2 = (rsc.STAGE2_LEV - rsc.STAGE1_LEV) / rsc.STAGE2_LEV
+    assert sim_div_int["integer_lots"] is True and 1.0 in scales2 and 0.0 in scales2 \
+        and any(abs(s - exp_up_scale2) < 1e-4 for s in scales2), \
+        "P1 股息增强增量腿手续费缩放未按杠杆派生: scales={}, expected={}".format(scales2, exp_up_scale2)
 
     fq = pc.build_fqjz_series({
         "2026-01-02": {"ljjz": 2.00, "jzzzl": 0.0},
@@ -118,12 +127,31 @@ def main():
     })
     assert abs(fq["2026-01-03"] - 2.04) < 1e-6 and abs(fq["2026-01-04"] - 2.04 * (2.04 / 2.02)) < 1e-4
 
-    sa = dc.survivorship_audit(dd.load_universe())
+    # PR#20：survivorship_audit 已纳入 PIT ST 覆盖，必须传 st_events 事实源；
+    # 否则 pit_covered=0 < st_count，has_survivorship_bias 恒 True（假红）。
+    sa = dc.survivorship_audit(dd.load_universe(), dd.load_st_events())
     # PR#12：零幸存者偏差。已纳入历史退市股与北交所 920xxx，且无因缺日线被剔除的标的。
     # 证伪：移除 delisted/bse 或制造缺价都会令 has_survivorship_bias 翻 True，断言必红。
     assert sa["candidate_total"] > 0 and sa["has_survivorship_bias"] is False
     assert sa["delisted_included"] > 0 and sa["bse_included"] > 0
     assert sa["excluded_no_price"] == 0
+    assert sa["pit_st_count"] > 0 and sa["pit_st_covered"] == sa["pit_st_count"]
+
+    # 2026-12-20 方案A 证伪：判据分母只认真 ST 戴帽股，纯"退"字股不进分母。
+    # 1) 真 ST 股缺 PIT 时间线 → 必须报红（防止放宽判据骗绿）。
+    _fake_uni = {"stocks": [{"code": "000001", "name": "ST 测试", "delisted": False},
+                            {"code": "600001", "name": "退市样本", "delisted": True}],
+                 "candidate_total": 2, "excluded_no_price": 0}
+    _red = dc.survivorship_audit(_fake_uni, {})
+    assert _red["pit_st_count"] == 1 and _red["has_survivorship_bias"] is True
+    # 2) 补齐 PIT 时间线 → 转绿（验证红是由真实缺覆盖触发，非恒定红）。
+    _green = dc.survivorship_audit(_fake_uni, {"000001": [["2020-01-02", True]]})
+    assert _green["pit_st_covered"] == 1 and _green["has_survivorship_bias"] is False
+    # 3) 纯"退"字股（含退市股）无 ST 时间线 → 分母 0、不得报红（口径不误伤）。
+    _retire_uni = {"stocks": [{"code": "600001", "name": "某某退", "delisted": True}],
+                   "candidate_total": 1, "excluded_no_price": 0}
+    _retire = dc.survivorship_audit(_retire_uni, {})
+    assert _retire["pit_st_count"] == 0 and _retire["has_survivorship_bias"] is False
     print("  [PASS] P1 INTEGER_LOTS_INCREMENTAL_FEE_FQJZ_SURVIVORSHIP-ZERO-BIAS")
 
     # 5) P2: 熔断器 + DATA_DIR + 有界 HTTP 服务

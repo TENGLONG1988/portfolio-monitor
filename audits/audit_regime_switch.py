@@ -139,7 +139,7 @@ def test_zero_lookahead():
 
 
 def test_two_stage_2x_and_split_friction():
-    """验证股息增强 2.0× 两档对照引擎：连续 5 日 >MA60 升档、0.50%/0.20% 区分摩擦与 E3a 最高优先级退出。"""
+    """验证股息增强 1.7× 两档对照引擎：连续 5 日 >MA60 升档、0.50%/0.20% 区分摩擦与 E3a 最高优先级退出。"""
     spots = (
         [100.0 + i for i in range(20)]
         + [80.0]
@@ -318,7 +318,7 @@ def test_17x_panic_guard_and_first_lot_tolerance():
 
 
 if __name__ == "__main__":
-    print("=== 股息增强策略（v2：1.0× 主线 / 2.0× 两档对照）第一性原理单元测试 ===")
+    print("=== 股息增强策略（v2：1.0× 主线 / 1.7× 两档对照）第一性原理单元测试 ===")
     test_entry_basis_median_and_extreme()
     test_exit_ma60_t1_friction_and_reality_gate()
     test_cooldown_hysteresis()

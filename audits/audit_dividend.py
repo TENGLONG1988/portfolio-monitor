@@ -457,6 +457,51 @@ def run_first_principle_unit_checks():
         "bs_evs={} bs_init_evs={}".format(bs_evs, bs_init_evs),
     )
 
+    # 11b. (2026-12-20) Baostock 断连重连逻辑：mock 注入断连，验证重试生效 + 全失败兜底。
+    # 证伪：移除重试分支后，前2次断连的场景会直接 failed，本断言必红。
+    import types as _types
+    _real_bs = sys.modules.get("baostock")
+    _orig_sleep = ust.time.sleep
+    ust.time.sleep = lambda _s: None  # 测试内不真睡
+    try:
+        class _FakeRS:
+            error_code = "0"
+            def __init__(self, rows): self._rows = rows; self._i = 0
+            def next(self):
+                if self._i < len(self._rows): self._i += 1; return True
+                return False
+            def get_row_data(self): return self._rows[self._i - 1]
+
+        def _mk_bs(fail_first):
+            st = {"calls": 0}
+            m = _types.ModuleType("baostock")
+            m.login = lambda: _types.SimpleNamespace(error_code="0")
+            m.logout = lambda: None
+            def _q(*a, **kw):
+                st["calls"] += 1
+                if st["calls"] <= fail_first: raise ConnectionResetError("mock reset")
+                return _FakeRS([["2020-04-29", "0"], ["2020-04-30", "1"]])
+            m.query_history_k_data_plus = _q
+            return m
+
+        sys.modules["baostock"] = _mk_bs(2)
+        _ev, _ok, _bad, _rt = ust._bs_worker(["600000"], "2005-01-01", "2026-12-20")
+        _retry_ok = _ok == ["600000"] and _rt == 2 and _ev.get("600000") == [["2020-04-29", True]]
+        sys.modules["baostock"] = _mk_bs(99)
+        _ev2, _ok2, _bad2, _rt2 = ust._bs_worker(["600001"], "2005-01-01", "2026-12-20")
+        _fail_ok = _ok2 == [] and _bad2 == ["600001"] and _rt2 == 2
+        expect(
+            "UNIT-BAOSTOCK-RECONNECT-RETRY",
+            _retry_ok and _fail_ok,
+            "retry_ok={} fail_ok={} rt={} rt2={}".format(_retry_ok, _fail_ok, _rt, _rt2),
+        )
+    finally:
+        ust.time.sleep = _orig_sleep
+        if _real_bs is not None:
+            sys.modules["baostock"] = _real_bs
+        else:
+            sys.modules.pop("baostock", None)
+
     # 12. 东财回退公告标题解析与零倒推校验单元测试
     expect(
         "UNIT-ST-TITLE-REGEX",

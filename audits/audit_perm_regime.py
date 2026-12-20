@@ -24,9 +24,9 @@ def test_two_stage_symmetric_5d_and_priority():
     # 构造精确可控的现货路径（ma_win=5, pct_win=30, min_warmup=15, ma_confirm_days=5）
     # 0..19: 100..119 (warmup)
     # 20: 70 (触发左侧 1.0x -> 21日T+1执行)
-    # 21..25: 连续拉升 > MA5 -> 连续5日 > MA5 触发升 2.0x
+    # 21..25: 连续拉升 > MA5 -> 连续5日 > MA5 触发升 1.7x
     # 26..33: 持续走低 < MA5 (未达 65% 分位!) -> 连续5日 < MA5 触发降回 1.0x
-    # 34..42: 强势反弹突破 65% 分位并连续 > MA5 -> 升回 2.0x 且 armed_exit=True
+    # 34..42: 强势反弹突破 65% 分位并连续 > MA5 -> 升回 1.7x 且 armed_exit=True
     # 43: 单日跌破 MA5 -> 最高优先级（1日即触发！）直接退回 PERMANENT，而不是等5日降回 1.0x
     spots = (
         [100.0 + i for i in range(20)]                                # 0..19 (max=119)
@@ -120,16 +120,16 @@ def test_no_dividend_dependency():
 
 
 def test_ops_center_monitoring_and_render():
-    """验证 ops_center 监控 2.0x 实盘（action/watch/ok）及网页渲染同时包含 2.0x 与 2.5x。"""
+    """验证 ops_center 监控 1.7× 实盘主线（action/watch/ok）及网页渲染为 1.7× 且不含已移除的 2.5×。"""
     assert "/perm-regime" in server._PAGE_NAMES and server._PAGE_NAMES["/perm-regime"] == "永久增强"
     assert "/perm-regime" in server._PAGE_SLUGS and 'data-page="/perm-regime"' in server._NAV_CSS
 
-    # 1) ops_center action 状态（明日 T+1 升至 2.0x）
+    # 1) ops_center action 状态（明日 T+1 升至 1.7×）
     pr_act = {
         "events": [],
         "latest": {
             "date": "2026-12-11", "active_stage": "IC_1X", "pending_to": "IC_HIGH",
-            "pending_reason": "右侧趋势确认（连续 5 日收盘 > MA60，升至 2.0×）",
+            "pending_reason": "右侧趋势确认（连续 5 日收盘 > MA60，升至 1.7×）",
             "spot": 6500.0, "ma60": 6300.0, "pct_5y": 24.0, "basis_med3": 9.5,
             "one_lot_wan": 130.0, "min_capital_wan": 150.0, "above_ma_streak": 5,
             "below_ma_streak": 0, "ma_confirm_days": 5, "armed_exit": False, "cooldown_left": 0,
@@ -270,8 +270,57 @@ def test_first_lot_tolerance_and_strict_floor():
     print("  [PASS] UNIT-PERM-REGIME-FIRST-LOT-TOLERANCE")
 
 
+def test_panic_guard_real_trigger_and_falsifiability():
+    """急跌阀门真实触发 + 证伪：偏离 MA200 ≥ +30% 武装后破 MA20，
+    panic_guard=True 必须降档且 panic_triggers>=1；False 不得触发急跌阀门。
+    证伪：移除 panic 降档分支后本测试必红（不再有急跌阀门事件）。"""
+    # 预热历史从 150 缓跌到 100，使低位 100 的 5Y 分位足够低，能从 PERMANENT 进入 IC_1X。
+    ext_prices = [150.0 - (i / 219.0) * 50.0 for i in range(220)]
+    # 主序列：①低位横盘入场 → ②缓升站上 MA60 升 IC_HIGH → ③暴涨偏离 MA200 ≥ +30% 武装
+    #         → ④急跌破 MA20 触发急跌阀门降档。
+    prices = (
+        [100.0] * 12
+        + [100.0 + i * 0.4 for i in range(20)]
+        + [108.0 + i * 3.0 for i in range(18)]
+        + [160.0 - i * 9.0 for i in range(10)]
+    )
+    n = len(prices)
+    dates = [(datetime.date(2021, 1, 1) + datetime.timedelta(days=i)).isoformat() for i in range(n)]
+    ext_dates = [(datetime.date(2020, 1, 1) + datetime.timedelta(days=i)).isoformat() for i in range(220)]
+    spot_map = dict(zip(dates, prices))
+    perm_map = {d: 100.0 for d in dates}
+    ext_spot_map = dict(zip(ext_dates, ext_prices))
+    kw = dict(
+        ic_ann_disc_map={d: 10.0 for d in dates}, pct_win=252, ma_win=5, basis_med_win=3,
+        min_warmup=10, enter_pct=0.5, enter_basis_ann=-100.0, extreme_pct=0.5,
+        exit_arm_pct=1.01, min_hold_days=99999, cooldown_days=300, ma_confirm_days=5,
+    )
+
+    def _panic_events(res):
+        return [e for e in res.get("events", []) if "急跌阀门降档" in e.get("reason", "")]
+
+    r_on = prc.simulate_perm_regime_v2(
+        dates, spot_map, perm_map, lev_stage2=prc.STAGE2_LIVE_LEV,
+        panic_guard=True, ext_spot_map=ext_spot_map, **kw)
+    r_off = prc.simulate_perm_regime_v2(
+        dates, spot_map, perm_map, lev_stage2=prc.STAGE2_LIVE_LEV,
+        panic_guard=False, ext_spot_map=ext_spot_map, **kw)
+
+    # 开启侧：必须真的进入过 IC_HIGH，急跌阀门必须真实降档且计数 >= 1。
+    assert any(e["to"] == "IC_HIGH" for e in r_on.get("events", [])), "panic 测试未进入 IC_HIGH，场景失效"
+    assert r_on.get("panic_triggers", 0) >= 1, f"panic_guard=True 未触发: {r_on.get('panic_triggers')}"
+    ev_on = _panic_events(r_on)
+    assert ev_on and any(e["from"] == "IC_HIGH" and e["to"] == "IC_1X" for e in ev_on), \
+        f"急跌阀门未从 IC_HIGH 降回 IC_1X: {ev_on}"
+
+    # 关闭侧（证伪对照）：同一数据下 panic_triggers 必须为 0，且无急跌阀门事件。
+    assert r_off.get("panic_triggers", 0) == 0, f"panic_guard=False 不应触发: {r_off.get('panic_triggers')}"
+    assert not _panic_events(r_off), f"panic_guard=False 不应有急跌阀门事件: {_panic_events(r_off)}"
+    print("  [PASS] UNIT-PERM-REGIME-PANIC-GUARD-REAL-TRIGGER")
+
+
 if __name__ == "__main__":
-    print("=== 永久增强两档策略（v2：2.0× 实盘 / 2.5× 对比）第一性原理单元测试 ===")
+    print("=== 永久增强两档策略（v2：1.7× 实盘主线 + 急跌阀）第一性原理单元测试 ===")
     test_two_stage_symmetric_5d_and_priority()
     test_zero_lookahead_with_ext_spot()
     test_offense_weights_and_thread_safety()
@@ -279,4 +328,5 @@ if __name__ == "__main__":
     test_ops_center_monitoring_and_render()
     test_ext_spot_fail_closed_and_render_guard()
     test_first_lot_tolerance_and_strict_floor()
+    test_panic_guard_real_trigger_and_falsifiability()
     print("=== 闸门结论 === PASS")

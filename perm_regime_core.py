@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""「永久增强 · 两档 IC 进攻策略」引擎（永久投资组合 ⇄ 左侧 1.0× IC + 3 资产永久 ⇄ 右侧 2.0×/2.5× IC + 3 资产永久）。
+"""「永久增强 · 两档 IC 进攻策略」引擎（永久投资组合 ⇄ 左侧 1.0× IC + 3 资产永久 ⇄ 右侧 1.7× IC + 3 资产永久）。
 
 经 15 年全周期网格（2011-12 → 2026-12）+ 前后半段样本外 + 7.4 年真实合约级 + 整数手实盘模拟
-四重红蓝对抗审计定稿（详见 docs/strategies/perm_regime_v2_research.md）：
+四重红蓝对抗审计定稿（详见 docs/strategies/perm_regime_v2_research.md）。实盘主线杠杆单一事实源为
+STAGE2_LIVE_LEV（当前 1.7×），18% 提保 + 4.5σ 动态水位 + 急跌阀压测下守住 >=10% ETF 余粮。
 1. 防守态（PERMANENT）：常态 100% 持有场内永久投资组合（/permanent 主策略），吃全天候低波复利。
 2. 左侧 1.0× 底仓态（IC_1X）：冷却期（60 日）满且满足「真 5 年分位 <= 25% 且 IC 季月 3 日中位年化贴水 >= +8.0%」
    或极端深坑兜底「真 5 年分位 <= 10%」时，次一交易日（T+1）切入 1.0× IC + 65% 去短债 3 资产永久底仓
    （513500 1/6 + 513100 1/6 + 511260 1/3 + 518880 1/3，511010 = 0% 去重短债），35% 现金垫全额常驻期货户。
-3. 右侧高杠杆态（IC_HIGH：实盘 2.0× / 网页上限对比 2.5×）：
+3. 右侧高杠杆态（IC_HIGH：实盘主线 STAGE2_LIVE_LEV = 1.7×，旧的 2.0×/2.5× 上限对比已移除）：
    - 处于 IC_1X 且中证 500 连续 5 个交易日收盘 > MA60（1 个完整交易周趋势确认）→ T+1 升至目标杠杆；
-   - 处于 IC_HIGH 且连续 5 个交易日收盘 < MA60 → T+1 对称降回 1.0×（保留底仓、防范 2012 级假突破）。
-   - 现金垫按每 1.0× 名义配 35% 全额常驻期货户（2.0× = 70% 期货户 + 30% 3 资产 ETF；
-     2.5× = 87.5% 期货户 + 12.5% 3 资产 ETF，2024 年已抽干至 0% ETF，仅供上限对比、严禁实盘）。
+   - 处于 IC_HIGH 且连续 5 个交易日收盘 < MA60 → T+1 对称降回 1.0×（保留底仓、防范 2012 级假突破）；
+   - 急跌阀门：偏离 MA200 ≥ +30% 武装后任意 1 日收盘破 MA20 → T+1 立即降回 1.0×（强绑定主线）。
+   - 现金垫按每 1.0× 名义配 35% 全额常驻期货户（1.7× ≈ 59.5% 期货户 + 40.5% 3 资产 ETF）。
 4. 最高优先级退出（E3a）：持股满 20 交易日且真 5 年分位 >= 65% 后开启止盈开关（armed_exit=True），
    此后任意 1 日收盘 < MA60 立即（优先于 5 日降杠杆）于 T+1 全部退出回 PERMANENT，进入 60 日冷却期。
 5. 整数手定仓铁律：任何升档/换月按当日实时总权益向下取整：手数 = floor(当前总权益 × 目标杠杆 / 单手IC名义)，
@@ -165,7 +166,7 @@ def simulate_perm_regime_v2(
     ma200_win=PANIC_MA200_WIN,
     first_lot_max_lev=FIRST_LOT_MAX_LEV,
 ):
-    """永久增强两档策略严格 T+1 状态机回测（支持 2.0× 实盘与 2.5× 对比）。
+    """永久增强两档策略严格 T+1 状态机回测（实盘主线 STAGE2_LIVE_LEV，含急跌阀门；旧 2.0×/2.5× 已移除）。
 
     状态转移优先级（严格写死，杜绝高位该退不退）：
       1. 最高优先级：若处于进攻态（IC_1X / IC_HIGH）且 armed_exit=True 且 close < MA60（1 日即触发）
@@ -598,7 +599,7 @@ def simulate_perm_regime(
     dates, spot_map, perm_nav_map, dual_nav_map=None,
     ic_ann_disc_map=None, switch_friction=SWITCH_FRICTION, **kwargs,
 ):
-    """兼容旧调用入口（默认运行两档 2.0× 对称 5 日主策略）。"""
+    """兼容旧调用入口（默认运行 STAGE2_LIVE_LEV 主线对称 5 日 + 急跌阀策略）。"""
     return simulate_perm_regime_v2(
         dates, spot_map, perm_nav_map, dual_ref_map=dual_nav_map,
         ic_ann_disc_map=ic_ann_disc_map, switch_friction=switch_friction, **kwargs,
@@ -606,7 +607,7 @@ def simulate_perm_regime(
 
 
 def _compute_uncached():
-    """在线拉取永久组合、IC 合约与 2014 扩展现货历史，产出 2.0×（实盘）+ 2.5×（对比）完整数据。"""
+    """在线拉取永久组合、IC 合约与 2014 扩展现货历史，产出 STAGE2_LIVE_LEV 主线完整数据。"""
     perm = pc.compute()
     if not perm or not perm.get("dates") or not perm.get("values"):
         return None
@@ -710,7 +711,7 @@ def _stage_label(stage, armed_exit=False):
 
 
 def render_block(series):
-    """渲染「永久增强 · 两档 IC 进攻策略」完整网页板块（2.0× 实盘主线 + 2.5× 理论上限对比）。"""
+    """渲染「永久增强 · 两档 IC 进攻策略」完整网页板块（STAGE2_LIVE_LEV 实盘主线 + 急跌阀）。"""
     if not series:
         return ""
     lt = series["latest"]

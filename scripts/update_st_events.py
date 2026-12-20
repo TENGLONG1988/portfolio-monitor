@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -202,24 +203,37 @@ def fetch_st_timeline_eastmoney(code, timeout=10, is_currently_st=True, is_delis
     return code, sanitize_timeline(events, is_currently_st=is_currently_st, is_delisted=is_delisted)
 
 
-def fetch_baostock_st_events(codes, start_date=BAOSTOCK_START, end_date=None):
-    """使用 Baostock 官方逐日 isST 批量提取全样本池沪深股票的真实 ST 跳变时间线。
+BS_RECONNECT_EVERY = 200  # 每 200 只主动重建会话，避免长连接被静默断开
+BS_MAX_RETRY = 2          # 遇断连/非0错误码时 logout→sleep(1)→login 重连重试上限
 
-    返回 (events_map, queried_ok_set, failed_list)。
+
+def _bs_worker(codes, start_date, end_date):
+    """子进程：独立 Baostock 会话处理一个 code 分片，返回 (events, ok_list, failed_list, retries)。
+
+    Baostock 是进程级全局 socket（非线程安全），故用多进程并发；每个 worker 独立 login/logout。
+    片内保留主动重连 + 故障重连重试，避免长连接被服务端断开导致后续全失败。
     """
     try:
         import baostock as bs
     except ImportError:
-        return {}, set(), list(codes)
+        return {}, [], list(codes), 0
 
-    end_date = end_date or datetime.date.today().isoformat()
+    def _reconnect():
+        try:
+            bs.logout()
+        except Exception:
+            pass
+        time.sleep(1)
+        return bs.login()
+
     lg = bs.login()
     if str(lg.error_code) != "0":
-        return {}, set(), list(codes)
+        return {}, [], list(codes), 0
 
     events_map = {}
-    ok_set = set()
+    ok_list = []
     failed = []
+    retries = 0
     try:
         total = len(codes)
         for idx, c in enumerate(codes, 1):
@@ -227,28 +241,41 @@ def fetch_baostock_st_events(codes, start_date=BAOSTOCK_START, end_date=None):
             if not bs_code:
                 failed.append(c)
                 continue
-            try:
-                rs = bs.query_history_k_data_plus(
-                    bs_code, "date,isST",
-                    start_date=start_date, end_date=end_date,
-                    frequency="d", adjustflag="3",
-                )
-                if str(rs.error_code) != "0":
-                    failed.append(c)
-                    continue
-                rows = []
-                while rs.next():
-                    rows.append(rs.get_row_data())
-                ok_set.add(c)
-                evs = events_from_daily_is_st(rows)
-                if evs:
-                    events_map[c] = evs
-            except Exception:
+            if idx > 1 and (idx - 1) % BS_RECONNECT_EVERY == 0:
+                _reconnect()
+            rows = None
+            for attempt in range(BS_MAX_RETRY + 1):
+                try:
+                    rs = bs.query_history_k_data_plus(
+                        bs_code, "date,isST",
+                        start_date=start_date, end_date=end_date,
+                        frequency="d", adjustflag="3",
+                    )
+                    if str(rs.error_code) != "0":
+                        raise OSError("baostock error_code={}".format(rs.error_code))
+                    buf = []
+                    while rs.next():
+                        buf.append(rs.get_row_data())
+                    rows = buf
+                    break
+                except Exception:
+                    if attempt >= BS_MAX_RETRY:
+                        break
+                    retries += 1
+                    re_login = _reconnect()
+                    if str(getattr(re_login, "error_code", "0")) != "0":
+                        break
+            if rows is None:
                 failed.append(c)
+                continue
+            ok_list.append(c)
+            evs = events_from_daily_is_st(rows)
+            if evs:
+                events_map[c] = evs
             if idx % 500 == 0 or idx == total:
                 print(
-                    "[update_st_events] baostock progress {}/{} (ok={}, st_hits={})".format(
-                        idx, total, len(ok_set), len(events_map)
+                    "[update_st_events] baostock shard {}/{} (ok={}, st_hits={}, retries={})".format(
+                        idx, total, len(ok_list), len(events_map), retries
                     ),
                     flush=True,
                 )
@@ -257,7 +284,66 @@ def fetch_baostock_st_events(codes, start_date=BAOSTOCK_START, end_date=None):
             bs.logout()
         except Exception:
             pass
-    return events_map, ok_set, failed
+    return events_map, ok_list, failed, retries
+
+
+def _bs_login_with_backoff(bs, max_wait=30, interval=5):
+    """启动前等待 Baostock 服务端限流冷却：login 失败则退避重试，返回是否登录成功。
+
+    2026-12-20 教训：多进程并发 login 会触发服务端会话槽位冲突（login ec=10001011），
+    冷却期间任何 login 都失败。串行单会话 + 退避等待是唯一稳定路径。
+    """
+    for attempt in range(max_wait // interval + 1):
+        try:
+            lg = bs.login()
+        except Exception:
+            lg = None
+        if lg is not None and str(getattr(lg, "error_code", "")) == "0":
+            return True
+        if attempt < max_wait // interval:
+            print("[update_st_events] baostock login failed, cooldown {s}s (attempt {a})".format(
+                s=interval, a=attempt + 1), flush=True)
+            time.sleep(interval)
+    return False
+
+
+def fetch_baostock_st_events(codes, start_date=BAOSTOCK_START, end_date=None, workers=1):
+    """使用 Baostock 官方逐日 isST 提取全样本池沪深股票的真实 ST 跳变时间线。
+
+    2026-12-20：原串行单连接中途断连后 3802 只全失败（bs_ok=296）。
+    修复 = 启动退避等待限流冷却 + 单会话串行（每 RECONNECT_EVERY 只主动重连 +
+    断连/非0错误码时 logout→sleep(1)→login 重试 2 次）。
+    曾尝试多进程并发加速，但全量并发 login 触发服务端会话槽位冲突、雪崩式 login failed，
+    已回退串行——北交所代码由 _to_bs_code 直接判失败，沪深约 3914 只。
+
+    返回 (events_map, queried_ok_set, failed_list)。
+    """
+    end_date = end_date or datetime.date.today().isoformat()
+    codes = list(codes)
+    if not codes:
+        return {}, set(), []
+    try:
+        import baostock as bs
+    except ImportError:
+        return {}, set(), codes
+
+    # 启动前等待限流冷却，确保单会话可用
+    if not _bs_login_with_backoff(bs):
+        print("[update_st_events] baostock login unavailable after cooldown, fallback all", flush=True)
+        return {}, set(), codes
+    try:
+        bs.logout()
+    except Exception:
+        pass
+
+    events_map, ok_set, failed, retries = _bs_worker(codes, start_date, end_date)
+    print(
+        "[update_st_events] baostock DONE ok={}/{} st_hits={} retries={}".format(
+            len(ok_set), len(codes), len(events_map), retries
+        ),
+        flush=True,
+    )
+    return events_map, set(ok_set), failed
 
 
 def update_st_events(out_path=OUT_PATH, workers=8, use_baostock=True):

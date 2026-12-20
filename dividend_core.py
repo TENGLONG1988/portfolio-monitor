@@ -143,8 +143,14 @@ def survivorship_audit(uni, st_events=None):
     active_st_stocks = [s for s in st_stocks if not s.get("delisted")]
     delisted_st_stocks = [s for s in st_stocks if s.get("delisted")]
     st_count = len(st_stocks)
+    # 2026-12-20 裁决（方案A）：PIT ST 时间线覆盖分母只统计真正带 "ST" 的戴帽股。
+    # 纯"退"字命名的直接退市股（创业板早期退市/面值退市）从不经过 ST 戴帽，
+    # 客观无 ST 时间线；其风险已由 delisted_included + 退市末日 50% 折价强平覆盖，
+    # 不纳入 PIT ST 覆盖分母。_is_st() 仍含"退"字，供回测强平判定使用，不可改。
+    pit_stocks = [s for s in st_stocks if "ST" in str(s.get("name", "")).upper()]
+    pit_st_count = len(pit_stocks)
     st_events = st_events or {}
-    pit_covered = sum(1 for s in st_stocks if st_events.get(s.get("code")))
+    pit_covered = sum(1 for s in pit_stocks if st_events.get(s.get("code")))
     active_st_covered = sum(1 for s in active_st_stocks if st_events.get(s.get("code")))
     delisted_st_covered = sum(1 for s in delisted_st_stocks if st_events.get(s.get("code")))
     formerly_st_covered = sum(
@@ -163,19 +169,21 @@ def survivorship_audit(uni, st_events=None):
         "st_or_delist_named": st_count,
         "st_ratio_pct": st_pct,
         "pit_st_enabled": True,
+        "pit_st_count": pit_st_count,
         "pit_st_covered": pit_covered,
         "active_st_count": len(active_st_stocks),
         "active_st_covered": active_st_covered,
         "delisted_st_count": len(delisted_st_stocks),
         "delisted_st_covered": delisted_st_covered,
         "formerly_st_covered": formerly_st_covered,
-        "has_survivorship_bias": bool(excluded_no_price > 0 or delisted_count == 0 or pit_covered < st_count),
+        "has_survivorship_bias": bool(excluded_no_price > 0 or delisted_count == 0 or pit_covered < pit_st_count),
         "note": (
             "样本池共 {} 只（含北交所 {} 只、历史已退市 {} 只，缺日线 {} 只/{:.2f}%）；"
-            "ST/退市风险股 {} 只（{:.2f}%）已全部纳入历史回测（PIT 公告覆盖 {}/{}，在市 {}/{}、退市 {}/{}、曾ST已摘帽 {} 只；"
-            "戴帽次日强制清仓，退市末日跌停按 50% 折价强平）。"
+            "ST/退市风险股 {} 只（{:.2f}%）已全部纳入历史回测（ST 戴帽 PIT 公告覆盖 {}/{}，在市 {}/{}、退市 {}/{}、曾ST已摘帽 {} 只；"
+            "纯退市命名股由退市末日跌停 50% 折价强平覆盖，不计入 ST 时间线分母；"
+            "戴帽次日强制清仓）。"
             .format(active_count, bse_count, delisted_count, excluded_no_price, excluded_pct,
-                    st_count, st_pct, pit_covered, st_count,
+                    st_count, st_pct, pit_covered, pit_st_count,
                     active_st_covered, len(active_st_stocks),
                     delisted_st_covered, len(delisted_st_stocks),
                     formerly_st_covered)

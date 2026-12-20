@@ -927,7 +927,7 @@ class Handler(BaseHTTPRequestHandler):
                            b'{"ok":false,"reason":"dividend compute failed"}')
                 return
             uni = dv.dd.load_universe()
-            sa = dv.survivorship_audit(uni)
+            sa = dv.survivorship_audit(uni, dv.dd.load_st_events())
             _cache_p = dv.dd.CACHE_PATH
             try:
                 _cache_mtime = time.strftime(
