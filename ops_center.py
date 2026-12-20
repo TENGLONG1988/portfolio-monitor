@@ -627,7 +627,7 @@ def _eval_usd_bond(ubd):
 
 
 def _eval_perm_regime(pr):
-    """监控「永久增强两档 1.7× 实盘方案」三态信号、MA60 5日计数、急跌阀与整数手定仓（含0→1首手≤1.3×容差）。"""
+    """监控「永久增强两档 1.7× 实盘方案」三态信号、MA60 5日计数、急跌阀与整数手定仓（含0→1首手≤1.5×容差）。"""
     if not pr or not isinstance(pr.get("latest"), dict):
         return [], []
     lt = pr["latest"]
@@ -668,7 +668,7 @@ def _eval_perm_regime(pr):
     if pto:
         if pto == "IC_1X" and st == "PERMANENT":
             title = "明日 T+1 切入左侧 1.0× 底仓（永久增强 1.7× 实盘）"
-            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC（floor=0 但单手/总权益≤1.3×时允许开1手），35% 现钱全放期货户 + 65% 去短债 3 资产永久。".format(
+            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC（floor=0 但单手/总权益≤1.5×时允许开1手），35% 现钱全放期货户 + 65% 去短债 3 资产永久。".format(
                 prsn, lot_w)
         elif pto == "IC_HIGH":
             title = "明日 T+1 升至右侧 1.7× 满载（永久增强 1.7× 实盘）"
@@ -778,7 +778,7 @@ def _eval_dividend_enhance(dr):
         prsn = pend.get("reason") or ""
         if pto == "IC_DUAL":
             title = "明日 T+1 切入进攻态（股息增强 1.0× 主线）"
-            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC（floor=0 但单手/总权益≤1.3×允许开1手；term_slope 提前 3 日换月），35% 现钱放期货户 + 65% 去短债 3 资产永久（≥250万可参考 1.7× 两档+急跌阀）。".format(
+            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC（floor=0 但单手/总权益≤1.5×允许开1手；term_slope 提前 3 日换月），35% 现钱放期货户 + 65% 去短债 3 资产永久（≥250万可参考 1.7× 两档+急跌阀）。".format(
                 prsn, lot_w)
         else:
             title = "明日 T+1 退出 IC 切回 100% 股息率 D8（止盈归防）"
@@ -799,7 +799,7 @@ def _eval_dividend_enhance(dr):
             "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
             "level": "watch", "date": dt,
             "title": "股息增强临近低谷进场区（真 5Y 分位 {:.1f}%）".format(pct),
-            "detail": "中证500 {:.1f}（MA60 {:.1f}），IC 3日中位贴水 {}（门槛 ≤25% 且 ≥+8.0%，或 ≤10% 兜底）；当前 1 手 IC ≈ {:.1f} 万（90–149万首手≤1.3×可开1手，150–249万建议1.0×，≥250万可对照1.7×两档）。".format(
+            "detail": "中证500 {:.1f}（MA60 {:.1f}），IC 3日中位贴水 {}（门槛 ≤25% 且 ≥+8.0%，或 ≤10% 兜底）；当前 1 手 IC ≈ {:.1f} 万（70–149万首手≤1.5×可开1手，150–249万建议1.0×，≥250万可对照1.7×两档）。".format(
                 sp, ma, disc_txt, lot_w),
         }], hist
     if active == "IC_DUAL" and armed:

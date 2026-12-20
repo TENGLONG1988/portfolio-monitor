@@ -120,16 +120,16 @@ def test_no_dividend_dependency():
 
 
 def test_ops_center_monitoring_and_render():
-    """验证 ops_center 监控 1.7x 实盘（action/watch/ok）及网页渲染。"""
+    """验证 ops_center 监控 2.0x 实盘（action/watch/ok）及网页渲染同时包含 2.0x 与 2.5x。"""
     assert "/perm-regime" in server._PAGE_NAMES and server._PAGE_NAMES["/perm-regime"] == "永久增强"
     assert "/perm-regime" in server._PAGE_SLUGS and 'data-page="/perm-regime"' in server._NAV_CSS
 
-    # 1) ops_center action 状态（明日 T+1 升至 1.7x）
+    # 1) ops_center action 状态（明日 T+1 升至 2.0x）
     pr_act = {
         "events": [],
         "latest": {
             "date": "2026-12-11", "active_stage": "IC_1X", "pending_to": "IC_HIGH",
-            "pending_reason": "右侧趋势确认（连续 5 日收盘 > MA60，升至 1.7×）",
+            "pending_reason": "右侧趋势确认（连续 5 日收盘 > MA60，升至 2.0×）",
             "spot": 6500.0, "ma60": 6300.0, "pct_5y": 24.0, "basis_med3": 9.5,
             "one_lot_wan": 130.0, "min_capital_wan": 150.0, "above_ma_streak": 5,
             "below_ma_streak": 0, "ma_confirm_days": 5, "armed_exit": False, "cooldown_left": 0,
@@ -230,9 +230,11 @@ def test_ext_spot_fail_closed_and_render_guard():
     print("  [PASS] UNIT-PERM-REGIME-EXT-SPOT-FAIL-CLOSED")
 
 
+
+
 def test_first_lot_tolerance_and_strict_floor():
-    """验证 0→1 首手容差（<=1.3× 开1手，>1.3× 守0手）以及 >=1 手仍严格 floor() 不超配。"""
-    assert prc.FIRST_LOT_MAX_LEV == 1.3
+    """验证 0→1 首手容差（<=1.5× 开1手，>1.5× 守0手）以及 >=1 手仍严格 floor() 不超配。"""
+    assert prc.FIRST_LOT_MAX_LEV == 1.5
     dates = _make_dates(45)
     # 前20日高位 6000，第21~30日跌至 5000（1手名义=100万），第31~45日涨至 5500
     spots = [6000.0] * 20 + [5000.0] * 10 + [5500.0] * 15
@@ -248,28 +250,28 @@ def test_first_lot_tolerance_and_strict_floor():
         sub = [d for d in dates if d0 <= d <= d1]
         return {"nav": [100.0] * len(sub), "max_risk_deg": 40.0, "l1_draws": 0, "min_perm_ratio": 50.0, "liquidated": False}
 
-    # Case A: 90万资金遇 100万/手（1.11× <= 1.3×）-> 允许开 1 手；旧 strict floor(None) 为 0 手
-    r_new = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_dummy_leg, account_capital=900_000.0, first_lot_max_lev=1.3, **kw)
-    r_old = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_dummy_leg, account_capital=900_000.0, first_lot_max_lev=None, **kw)
+    # Case A: 70万资金遇 100万/手（1.43× <= 1.5×）-> 允许开 1 手；旧 strict floor(None) 为 0 手
+    r_new = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_dummy_leg, account_capital=700_000.0, first_lot_max_lev=1.5, **kw)
+    r_old = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_dummy_leg, account_capital=700_000.0, first_lot_max_lev=None, **kw)
     seg_new = [s for s in r_new["seg_meta"] if s["state"] == "IC_1X"]
     seg_old = [s for s in r_old["seg_meta"] if s["state"] == "IC_1X"]
-    assert seg_new and seg_new[0]["lots"] == 1, f"90W with 1.3x tolerance should open 1 lot, got {seg_new}"
-    assert seg_old and seg_old[0]["lots"] == 0, f"90W with strict floor should stay 0 lots, got {seg_old}"
+    assert seg_new and seg_new[0]["lots"] == 1, f"70W with 1.5x tolerance should open 1 lot, got {seg_new}"
+    assert seg_old and seg_old[0]["lots"] == 0, f"70W with strict floor should stay 0 lots, got {seg_old}"
 
-    # Case B: 70万资金遇 100万/手（1.43× > 1.3×）-> 严格拦在 0 手
-    r_70 = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_dummy_leg, account_capital=700_000.0, first_lot_max_lev=1.3, **kw)
-    seg_70 = [s for s in r_70["seg_meta"] if s["state"] == "IC_1X"]
-    assert seg_70 and seg_70[0]["lots"] == 0, f"70W (1.43x > 1.3x) must stay 0 lots, got {seg_70}"
+    # Case B: 60万资金遇 100万/手（1.67× > 1.5×）-> 严格拦在 0 手
+    r_60 = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_dummy_leg, account_capital=600_000.0, first_lot_max_lev=1.5, **kw)
+    seg_60 = [s for s in r_60["seg_meta"] if s["state"] == "IC_1X"]
+    assert seg_60 and seg_60[0]["lots"] == 0, f"60W (1.67x > 1.5x) must stay 0 lots, got {seg_60}"
 
     # Case C: 180万资金遇 100万/手（IC_1X 目标1.0×）-> >=1 手严格 floor(1.8)=1 手，不跳 2 手
-    r_180 = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_dummy_leg, account_capital=1_800_000.0, first_lot_max_lev=1.3, **kw)
+    r_180 = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_dummy_leg, account_capital=1_800_000.0, first_lot_max_lev=1.5, **kw)
     seg_180 = [s for s in r_180["seg_meta"] if s["state"] == "IC_1X"]
     assert seg_180 and seg_180[0]["lots"] == 1, f"180W in IC_1X must stay 1 lot via floor, got {seg_180}"
     print("  [PASS] UNIT-PERM-REGIME-FIRST-LOT-TOLERANCE")
 
 
 if __name__ == "__main__":
-    print("=== 永久增强两档策略（v2：1.7× 实盘）第一性原理单元测试 ===")
+    print("=== 永久增强两档策略（v2：2.0× 实盘 / 2.5× 对比）第一性原理单元测试 ===")
     test_two_stage_symmetric_5d_and_priority()
     test_zero_lookahead_with_ext_spot()
     test_offense_weights_and_thread_safety()
