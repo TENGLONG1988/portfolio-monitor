@@ -37,7 +37,7 @@ import permanent_core as pc
 import roll_futures_core as rfc
 from metrics import RF, nav_stats
 
-BROKER_MARGIN = 0.15       # 期货公司实盘保证金率（15%）
+BROKER_MARGIN = 0.18       # 期货公司节假日/极端提保统一基准保证金率（18%，对齐最小保证金）
 EXCHANGE_MARGIN = 0.12     # 中金所维持/强平保证金率（12%）
 ETF_FRICTION = 0.0015      # 场内 ETF 单边买卖摩擦（佣金+买卖价差 15bp）
 BRIDGE_YIELD = 0.018       # 银行 T+0 过桥理财年化收益率（1.8%）
@@ -45,7 +45,7 @@ L1_RISK_NORMAL = 0.55      # 无过桥常态 L1 触发风险度（有过桥垫�
 L1_RISK_BRIDGE = 0.68      # 启用 10% T+0 过桥垫后的 L1 触发风险度（因盘中秒级到账）
 L1_RISK_STRESS = 0.50      # IV 双 stress 时收紧的 L1 风险度
 L3_RISK_BREAKER = 0.90     # L3 熔断线（过桥垫耗尽后仍 >= 90% 强制平仓）
-VOL_K = 3.5                # 2日尾部冲击倍数
+VOL_K = 4.5                # 2日尾部冲击倍数（对齐最小保证金 4.5σ 压测水位）
 TARGET_FLOOR = 0.25        # 有过桥垫时期货池目标下限（30%名义 -> 风险度50%，严格低于62% L1）
 TARGET_CAP = 0.45          # 期货池目标上限（占名义）
 RECYCLE_BAND = 0.12        # 回血滞回带宽（超出目标水位 +12% 名义才回血）
@@ -173,7 +173,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                        dual_stress_dates=None, capital_ratio=1.0,
                        use_bridge=True, dynamic_target=True, use_iv_linkage=True,
                        perm_weights=None, broker_margin=None, roll_mode="gap",
-                       iv_degraded=False, open_fee_scale=1.0):
+                       iv_degraded=False, open_fee_scale=1.0, vol_k=None):
     """单品种 1 手双池 Return Stacking 历史回测（严格 T+1 ETF 交收 + 零未来函数）。
 
     参数：
@@ -187,6 +187,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
     dual_stress_dates = dual_stress_dates or set()
     w_map = perm_weights if perm_weights is not None else PERM_WEIGHTS
     b_margin = BROKER_MARGIN if broker_margin is None else float(broker_margin)
+    v_k = VOL_K if vol_k is None else float(vol_k)
     lead_td = datetime.timedelta(days=fe.EARLY_DAYS if roll_mode == "term_slope" else fe.ROLL_LEAD_DAYS)
 
     # 1. 首日建仓与三池初始化
@@ -296,7 +297,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                 min_hyst_floor = b_margin / max(0.30, l1_thresh - 0.12)
                 if dynamic_target and len(fut_rets_hist) >= 20:
                     sigma_d = statistics.stdev(fut_rets_hist[-20:])
-                    raw_tgt = b_margin + VOL_K * sigma_d * math.sqrt(2.0)
+                    raw_tgt = b_margin + v_k * sigma_d * math.sqrt(2.0)
                     tgt_ratio = min(TARGET_CAP, max(TARGET_FLOOR, min_hyst_floor, raw_tgt))
                 else:
                     tgt_ratio = max(0.35, min_hyst_floor)
