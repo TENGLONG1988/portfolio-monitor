@@ -139,7 +139,7 @@ def test_zero_lookahead():
 
 
 def test_two_stage_2x_and_split_friction():
-    """验证股息增强 2.0× 两档对照引擎：连续 5 日 >MA60 升档、0.50%/0.20% 区分摩擦与 E3a 最高优先级退出。"""
+    """验证股息增强两档对照引擎：连续 5 日 >MA60 升档、0.50%/0.20% 区分摩擦与 E3a 最高优先级退出。"""
     spots = (
         [100.0 + i for i in range(20)]
         + [80.0]
@@ -265,8 +265,56 @@ def test_render_and_server_registration():
     print("  [PASS] UNIT-REGIME-RENDER-AND-SERVER")
 
 
+def test_17x_panic_guard_and_first_lot_tolerance():
+    """验证股息增强两档升级至 1.7× + 急跌阀门（偏离MA200>=+30%破MA20降档）+ 0→1 首手容差 <=1.3×。"""
+    assert rs.STAGE2_LEV == 1.7, f"expected STAGE2_LEV=1.7, got {rs.STAGE2_LEV}"
+    assert rs.FIRST_LOT_MAX_LEV == 1.3, f"expected FIRST_LOT_MAX_LEV=1.3, got {rs.FIRST_LOT_MAX_LEV}"
+
+    # 1) 验证首手容差：90万遇 100万/手（1.11×<=1.3×）开1手，70万（1.43×>1.3×）守0手
+    dates = _make_dates(45)
+    spots = [6000.0] * 20 + [5000.0] * 10 + [5500.0] * 15
+    spot_map = dict(zip(dates, spots))
+    div_map = {d: 100.0 for d in dates}
+    kw = dict(
+        ic_ann_disc_map={d: 10.0 for d in dates}, pct_win=30, ma_win=5, basis_med_win=3,
+        min_warmup=15, enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+        exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10, ma_confirm_days=5,
+        lev_stage2=1.7, integer_lots=True, ic_mult=200.0,
+    )
+    def _dummy_leg(d0, d1, lev, open_fee_scale=1.0):
+        sub = [d for d in dates if d0 <= d <= d1]
+        return {"nav": [100.0] * len(sub), "max_risk_deg": 40.0, "l1_draws": 0, "min_perm_ratio": 50.0, "liquidated": False}
+
+    r90 = rs.simulate_dividend_enhance_2x(dates, spot_map, div_map, leg_runner=_dummy_leg, account_capital=900_000.0, first_lot_max_lev=1.3, **kw)
+    r70 = rs.simulate_dividend_enhance_2x(dates, spot_map, div_map, leg_runner=_dummy_leg, account_capital=700_000.0, first_lot_max_lev=1.3, **kw)
+    s90 = [s for s in r90["seg_meta"] if s["state"] == "IC_1X"]
+    s70 = [s for s in r70["seg_meta"] if s["state"] == "IC_1X"]
+    assert s90 and s90[0]["lots"] == 1, f"regime 90W should open 1 lot, got {s90}"
+    assert s70 and s70[0]["lots"] == 0, f"regime 70W should stay 0 lots, got {s70}"
+
+    # 2) 验证急跌阀门：疯狂拉升使偏离 MA200 >= +30% 武装后，单日破 MA20 即刻从 IC_HIGH 降回 IC_1X
+    dates2 = _make_dates(90)
+    # 0..24: 100, 25..34: 70 (进场 IC_1X), 35..44: 110 (连5日>MA30 升至 IC_HIGH),
+    # 45..54: 160 (拉升使偏离MA200>=+30% 武装急跌阀, 此时 MA30~125, MA5=160),
+    # 55..89: 145 (跌破 MA5=160 但仍在 MA30~125 上方 -> 精准触发急跌阀门降回 IC_1X)
+    sp2 = [100.0] * 25 + [70.0] * 10 + [110.0] * 10 + [160.0] * 10 + [145.0] * 35
+    sm2 = dict(zip(dates2, sp2))
+    dm2 = {d: 100.0 for d in dates2}
+    r_pg = rs.simulate_dividend_enhance_2x(
+        dates2, sm2, dm2,
+        ic_ann_disc_map={d: 10.0 for d in dates2},
+        pct_win=60, ma_win=30, basis_med_win=3, min_warmup=15,
+        enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+        exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10, ma_confirm_days=5,
+        lev_stage2=1.7, panic_guard=True, panic_ma_win=5, ma200_win=60,
+    )
+    assert r_pg["panic_triggers"] >= 1, f"expected panic_guard to trigger >=1, got {r_pg['events']}"
+    assert any("急跌阀门" in ev["reason"] for ev in r_pg["events"])
+    print("  [PASS] UNIT-REGIME-17X-PANIC-GUARD-AND-FIRST-LOT")
+
+
 if __name__ == "__main__":
-    print("=== 股息增强策略（v2：1.0× 主线 / 2.0× 两档对照）第一性原理单元测试 ===")
+    print("=== 股息增强策略（v2：1.0× 主线 / 1.7× 两档方案）第一性原理单元测试 ===")
     test_entry_basis_median_and_extreme()
     test_exit_ma60_t1_friction_and_reality_gate()
     test_cooldown_hysteresis()
@@ -275,4 +323,5 @@ if __name__ == "__main__":
     test_ext_spot_fail_closed()
     test_dual_pool_term_slope_roll()
     test_render_and_server_registration()
+    test_17x_panic_guard_and_first_lot_tolerance()
     print("=== 闸门结论 === PASS")
