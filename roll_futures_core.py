@@ -48,6 +48,17 @@ MIN_BAND_HI = 0.05           # 高水位 +5% 触发多余利润抽回蓄水池
 MIN_BUBBLE_ARM = 0.30        # 偏离 MA200 >= 30% 武装急跌防线
 MIN_BUBBLE_DISARM = 0.10     # 偏离 MA200 <= 10% 解除急跌防线
 SPOT_WARMUP_ANCHOR = datetime.date(2018, 1, 1)
+# 最小保证金 · 估值共振版（对照曲线：吸纳永久增强左侧估值+贴水共振入场与 MA60 止盈，执行/保证金内核完全一致）
+VAL_SPOT_WARMUP_ANCHOR = datetime.date(2014, 7, 1)
+VAL_PCT_WIN = 1260           # 真 5 年滚动分位窗口
+VAL_MA_WIN = 60              # 止盈退出 MA60
+VAL_BASIS_MED_WIN = 3        # 季月贴水中位窗口
+VAL_ENTER_PCT = 0.25         # 常规左侧低谷分位门槛
+VAL_ENTER_BASIS_ANN = 8.0    # 季月 3 日中位贴水年化共振门槛
+VAL_EXTREME_PCT = 0.10       # 极端深坑无条件兜底分位门槛
+VAL_EXIT_ARM_PCT = 0.65      # 持仓满 20 日后武装止盈分位门槛
+VAL_MIN_HOLD_DAYS = 20       # 最短持仓保护期
+VAL_COOLDOWN_DAYS = 60       # 止盈退出后冷却期
 
 CACHE_FILE = data_path(".roll_futures_cache.json", base_dir=_BASE)
 _CACHE = TTLCache(ttl=1800)
@@ -62,17 +73,18 @@ TOP_COLORS = {
     "CSI500": "var(--rf-csi)",
     "IC_1X": "var(--rf-ic1x)",
     "IC_MIN": "var(--rf-icmin)",
+    "IC_MIN_VAL": "var(--rf-icval)",
 }
-TOP_ORDER = ("CSI500", "IC_1X", "IC_MIN")
+TOP_ORDER = ("CSI500", "IC_1X", "IC_MIN", "IC_MIN_VAL")
 
 RF_CSS = """
 <style>
 .rf-panel{--rf-ic:#0038d1;--rf-if:#b45309;--rf-ih:#047857;--rf-im:#6d4aff;
---rf-csi:#64748b;--rf-ic1x:#0038d1;--rf-icmin:#047857;
+--rf-csi:#64748b;--rf-ic1x:#0038d1;--rf-icmin:#047857;--rf-icval:#d97706;
 background:var(--card);border:1px solid var(--line);border-radius:8px;
 padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}
 html[data-theme="dark"] .rf-panel{--rf-ic:#6b9eff;--rf-if:#fbbf24;--rf-ih:#34d399;--rf-im:#a78bfa;
---rf-csi:#94a3b8;--rf-ic1x:#6b9eff;--rf-icmin:#34d399}
+--rf-csi:#94a3b8;--rf-ic1x:#6b9eff;--rf-icmin:#34d399;--rf-icval:#fbbf24}
 .rf-head{margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
 .rf-head b{font-size:var(--text-heading);font-weight:680;letter-spacing:-.015em;color:var(--ink);display:inline-flex;align-items:center;gap:9px}
 .rf-head b::before{content:"";width:3.5px;height:16px;border-radius:2px;background:var(--futu);display:inline-block}
@@ -91,6 +103,7 @@ color:var(--ink);cursor:pointer;transition:border-color .16s var(--ease),opacity
 .rf-hint{color:var(--faint2);font-size:var(--text-sm);margin:6px 0 14px}
 .rf-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:0 0 14px}
 .rf-metrics.cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.rf-metrics.cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .rf-mcard{position:relative;overflow:hidden;border:1px solid var(--line);border-top:2.5px solid var(--sw);border-radius:7px;padding:14px 16px;
 background:var(--surface);transition:border-color .16s var(--ease)}
 .rf-mcard:hover{border-color:var(--line-strong);border-top-color:var(--sw)}
@@ -147,7 +160,9 @@ font-size:var(--text-sm);color:var(--strong);font-variant-numeric:tabular-nums}
 .rf-live-btn{background:var(--card);color:var(--ink);border:1px solid var(--line-strong);border-radius:6px;
 padding:4px 10px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 .rf-live-btn:hover{border-color:var(--futu);color:var(--futu)}
+@media(max-width:1180px){.rf-metrics.cols-4{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:960px){.rf-metrics.cols-3{grid-template-columns:1fr}}
+@media(max-width:640px){.rf-metrics.cols-4{grid-template-columns:1fr}}
 @media(max-width:720px){.rf-panel{padding:14px 12px}.rf-metrics{grid-template-columns:1fr;gap:10px}
 .rf-chart canvas{height:240px}.pm-range{margin-left:0}}
 </style>
@@ -183,6 +198,18 @@ def _fetch_all():
                         > datetime.timedelta(days=fe.ANCHOR_GAP_DAYS)):
         return None
     out["ic_spot_ext"] = spot_ext
+    spot_ext_5y = dict(cached.get("ic_spot_ext_5y") or {})
+    try:
+        got_ext_5y = fe.fetch_index(SPECS["IC"]["index"], VAL_SPOT_WARMUP_ANCHOR)
+    except Exception:
+        got_ext_5y = None
+    if got_ext_5y:
+        spot_ext_5y.update(got_ext_5y)
+    atxt5 = VAL_SPOT_WARMUP_ANCHOR.isoformat()
+    spot_ext_5y = {d: v for d, v in spot_ext_5y.items() if d >= atxt5}
+    if spot_ext_5y and (datetime.date.fromisoformat(min(spot_ext_5y)) - VAL_SPOT_WARMUP_ANCHOR
+                        <= datetime.timedelta(days=fe.ANCHOR_GAP_DAYS)):
+        out["ic_spot_ext_5y"] = spot_ext_5y
     atomic_write_json(CACHE_FILE, out)
     return out
 
@@ -199,7 +226,7 @@ def _display_term_slope(fut, spot, meta, d, dd, cur_hold, in_roll_window):
     return sig, cands
 
 
-def _compute_ic_top(fut_ic, spot_ic, spot_ext):
+def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
     """计算顶部「滚 IC 贴水超额与最小保证金策略」全历史（2019-07-01 → 最新）对比。"""
     meta_ic = fe.build_meta("IC", fut_ic)
     if not meta_ic:
@@ -408,10 +435,196 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
     if liq_min:
         st_min["calmar"] = None
 
+
+    # 4. 最小保证金 · 估值共振版（50% 本金 · 物理 1 手 · 18% 提保 + 4.5σ 水位线 · 零闲置利息）
+    #    仅将入/出场信号替换为永久增强的左侧估值+贴水共振状态机（严格 T 日收盘 → T+1 收盘执行）
+    val_spot_ready = bool(spot_ext_5y)
+    merged_5y = dict(spot_ext_5y if spot_ext_5y else spot_ext)
+    merged_5y.update(spot_ic)
+    ext5_dates = sorted(merged_5y.keys())
+    sp5_hist = []
+    pct5_map = {}
+    ma60_map = {}
+    for _i, _d in enumerate(ext5_dates):
+        _v = float(merged_5y[_d])
+        sp5_hist.append(_v)
+        _lo = max(0, _i - VAL_PCT_WIN + 1)
+        _win = sp5_hist[_lo:_i + 1]
+        pct5_map[_d] = sum(1 for x in _win if x <= _v) / float(len(_win))
+        _mlo = max(0, _i - VAL_MA_WIN + 1)
+        ma60_map[_d] = sum(sp5_hist[_mlo:_i + 1]) / float(_i - _mlo + 1)
+
+    _near_v, _far_v, _, _ = fe.gap_signals(fut_ic, spot_ic, meta_ic, ic_dates, fe.WINDOW)
+    _disc_hist = []
+    b3_map = {}
+    for _d in ic_dates:
+        _fc = _far_v.get(_d) or _near_v.get(_d)
+        _fp = fe._close_of(fut_ic.get(_fc, {}).get(_d)) if _fc else None
+        _sp = spot_ic.get(_d)
+        _dl = (meta_ic[_fc] - datetime.date.fromisoformat(_d)).days if _fc in meta_ic else 0
+        if _fp and _sp and _dl > 0:
+            _disc_hist.append(fe.ann_discount(_sp, _fp, _dl))
+        else:
+            _disc_hist.append(None)
+        _tail = [x for x in _disc_hist[-VAL_BASIS_MED_WIN:] if x is not None]
+        b3_map[_d] = statistics.median(_tail) if _tail else None
+
+    val_on_arr = []
+    _v_state = 0
+    _v_pending = None
+    _v_hold = 0
+    _v_armed = False
+    _v_cool = 0
+    _v_live_armed = False
+    _v_live_cool = 0
+    for _d in ic_dates:
+        if _v_pending is not None:
+            _v_state = _v_pending
+            if _v_state == 0:
+                _v_hold = 0
+                _v_armed = False
+                _v_cool = VAL_COOLDOWN_DAYS
+            else:
+                _v_hold = 0
+                _v_armed = False
+            _v_pending = None
+        val_on_arr.append(_v_state)
+        _sp = float(spot_ic[_d])
+        _p5 = pct5_map[_d]
+        _m60 = ma60_map[_d]
+        _b3 = b3_map[_d]
+        if _v_state == 0:
+            if _v_cool > 0:
+                _v_cool -= 1
+            else:
+                _c_res = (_p5 <= VAL_ENTER_PCT) and (_b3 is not None and _b3 >= VAL_ENTER_BASIS_ANN)
+                _c_ext = (_p5 <= VAL_EXTREME_PCT)
+                if _c_res or _c_ext:
+                    _v_pending = 1
+        else:
+            _v_hold += 1
+            if _v_hold >= VAL_MIN_HOLD_DAYS and _p5 >= VAL_EXIT_ARM_PCT:
+                _v_armed = True
+            if _v_armed and _sp < _m60:
+                _v_pending = 0
+        _v_live_armed = _v_armed
+        _v_live_cool = _v_cool
+
+    # 按完全一致的 50% 本金 / 物理 1 手 / 18% 维持保证金 / 4.5σ 水位线 / 零闲置利息 模拟 IC_MIN_VAL
+    in_pos_v = 0
+    pos_v = None
+    cur_exp_v = None
+    prev_px_v = None
+    fut_eq_v = 0.0
+    res_v = tot0
+    fee_val = 0.0
+    n_rolls_val = 0
+    n_switches_val = 0
+    vals_val = [100.0]
+    occ_val = [0.0]
+    liq_val = False
+    liq_date_val = None
+    on_days_val = 0
+
+    for i in range(1, len(ic_dates)):
+        d = ic_dates[i]
+        dd = datetime.date.fromisoformat(d)
+        if liq_val:
+            vals_val.append(vals_val[-1])
+            occ_val.append(0.0)
+            continue
+
+        if in_pos_v:
+            px_raw = fe._close_of(fut_ic.get(pos_v, {}).get(d))
+            px = prev_px_v if px_raw is None else px_raw
+            cnot_v = px * mult
+            fut_eq_v += (px - prev_px_v) * mult
+            prev_px_v = px
+            if fut_eq_v <= cnot_v * MIN_MAINT_MARGIN or fut_eq_v <= 0.0:
+                ef = px * mult * FEE_RATE + fe.SLIPPAGE_PTS * mult
+                fut_eq_v -= ef
+                fee_val += ef
+                liq_val = True
+                liq_date_val = d
+                in_pos_v = 0
+                pos_v, cur_exp_v, prev_px_v = None, None, None
+                vals_val.append((fut_eq_v + res_v) / tot0 * 100.0)
+                occ_val.append(0.0)
+                continue
+            if (cur_exp_v - dd).days <= EARLY_DAYS:
+                nxt_sig = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d, dd,
+                                             cur_code=pos_v, slope_thresh=SLOPE_THRESH)
+                nxt = nxt_sig["pick"] if nxt_sig else None
+                npx = fe._close_of(fut_ic.get(nxt, {}).get(d)) if nxt else None
+                if nxt and nxt != pos_v and npx:
+                    rf_cost = (px + npx) * mult * FEE_RATE + 2.0 * fe.SLIPPAGE_PTS * mult
+                    fut_eq_v -= rf_cost
+                    fee_val += rf_cost
+                    n_rolls_val += 1
+                    pos_v, cur_exp_v, prev_px_v = nxt, meta_ic[nxt], npx
+                    cnot_v = npx * mult
+        else:
+            sig_p = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d, dd,
+                                       cur_code=None, slope_thresh=SLOPE_THRESH)
+            px_ref = fe._close_of(fut_ic[sig_p["pick"]][d]) if sig_p else spot_ic[d]
+            cnot_v = px_ref * mult
+
+        t_on_v = val_on_arr[i]
+        if in_pos_v and not t_on_v:
+            ef = prev_px_v * mult * FEE_RATE + fe.SLIPPAGE_PTS * mult
+            fut_eq_v -= ef
+            fee_val += ef
+            res_v += fut_eq_v
+            fut_eq_v = 0.0
+            pos_v, cur_exp_v, prev_px_v = None, None, None
+            in_pos_v = 0
+            n_switches_val += 1
+        elif (not in_pos_v) and t_on_v:
+            sig_p = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d, dd,
+                                       cur_code=None, slope_thresh=SLOPE_THRESH)
+            if sig_p:
+                npx = fe._close_of(fut_ic[sig_p["pick"]][d])
+                cnot_v = npx * mult
+                tot_now_v = fut_eq_v + res_v
+                if tot_now_v > cnot_v * (MIN_MAINT_MARGIN + 0.12):
+                    sig_d = sig_map[d]["vol20"] / math.sqrt(252.0)
+                    tgt = cnot_v * (MIN_MAINT_MARGIN + max(MIN_FLOOR_BUF, MIN_K_SIGMA * sig_d))
+                    xf = min(tgt, res_v)
+                    ef = cnot_v * FEE_RATE + fe.SLIPPAGE_PTS * mult
+                    fut_eq_v = xf - ef
+                    fee_val += ef
+                    res_v -= xf
+                    pos_v, cur_exp_v, prev_px_v = sig_p["pick"], meta_ic[sig_p["pick"]], npx
+                    in_pos_v = 1
+                    n_switches_val += 1
+        elif in_pos_v:
+            sig_d = sig_map[d]["vol20"] / math.sqrt(252.0)
+            tr = MIN_MAINT_MARGIN + max(MIN_FLOOR_BUF, MIN_K_SIGMA * sig_d)
+            tgt, lo, hi = cnot_v * tr, cnot_v * (tr - MIN_BAND_LO), cnot_v * (tr + MIN_BAND_HI)
+            if fut_eq_v < lo:
+                xf = min(tgt - fut_eq_v, max(0.0, res_v))
+                fut_eq_v += xf
+                res_v -= xf
+            elif fut_eq_v > hi:
+                dr = fut_eq_v - tgt
+                fut_eq_v -= dr
+                res_v += dr
+
+        if in_pos_v:
+            on_days_val += 1
+        occ_val.append(fut_eq_v / cnot_v * 100.0 if cnot_v > 0 else 0.0)
+        vals_val.append((fut_eq_v + res_v) / tot0 * 100.0)
+
+    st_val = futures_stats(vals_val, ic_dates, rf=RF, base=100.0)
+    if liq_val:
+        st_val["calmar"] = None
+    avg_occ_val = sum(occ_val) / len(occ_val)
+    on_pct_val = on_days_val / max(1, len(ic_dates) - 1) * 100.0
+
     # 分年度贴水超额对比
     yearly = []
     years = sorted({d[:4] for d in ic_dates})
-    prev_sp_v, prev_1x_v, prev_min_v = 100.0, 100.0, 100.0
+    prev_sp_v, prev_1x_v, prev_min_v, prev_val_v = 100.0, 100.0, 100.0, 100.0
     for yr in years:
         idxs = [i for i, d in enumerate(ic_dates) if d[:4] == yr]
         if not idxs:
@@ -420,6 +633,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
         sp_r = (vals_sp[j] / prev_sp_v - 1.0) * 100.0
         ic1x_r = (vals_1x[j] / prev_1x_v - 1.0) * 100.0
         min_r = (vals_min[j] / prev_min_v - 1.0) * 100.0
+        val_r = (vals_val[j] / prev_val_v - 1.0) * 100.0
         yearly.append({
             "year": yr,
             "spot_ret": sp_r,
@@ -427,8 +641,10 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
             "ic1x_excess": ic1x_r - sp_r,
             "min_ret": min_r,
             "min_excess": min_r - sp_r,
+            "val_ret": val_r,
+            "val_excess": val_r - sp_r,
         })
-        prev_sp_v, prev_1x_v, prev_min_v = vals_sp[j], vals_1x[j], vals_min[j]
+        prev_sp_v, prev_1x_v, prev_min_v, prev_val_v = vals_sp[j], vals_1x[j], vals_min[j], vals_val[j]
 
     last_d = ic_dates[-1]
     last_sig = sig_map[last_d]
@@ -445,6 +661,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
 
     excess_1x = st_1x["ret"] - st_sp["ret"]
     excess_min = st_min["ret"] - st_sp["ret"]
+    excess_val = st_val["ret"] - st_sp["ret"]
     avg_occ = sum(occ_min) / len(occ_min)
 
     lines = {
@@ -478,6 +695,17 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
             "extra_label": "对比指数超额", "extra_val": "{:+.1f}pp".format(excess_min),
             "extra2_label": "展期/启停/费", "extra2_val": "{}/{}次 / ¥{:,.0f}".format(n_rolls_min, n_switches, fee_min),
         },
+        "IC_MIN_VAL": {
+            "key": "IC_MIN_VAL", "label": "最小保证金 · 估值共振版 (50%)", "color": TOP_COLORS["IC_MIN_VAL"], "width": 2.0,
+            "v": vals_val, "ret": st_val["ret"], "ann": st_val["ann"], "mdd": st_val["mdd"],
+            "vol": st_val["vol"], "sharpe": st_val["sharpe"], "calmar": st_val["calmar"],
+            "liquidated": liq_val, "liquidated_date": liq_date_val, "ever_negative": st_val["ever_negative"],
+            "sub": "5Y≤25%+贴水≥8%进 / ≥65%破MA60退 · 持仓 {:.0f}% · 均占 {:.1f}%".format(on_pct_val, avg_occ_val),
+            "badge_cls": "is-blow" if liq_val else "is-bench",
+            "badge_txt": "已强平" if liq_val else ("对照 · 真5Y分位" if val_spot_ready else "对照 · 预热短窗"),
+            "extra_label": "对比指数超额", "extra_val": "{:+.1f}pp".format(excess_val),
+            "extra2_label": "展期/启停/费", "extra2_val": "{}/{}次 / ¥{:,.0f}".format(n_rolls_val, n_switches_val, fee_val),
+        },
     }
 
     return {
@@ -499,6 +727,18 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext):
         "stale_pos_days": stale_pos_days_min,
         "max_consec_stale_days": max_consec_stale_min,
         "tail_consec_stale_days": cur_consec_stale_min,
+        "val_spot_ready": val_spot_ready,
+        "avg_occ_val_pct": avg_occ_val,
+        "on_pct_val": on_pct_val,
+        "live_val": {
+            "on": bool(in_pos_v),
+            "holding": pos_v or "空仓等待",
+            "pct_5y": pct5_map[last_d] * 100.0,
+            "ma60": ma60_map[last_d],
+            "basis_med3": b3_map[last_d],
+            "armed_exit": _v_live_armed,
+            "cooldown_left": _v_live_cool,
+        },
         "live": {
             "date": last_d,
             "spot": last_sig["sp"],
@@ -534,7 +774,8 @@ def _compute_uncached():
     if not data:
         return None
 
-    ic_top = _compute_ic_top(data["IC"]["fut"], data["IC"]["spot"], data["ic_spot_ext"])
+    ic_top = _compute_ic_top(data["IC"]["fut"], data["IC"]["spot"], data["ic_spot_ext"],
+                             spot_ext_5y=data.get("ic_spot_ext_5y"))
     if not ic_top:
         return None
 
@@ -828,7 +1069,8 @@ def _top_metric_cards(ic_top):
             '<div class="rf-mgrid">{body}</div></div>'.format(
                 k=k, c=TOP_COLORS[k], label=L["label"], badge=badge,
                 sub=L["sub"], body=body))
-    return '<div class="rf-metrics cols-3" id="icTopMetrics">' + "".join(cards) + '</div>'
+    cls = "cols-4" if len(ic_top["order"]) == 4 else "cols-3"
+    return '<div class="rf-metrics {}" id="icTopMetrics">' .format(cls) + "".join(cards) + '</div>'
 
 
 def _top_yearly_table(ic_top):
@@ -842,19 +1084,24 @@ def _top_yearly_table(ic_top):
             '<td class="{c2}">{ic1x:+.1f}%</td>'
             '<td class="{c3}">{ex1x:+.1f}pp</td>'
             '<td class="{c4}">{mn:+.1f}%</td>'
-            '<td class="{c5}">{exmn:+.1f}pp</td></tr>'.format(
+            '<td class="{c5}">{exmn:+.1f}pp</td>'
+            '<td class="{c6}">{vr:+.1f}%</td>'
+            '<td class="{c7}">{exv:+.1f}pp</td></tr>'.format(
                 yr=y["year"],
                 c1=_cls(y["spot_ret"]), sp=y["spot_ret"],
                 c2=_cls(y["ic1x_ret"]), ic1x=y["ic1x_ret"],
                 c3=_cls(y["ic1x_excess"]), ex1x=y["ic1x_excess"],
                 c4=_cls(y["min_ret"]), mn=y["min_ret"],
                 c5=_cls(y["min_excess"]), exmn=y["min_excess"],
+                c6=_cls(y.get("val_ret", 0.0)), vr=y.get("val_ret", 0.0),
+                c7=_cls(y.get("val_excess", 0.0)), exv=y.get("val_excess", 0.0),
             )
         )
     return (
         '<div class="rf-table-wrap"><table class="rf-table" id="icTopTable">'
         '<thead><tr><th>年度</th><th>中证 500</th><th>滚 IC 1.0×</th>'
-        '<th>实际贴水超额</th><th>最小保证金 (50%)</th><th>策略相对指数</th></tr></thead>'
+        '<th>实际贴水超额</th><th>最小保证金 (50%)</th><th>趋势相对指数</th>' 
+        '<th>估值共振 (50%)</th><th>估值相对指数</th></tr></thead>'
         '<tbody>' + "".join(rows) + '</tbody></table></div>'
     )
 
@@ -871,12 +1118,17 @@ def _render_top_section(ic_top):
 
     live = ic_top["live"]
     pos_txt = "持仓滚 IC（{}）".format(live["holding"]) if live["on"] else "空仓避险（0 保证金占用）"
+    lv = ic_top.get("live_val") or {}
+    val_pos_txt = "持仓滚 IC（{}）".format(lv.get("holding", "—")) if lv.get("on") else "空仓等待低谷共振"
+    val_b3 = "{:+.1f}%".format(lv["basis_med3"]) if lv.get("basis_med3") is not None else "—"
     arm_txt = "已武装（偏离曾≥30%，破MA20次日撤离）" if live["bubble_armed"] else "待命（正常MA200 5日防线）"
     risk = (
         '<b>最小保证金策略实时状态与 20 年零强平验证（截至 {d}）</b>'
         '<div>当前信号：<b>{pos}</b> · 急跌防线：<b>{arm}</b> · '
         '中证500 {sp:,.1f}（MA20 {ma20:,.1f} / MA200 {ma200:,.1f} / 偏离 {bias:+.1f}%）· '
         '动态期货水位线：<b>{wl:.1f}%</b>（20日年化波动 {vol:.1f}%）</div>'
+        '<div>对照「估值共振版」：<b>{vpos}</b> · 真5Y分位 <b>{vpct:.1f}%</b> · ' 
+        '季月3日中位贴水 <b>{vb3}</b> · MA60 {vma:,.1f}（进 ≤25%+贴水≥8% 或 ≤10% / 满20日≥65%破MA60退，冷却60日）</div>'
         '<div class="warn">2007–2026 中证 500 全历史 329 个滚动入场日（18% 提保 + 盘中最低价）实测：'
         '绝对零强平底线 42% 本金，本页采用 50% 稳健上限（留 8pp 缓冲）、全周期期货平均占用仅 {occ:.1f}%、不含闲置现金利息。'
         '注：2015 年千股跌停流动性冻结等极端情形仍存在次日成交滑点扩大的残余风险。</div>'
@@ -884,13 +1136,16 @@ def _render_top_section(ic_top):
         d=live["date"], pos=pos_txt, arm=arm_txt,
         sp=live["spot"], ma20=live["ma20"], ma200=live["ma200"], bias=live["bias_pct"],
         wl=live["waterline_pct"], vol=live["vol20_pct"], occ=ic_top["avg_occ_pct"],
+        vpos=val_pos_txt, vpct=lv.get("pct_5y", 0.0), vb3=val_b3, vma=lv.get("ma60", 0.0),
     )
 
     note = (
         "IC 全历史窗口 {start} → {end}（{pts} 个交易日，MA200/Vol20 从 2018-01-01 现货预热，零前视偏差）· "
         "「滚 IC 1.0×」按起点名义价值 ¥{cash0:,.0f} 配足全额本金；「最小保证金策略」按 50% 上限 ¥{tot0:,.0f} 建仓，"
         "触发「高估偏离≥30%武装破MA20次日撤」或「连续5日破MA200次日撤」时全额平仓回流蓄水池，待连续5日站上MA200且站上MA20次日买回；"
-        "两条期货曲线均不含闲置现金利息、单边万 {fee:.2f} + 每腿 1.0 点滑点。"
+        "新增「估值共振版」对照曲线复用完全相同的 50% 本金、物理 1 手、18% 提保 + 4.5σ 动态水位线与零闲置利息底座，"
+        "仅将入/出场替换为永久增强的左侧估值+贴水共振状态机（5Y 分位预热自 2014-07-01）；"
+        "三条期货曲线均不含闲置现金利息、单边万 {fee:.2f} + 每腿 1.0 点滑点。"
     ).format(
         start=dates[0], end=dates[-1], pts=len(dates),
         cash0=ic_top["cash0"], tot0=ic_top["tot0"], fee=FEE_RATE * 10000,
