@@ -31,3 +31,35 @@ preview/
 deploy/.env
 .alert_watchdog_state.json
 backups/
+
+# 安全与隐私护城河（密钥、私有持仓、凭证与个人财务导出，永不入库）
+.env
+.env.*
+!.env.example
+!deploy/.env.example
+*.pem
+*.key
+credentials*.json
+*secret*
+*token*
+*position*private*
+deploy/broker_positions.json
+!deploy/broker_positions.sample.json
+!SECURITY_PRIVACY.md
+
+# 本地个人财务导出（税务、支付宝、银行对账单、账单与导出文件）
+*tax*.csv
+*tax*.xlsx
+*tax*.pdf
+*alipay*.csv
+*alipay*.xlsx
+*alipay*.pdf
+*bank*statement*.csv
+*bank*statement*.xlsx
+*bank*statement*.pdf
+*bill*.csv
+*bill*.xlsx
+*bill*.pdf
+*export*.csv
+*export*.xlsx
+*export*.pdf
