@@ -627,14 +627,14 @@ def _eval_usd_bond(ubd):
 
 
 def _eval_perm_regime(pr):
-    """监控「永久增强两档 2.0× 实盘方案」四态信号、MA60 5日计数、整数手定仓与节前提保风控。"""
+    """监控「永久增强两档 1.7× 实盘方案」三态信号、MA60 5日计数、急跌阀与整数手定仓（含0→1首手≤1.3×容差）。"""
     if not pr or not isinstance(pr.get("latest"), dict):
         return [], []
     lt = pr["latest"]
     hist = []
-    stage_cn = {"PERMANENT": "纯永久防守", "IC_1X": "左侧 1.0× 底仓", "IC_HIGH": "右侧 2.0× 满载"}
+    stage_cn = {"PERMANENT": "纯永久防守", "IC_1X": "左侧 1.0× 底仓", "IC_HIGH": "右侧 1.7× 满载"}
     for ev in (pr.get("events") or [])[-4:]:
-        t = "永久增强 2.0×：{} → {}".format(
+        t = "永久增强 1.7×：{} → {}".format(
             stage_cn.get(ev.get("from"), ev.get("from")),
             stage_cn.get(ev.get("to"), ev.get("to")),
         )
@@ -644,7 +644,7 @@ def _eval_perm_regime(pr):
         )
         hist.append({
             "id": "{}|perm_regime|{}->{}".format(ev.get("exec_date") or "", ev.get("from"), ev.get("to")),
-            "date": ev.get("exec_date") or "", "cat": "perm_regime", "module": "永久增强2×",
+            "date": ev.get("exec_date") or "", "cat": "perm_regime", "module": "永久增强1.7×",
             "link": "/perm-regime", "level": "action", "title": t, "detail": det,
         })
 
@@ -667,12 +667,12 @@ def _eval_perm_regime(pr):
 
     if pto:
         if pto == "IC_1X" and st == "PERMANENT":
-            title = "明日 T+1 切入左侧 1.0× 底仓（永久增强 2.0× 实盘）"
-            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC，35% 现钱全放期货户 + 65% 去短债 3 资产永久。".format(
+            title = "明日 T+1 切入左侧 1.0× 底仓（永久增强 1.7× 实盘）"
+            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC（floor=0 但单手/总权益≤1.3×时允许开1手），35% 现钱全放期货户 + 65% 去短债 3 资产永久。".format(
                 prsn, lot_w)
         elif pto == "IC_HIGH":
-            title = "明日 T+1 升至右侧 2.0× 满载（永久增强 2.0× 实盘）"
-            detail = "{}；按 floor(实时总权益×2.0/{:.1f}万) 定仓（严禁按初始本金翻倍，建议资金≥{:.0f}万），70% 现钱全放期货户抗 18% 提保。".format(
+            title = "明日 T+1 升至右侧 1.7× 满载（永久增强 1.7× 实盘）"
+            detail = "{}；按 floor(实时总权益×1.7/{:.1f}万) 定仓（严禁按初始本金翻倍，常规多手建议≥{:.0f}万），约 59.5% 现钱全放期货户抗 18% 提保 + 4.5σ 水线。".format(
                 prsn, lot_w, mc_w)
         elif pto == "IC_1X" and st == "IC_HIGH":
             title = "明日 T+1 降杠杆回 1.0× 底仓（连续 {} 日破 MA60）".format(cd_d)
@@ -682,12 +682,12 @@ def _eval_perm_regime(pr):
             title = "明日 T+1 全部退出 IC 回 100% 永久组合（止盈归防）"
             detail = "{}；平掉全部 IC 合约并买回 4 资产永久投资组合，进入 60 交易日冷却期。".format(prsn)
         item = {
-            "key": "perm_regime", "cat": "perm_regime", "module": "永久增强2×", "link": "/perm-regime",
+            "key": "perm_regime", "cat": "perm_regime", "module": "永久增强1.7×", "link": "/perm-regime",
             "level": "action", "date": dt, "title": title, "detail": detail,
         }
         hist.append({
             "id": "{}|perm_regime_sig|{}->{}".format(dt, st, pto),
-            "date": dt, "cat": "perm_regime", "module": "永久增强2×", "link": "/perm-regime",
+            "date": dt, "cat": "perm_regime", "module": "永久增强1.7×", "link": "/perm-regime",
             "level": "action", "title": title, "detail": detail,
         })
         return [item], hist
@@ -695,7 +695,7 @@ def _eval_perm_regime(pr):
     # 临近状态预警
     if st == "PERMANENT" and cd_left == 0 and pct <= 30.0:
         return [{
-            "key": "perm_regime", "cat": "perm_regime", "module": "永久增强2×", "link": "/perm-regime",
+            "key": "perm_regime", "cat": "perm_regime", "module": "永久增强1.7×", "link": "/perm-regime",
             "level": "watch", "date": dt,
             "title": "永久增强临近左侧 1.0× 进场区（5Y分位 {:.1f}%）".format(pct),
             "detail": "中证500 {:.1f}（MA60 {:.1f}），IC 3日中位贴水 {}（门槛 ≤25% 且 ≥+8.0%，或 ≤10% 兜底）；当前单手 IC ≈ {:.1f} 万。".format(
@@ -703,29 +703,29 @@ def _eval_perm_regime(pr):
         }], hist
     if st == "IC_1X" and abv >= max(1, cd_d - 2):
         return [{
-            "key": "perm_regime", "cat": "perm_regime", "module": "永久增强2×", "link": "/perm-regime",
+            "key": "perm_regime", "cat": "perm_regime", "module": "永久增强1.7×", "link": "/perm-regime",
             "level": "watch", "date": dt,
-            "title": "永久增强已连续 {}/{} 日站上 MA60，临近升至 2.0×".format(abv, cd_d),
-            "detail": "提前核查账户实时权益能否按 floor(权益×2.0/{:.1f}万) 开出目标手数，并备足 70% 现钱直放期货户。".format(lot_w),
+            "title": "永久增强已连续 {}/{} 日站上 MA60，临近升至 1.7×".format(abv, cd_d),
+            "detail": "提前核查账户实时权益能否按 floor(权益×1.7/{:.1f}万) 开出目标手数，并备足约 59.5% 现钱直放期货户。".format(lot_w),
         }], hist
     if st == "IC_HIGH" and (armed or blw >= max(1, cd_d - 2)):
         reason_w = "已过 65% 止盈开关（任意 1 日破 MA60 全退）" if armed else "已连续 {}/{} 日破 MA60（满 {} 日降回 1.0×）".format(blw, cd_d, cd_d)
         return [{
-            "key": "perm_regime", "cat": "perm_regime", "module": "永久增强2×", "link": "/perm-regime",
+            "key": "perm_regime", "cat": "perm_regime", "module": "永久增强1.7×", "link": "/perm-regime",
             "level": "watch", "date": dt,
-            "title": "永久增强 2.0× 临近风控/止盈动作",
-            "detail": "{}；中证500 {:.1f} vs MA60 {:.1f}（5Y分位 {:.1f}%）。节前或提保 +3% 时确保 70% 现钱全在期货户。".format(
+            "title": "永久增强 1.7× 临近风控/止盈动作",
+            "detail": "{}；中证500 {:.1f} vs MA60 {:.1f}（5Y分位 {:.1f}%）。节前或提保 +3% 时确保约 59.5% 现钱全在期货户。".format(
                 reason_w, sp, ma, pct),
         }], hist
 
     # 正常持有
     if st == "IC_HIGH":
-        title = "永久增强右侧 2.0× 持有中，今日无调仓指令"
+        title = "永久增强右侧 1.7× 持有中，今日无调仓指令"
         detail = "中证500 {:.1f}（MA60 {:.1f}，5Y分位 {:.1f}%）；保持 35% 名义现钱全放期货户（18% 提保下可抗盘中 -20.7%），连续 5 日破 MA60 降回 1.0×。".format(
             sp, ma, pct)
     elif st == "IC_1X":
         title = "永久增强左侧 1.0× 底仓持有中，今日无调仓指令"
-        detail = "中证500 {:.1f}（MA60 {:.1f}，5Y分位 {:.1f}%，站上 MA60 {}/{} 日）；满 {} 日后 T+1 升至 2.0×。".format(
+        detail = "中证500 {:.1f}（MA60 {:.1f}，5Y分位 {:.1f}%，站上 MA60 {}/{} 日）；满 {} 日后 T+1 升至 1.7×。".format(
             sp, ma, pct, abv, cd_d, cd_d)
     else:
         cd_txt = "（冷却期剩 {} 日）".format(cd_left) if cd_left > 0 else ""
@@ -733,7 +733,7 @@ def _eval_perm_regime(pr):
         detail = "中证500 {:.1f}，真 5Y 分位 {:.1f}%（进场 ≤25% 且贴水 ≥+8%，当前 {}）{}；单手 IC ≈ {:.1f} 万。".format(
             sp, pct, disc_txt, cd_txt, lot_w)
     return [{
-        "key": "perm_regime", "cat": "perm_regime", "module": "永久增强2×", "link": "/perm-regime",
+        "key": "perm_regime", "cat": "perm_regime", "module": "永久增强1.7×", "link": "/perm-regime",
         "level": "ok", "date": dt, "title": title, "detail": detail,
     }], hist
 
@@ -778,7 +778,7 @@ def _eval_dividend_enhance(dr):
         prsn = pend.get("reason") or ""
         if pto == "IC_DUAL":
             title = "明日 T+1 切入进攻态（股息增强 1.0× 主线）"
-            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC（term_slope 提前 3 日换月），35% 现钱放期货户 + 65% 去短债 3 资产永久（≥300万可参考 2.0× 两档）。".format(
+            detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC（floor=0 但单手/总权益≤1.3×允许开1手；term_slope 提前 3 日换月），35% 现钱放期货户 + 65% 去短债 3 资产永久（≥250万可参考 1.7× 两档+急跌阀）。".format(
                 prsn, lot_w)
         else:
             title = "明日 T+1 退出 IC 切回 100% 股息率 D8（止盈归防）"
@@ -799,7 +799,7 @@ def _eval_dividend_enhance(dr):
             "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
             "level": "watch", "date": dt,
             "title": "股息增强临近低谷进场区（真 5Y 分位 {:.1f}%）".format(pct),
-            "detail": "中证500 {:.1f}（MA60 {:.1f}），IC 3日中位贴水 {}（门槛 ≤25% 且 ≥+8.0%，或 ≤10% 兜底）；当前 1 手 IC ≈ {:.1f} 万（150–250万建议1.0×，≥300万可对照2.0×）。".format(
+            "detail": "中证500 {:.1f}（MA60 {:.1f}），IC 3日中位贴水 {}（门槛 ≤25% 且 ≥+8.0%，或 ≤10% 兜底）；当前 1 手 IC ≈ {:.1f} 万（90–149万首手≤1.3×可开1手，150–249万建议1.0×，≥250万可对照1.7×两档）。".format(
                 sp, ma, disc_txt, lot_w),
         }], hist
     if active == "IC_DUAL" and armed:
