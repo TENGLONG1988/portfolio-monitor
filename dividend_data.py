@@ -631,6 +631,6 @@ def load_data(force=False, allow_network=True, max_age_days=CACHE_MAX_AGE_DAYS):
             return {"stale": True,
                     "reason": "磁盘缓存缺失或已超过 {} 天有效期".format(max_age_days)}
         try:
-            return rebuild_all()
+            return rebuild_all(use_raw=False)
         except Exception as exc:
             return {"stale": True, "reason": str(exc)}
