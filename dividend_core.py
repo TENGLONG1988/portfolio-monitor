@@ -35,6 +35,7 @@ STOCK_CAP = 0.04
 INDUSTRY_CAP = 0.20
 FEE_RATE = 0.00025           # 买卖双边券商佣金（万 2.5）
 STAMP_TAX = 0.0005           # A 股卖出印花税（万 5）
+DELIST_LIMIT_DOWN_HAIRCUT = 0.50  # 退市最后交易日若一字跌停封死无法成交，按收盘价 50% 折价保守强平（模拟老三板折损）
 SLIPPAGE = 0.0015            # 单边滑点与盘口冲击成本（0.15%）
 DIV_TAX_ULTRA_SHORT = 0.20   # 持股 <= 30 自然日红利税（20%，卖出时补扣）
 DIV_TAX_SHORT = 0.10         # 持股 31~365 自然日红利税（10%，卖出时补扣；满 1 年免税）
@@ -88,7 +89,7 @@ NOTES = [
     "准入排雷：连续现金分红 >= 5 年（仅计已完结财年），剔除 ST/退市、股息率 > 15%、3 倍异常特别分红及非金融资产负债率 > 65% 的标的。",
     "仓位与再平衡：按「股息率 / 120日波动率」降序选满 25 只，单股 <= 4%、一级行业 <= 20%；每季初用分红现金按低波权重（1/Vol120）再平衡（偏离 > 1.5% 触发）。",
     "执行与税费：信号日盘后判定、严格次日执行（含涨跌停不可成交保护与单边 0.15% 滑点）；财报严格取公告次日可见（零盘后前视）；计双边万 2.5 佣金、卖出万 5 印花税及卖出时结算的差异化红利税（≤30天20% / 31~365天10% / >1年免税）。",
-    "数据边界：回测已纳入全部历史 ST 股前期数据，并按官方风险警示公告日（notice < day）做 Point-in-Time 戴帽清仓与 5% 跌停板约束（消除 ST 前视偏差）；已纳入北交所 920xxx 与历史高息退市 A 股（退市末日强制清仓、不留僵尸持仓），幸存者偏差已消除，回测仅供参考。",
+    "数据边界：回测已纳入全部历史 ST 股前期数据，并按官方风险警示公告日（notice < day）做 Point-in-Time 戴帽清仓与 5% 跌停板约束（消除 ST 前视偏差）；已纳入北交所 920xxx 与历史高息退市 A 股（退市末日若跌停封死按 50% 折价强平、未跌停按末日收盘价强平，不留僵尸持仓），幸存者偏差已消除，回测仅供参考。",
 ]
 
 
@@ -138,9 +139,18 @@ def survivorship_audit(uni, st_events=None):
     bse_count = sum(1 for s in stocks if str(s.get("code", "")).startswith(("4", "8", "92")))
     delisted_count = sum(1 for s in stocks if s.get("delisted"))
     st_stocks = [s for s in stocks if _is_st(s.get("name", ""))]
+    st_codes_set = {s.get("code") for s in st_stocks}
+    active_st_stocks = [s for s in st_stocks if not s.get("delisted")]
+    delisted_st_stocks = [s for s in st_stocks if s.get("delisted")]
     st_count = len(st_stocks)
     st_events = st_events or {}
     pit_covered = sum(1 for s in st_stocks if st_events.get(s.get("code")))
+    active_st_covered = sum(1 for s in active_st_stocks if st_events.get(s.get("code")))
+    delisted_st_covered = sum(1 for s in delisted_st_stocks if st_events.get(s.get("code")))
+    formerly_st_covered = sum(
+        1 for s in stocks
+        if s.get("code") not in st_codes_set and st_events.get(s.get("code"))
+    )
     excluded_pct = round(excluded_no_price / candidate_total * 100.0, 2) if candidate_total else 0.0
     st_pct = round(st_count / active_count * 100.0, 2) if active_count else 0.0
     return {
@@ -154,12 +164,21 @@ def survivorship_audit(uni, st_events=None):
         "st_ratio_pct": st_pct,
         "pit_st_enabled": True,
         "pit_st_covered": pit_covered,
-        "has_survivorship_bias": bool(excluded_no_price > 0 or delisted_count == 0),
+        "active_st_count": len(active_st_stocks),
+        "active_st_covered": active_st_covered,
+        "delisted_st_count": len(delisted_st_stocks),
+        "delisted_st_covered": delisted_st_covered,
+        "formerly_st_covered": formerly_st_covered,
+        "has_survivorship_bias": bool(excluded_no_price > 0 or delisted_count == 0 or pit_covered < st_count),
         "note": (
             "样本池共 {} 只（含北交所 {} 只、历史已退市 {} 只，缺日线 {} 只/{:.2f}%）；"
-            "ST/退市风险股 {} 只（{:.2f}%）已全部纳入历史回测（PIT 公告覆盖 {}/{}，戴帽次日强制清仓，退市末日强制结算）。"
+            "ST/退市风险股 {} 只（{:.2f}%）已全部纳入历史回测（PIT 公告覆盖 {}/{}，在市 {}/{}、退市 {}/{}、曾ST已摘帽 {} 只；"
+            "戴帽次日强制清仓，退市末日跌停按 50% 折价强平）。"
             .format(active_count, bse_count, delisted_count, excluded_no_price, excluded_pct,
-                    st_count, st_pct, pit_covered, st_count)
+                    st_count, st_pct, pit_covered, st_count,
+                    active_st_covered, len(active_st_stocks),
+                    delisted_st_covered, len(delisted_st_stocks),
+                    formerly_st_covered)
         ),
     }
 
@@ -672,13 +691,18 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
                 _exec_rebal(d, px, prev_px_map, total)
 
         sold_today = False
-        # 退市股在最后交易日强制结算清仓，避免已退市标的永久占用槽位与僵尸估值
+        # 退市股在最后交易日强制结算清仓，避免已退市标的永久占用槽位与僵尸估值；
+        # 若最后交易日跌停封死无法正常成交，按 50% 折价保守强平（模拟老三板流动折损，杜绝乐观偏差）
         for code in list(shares):
             if code in delisted_set and d == last_trade_day.get(code) and code in px:
                 y_del, _, _, _ = _eval_div_state(vis_tl[code], d, px[code],
                                                  p["max_yield"], p["spike_ratio"])
                 pending_sells.pop(code, None)
-                _exec_sell(d, code, px[code], "退市最后交易日强制清仓", y_del)
+                if _is_limit_down(code, px[code], prev_px_map.get(code), d):
+                    settle_px = px[code] * (1.0 - DELIST_LIMIT_DOWN_HAIRCUT)
+                    _exec_sell(d, code, settle_px, "退市末日跌停折价强平", y_del)
+                else:
+                    _exec_sell(d, code, px[code], "退市最后交易日强制清仓", y_del)
                 sold_today = True
 
         for code in list(shares):
