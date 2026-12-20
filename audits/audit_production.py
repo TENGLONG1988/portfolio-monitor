@@ -3,6 +3,7 @@
 """生产工程化回归审计（鉴权、安全头、主动告警、原子备份、实盘对账、PIT ST 时间线）。"""
 import base64
 import json
+import lzma
 import os
 import sys
 import tempfile
@@ -259,6 +260,35 @@ def test_dividend_daily_update():
         dc._CACHE.clear()
         dc._CACHE_META.clear()
         dc._CACHE_META.update(old_meta)
+        dd._MEM.clear()
+        dd._MEM.update(old_mem)
+
+    # 4. 预压缩缓存 .dividend_cache.json.xz 回退读取（部署减包）：明文缺失时可按指纹定位并解析
+    old_path = dd.CACHE_PATH
+    old_mem = dict(dd._MEM)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            fake_json = os.path.join(td, ".dividend_cache.json")
+            payload = {"price_end": today.isoformat(), "prices": {"000001": {"2026-12-18": 10.0}},
+                       "divs": {}, "fin": {}, "debt": {}}
+            with lzma.open(fake_json + ".xz", "wb") as f:
+                f.write(json.dumps(payload).encode("utf-8"))
+            dd.CACHE_PATH = fake_json
+            xz_ok = (
+                dd._existing_cache_path() == fake_json + ".xz"
+                and dd._read_cache_disk() == payload
+                and dd._disk_sig() is not None
+            )
+            # 明文重新出现时优先明文（不回退旧 xz）
+            with open(fake_json, "w", encoding="utf-8") as f:
+                json.dump({"price_end": today.isoformat(), "plain": True}, f)
+            dd._MEM["data"] = None
+            plain_ok = (dd._existing_cache_path() == fake_json
+                        and dd._read_cache_disk().get("plain") is True
+                        and dd._disk_sig() == dd._disk_sig(fake_json))
+            check("PROD-DIV-CACHE-XZ", xz_ok and plain_ok, f"xz={xz_ok} plain={plain_ok}")
+    finally:
+        dd.CACHE_PATH = old_path
         dd._MEM.clear()
         dd._MEM.update(old_mem)
 

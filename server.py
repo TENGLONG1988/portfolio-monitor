@@ -928,7 +928,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             uni = dv.dd.load_universe()
             sa = dv.survivorship_audit(uni, dv.dd.load_st_events())
-            _cache_p = dv.dd.CACHE_PATH
+            _cache_p = dv.dd._existing_cache_path()
             try:
                 _cache_mtime = time.strftime(
                     "%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(_cache_p)))

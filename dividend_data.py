@@ -30,6 +30,7 @@
 """
 import datetime
 import json
+import lzma
 import os
 import threading
 import time
@@ -576,9 +577,33 @@ def load_universe():
     return d
 
 
+def _existing_cache_path():
+    """返回当前实际存在的磁盘缓存路径：优先明文 .json，其次预压缩 .json.xz（部署减小上传体积用）。"""
+    if os.path.exists(CACHE_PATH):
+        return CACHE_PATH
+    xz = CACHE_PATH + ".xz"
+    if os.path.exists(xz):
+        return xz
+    return CACHE_PATH
+
+
+def _read_cache_disk():
+    """读取磁盘缓存：明文 JSON 优先，缺失时回退读取 lzma 压缩的 .json.xz；失败返回 None（fail-closed）。"""
+    try:
+        if os.path.exists(CACHE_PATH):
+            return read_json(CACHE_PATH)
+        xz = CACHE_PATH + ".xz"
+        if os.path.exists(xz):
+            with lzma.open(xz, "rb") as f:
+                return json.load(f)
+    except Exception:
+        return None
+    return None
+
+
 def _disk_sig(path=None):
     """返回磁盘缓存文件的轻量指纹 (mtime_ns, size, ino)，用于 O(1) 检测外部进程刷新。"""
-    target = path or CACHE_PATH
+    target = path or _existing_cache_path()
     try:
         st = os.stat(target)
         return (st.st_mtime_ns, st.st_size, st.st_ino)
@@ -633,14 +658,14 @@ def load_data(force=False, allow_network=True, max_age_days=CACHE_MAX_AGE_DAYS):
     """
     with _LOCK:
         now = time.time()
-        cur_sig = _disk_sig(CACHE_PATH)
+        cur_sig = _disk_sig()
         if (not force and _MEM["data"] and now - _MEM["ts"] < _TTL
                 and _MEM.get("sig") == cur_sig
                 and _is_fresh(_MEM["data"], max_age_days)):
             return _MEM["data"]
         uni = load_universe()
         codes = [s["code"] for s in uni["stocks"]]
-        disk = read_json(CACHE_PATH)
+        disk = _read_cache_disk()
         if not force and _valid(disk, codes) and _is_fresh(disk, max_age_days):
             _MEM["data"], _MEM["ts"], _MEM["sig"] = disk, now, cur_sig
             return disk
