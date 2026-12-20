@@ -2,21 +2,21 @@
 # -*- coding: utf-8 -*-
 """「股息增强」策略引擎（/regime）：常态持有股息率策略 D8，中证 500 进入低谷区切换至「滚 IC + 去短债 3 资产永久双池」。
 
-经全周期消融对比（V0 → V1 → V2 → V2b → V3 → V4）+ 18% 提保压测 + 整数手定仓 + 红蓝对抗门禁审计定稿
+经全周期消融对比（V0 → V1 → V2 → V2b → V3 → V4）+ 18% 提保/4.5σ 压测 + 整数手定仓 + 红蓝对抗门禁审计定稿
 （详见 docs/strategies/dividend_enhance_v2_research.md）：
-1. 实盘主线（V2b · 单档 1.0×，适配 150–250 万及稳健优先资金）：
+1. 实盘主线（V2b · 单档 1.0×，适配 150–250 万及稳健优先资金；90–149 万低谷可通过 0→1 首手 ≤1.3× 容差开 1 手）：
    - 防守态（DIVIDEND，常态）：满仓执行股息率策略 D8（高股息防守复利）。
    - 进攻态（IC_DUAL，低谷）：按当期总资金独立复位 1.0× 名义切入「IC（term_slope + 提前 3 日换月）+ 去短债 3 资产永久底仓」
      （35% 期货保证金现金垫常驻期货户 + 65% 去短债 3 资产 ETF：513500 1/6、513100 1/6、511260 1/3、518880 1/3，511010 = 0%）。
-2. 两档弹性对照（V4 · 对称 5 日 MA60 两档 1.0× → 2.0×，适配 ≥ 300 万高弹性资金）：
-   - 处于左侧 1.0× 底仓且连续 5 个交易日收盘 > MA60 → T+1 升至 2.0×（70% 期货户 + 30% 3 资产 ETF，档内摩擦 0.20%）；
-   - 处于右侧 2.0× 且连续 5 个交易日收盘 < MA60 → T+1 对称降回 1.0×；
+2. 两档实盘方案（V4 · 对称 5 日 MA60 两档 1.0× → 1.7× + 18% 提保/4.5σ + 急跌阀，常规多手建议 ≥ 250 万）：
+   - 处于左侧 1.0× 底仓且连续 5 个交易日收盘 > MA60 → T+1 升至 1.7×（约 59.5% 期货户 + 40.5% 3 资产 ETF，档内摩擦 0.20%）；
+   - 处于右侧 1.7× 且连续 5 个交易日收盘 < MA60（或偏离 MA200 >= +30% 武装后破 MA20 急跌阀）→ T+1 对称降回 1.0×；
    - 最高优先级退出（E3a）：持仓满 20 交易日且真 5 年分位 >= 65% 开启止盈开关，此后任意 1 日收盘 < MA60 立即 T+1 退出回 D8。
 3. 严格因果、真 5 年分位 Fail-Closed 与现实放行门：
    - 扩展拉取自 2014-07-01 起的中证 500 现货计算真 5 年滚动分位（PCT_WIN=1260），拉取失败或缺失锚点即 fail-closed 拒出；
    - t 日收盘触发信号，严格于次一交易日 t+1 收盘执行换仓（零同日收盘前视）；
-   - 防守⇄进攻完整切换扣 0.50% 双边摩擦，进攻态内 1.0×⇄2.0× 扣 0.20% 摩擦；
-   - 页面同步展示「1.0× 主线」与「2.0× 两档对照」相对真实股息率 D8 的独立现实放行门，由实盘 D8 净值直接裁决。
+   - 防守⇄进攻完整切换扣 0.50% 双边摩擦，进攻态内 1.0×⇄1.7× 扣 0.20% 摩擦；
+   - 页面同步展示「1.0× 主线」与「1.7× 两档方案」相对真实股息率 D8 的独立现实放行门，由实盘 D8 净值直接裁决。
 """
 import datetime
 import math
@@ -49,11 +49,16 @@ EXIT_ARM_PCT = 0.65            # 出场启动开关：真 5 年分位 >= 65% 开
 MIN_HOLD_DAYS = 20             # 最小持仓天数（防入场初期噪声）
 COOLDOWN_DAYS = 60             # 退出后冷却期（交易日，约 1 季度）
 SWITCH_FRICTION = 0.0050       # 防守⇄进攻完整切换保守双边摩擦（0.50%，含股息股印花税/冲击）
-STAGE_SWITCH_FRICTION = 0.0020 # 进攻态内 1.0×⇄2.0× 升降档双边摩擦（0.20%，仅 ETF+IC）
+STAGE_SWITCH_FRICTION = 0.0020 # 进攻态内 1.0×⇄1.7× 升降档双边摩擦（0.20%，仅 ETF+IC）
 STAGE1_LEV = 1.0
-STAGE2_LEV = 2.0
+STAGE2_LEV = 1.7               # 18% 提保 + 4.5σ 动态水线 + 急跌阀压测下守住 >=10% ETF 余粮的实盘两档上限
+FIRST_LOT_MAX_LEV = 1.3        # 0→1 首手容差：总权益略低于1手名义但实际杠杆 <= 1.3× 时允许开1手（>=1手仍严格 floor）
+PANIC_MA_WIN = 20              # 急跌阀门短均线窗口
+PANIC_MA200_WIN = 200          # 偏离度锚定均线窗口
+PANIC_BUBBLE_ARM = 0.30        # 偏离 MA200 >= +30% 武装急跌阀门
+PANIC_BUBBLE_DISARM = 0.10     # 偏离 MA200 <= +10% 解除急跌阀门
 MIN_CAPITAL_1X_WAN = 150.0
-MIN_CAPITAL_2X_WAN = 300.0
+MIN_CAPITAL_2X_WAN = 250.0
 EXT_SPOT_START = datetime.date(2014, 7, 1)
 
 # 进攻态去短债 3 资产永久底仓（期货 35% 现金垫已替代 511010 短债/现金腿）
@@ -464,8 +469,14 @@ def simulate_dividend_enhance_2x(
     integer_lots=False,
     account_capital=2_000_000.0,
     ic_mult=200.0,
+    panic_guard=False,
+    panic_ma_win=PANIC_MA_WIN,
+    panic_arm=PANIC_BUBBLE_ARM,
+    panic_disarm=PANIC_BUBBLE_DISARM,
+    ma200_win=PANIC_MA200_WIN,
+    first_lot_max_lev=FIRST_LOT_MAX_LEV,
 ):
-    """「股息增强 · 对称 5 日 MA60 两档 2.0× 对照引擎」（严格 T+1 零未来函数 + 区分防守/档内双摩擦）。"""
+    """「股息增强 · 对称 5 日 MA60 两档 1.7× 实盘引擎（含急跌阀门 + 0→1 首手容差）」（严格 T+1 零未来函数 + 区分防守/档内双摩擦）。"""
     n = len(dates)
     if n < 2:
         return None
@@ -485,6 +496,25 @@ def simulate_dividend_enhance_2x(
     cooldown_left = 0
     above_streak = 0
     below_streak = 0
+    bubble_armed = False
+    panic_triggers = 0
+    ma20_arr = None
+    ma200_arr = None
+    if panic_guard:
+        merged_sp = dict(ext_spot_map) if ext_spot_map else {}
+        for _d in dates:
+            merged_sp[_d] = float(spot_map[_d])
+        _ext_ds = sorted(merged_sp.keys())
+        _sp_hist = []
+        _m20_map = {}
+        _m200_map = {}
+        for _i, _d in enumerate(_ext_ds):
+            _v = float(merged_sp[_d])
+            _sp_hist.append(_v)
+            _m20_map[_d] = sum(_sp_hist[max(0, _i - panic_ma_win + 1):_i + 1]) / min(panic_ma_win, _i + 1)
+            _m200_map[_d] = sum(_sp_hist[max(0, _i - ma200_win + 1):_i + 1]) / min(ma200_win, _i + 1)
+        ma20_arr = [_m20_map[d] for d in dates]
+        ma200_arr = [_m200_map[d] for d in dates]
 
     regime_path = []
     events = []
@@ -520,6 +550,7 @@ def simulate_dividend_enhance_2x(
                 cooldown_left = cooldown_days
                 above_streak = 0
                 below_streak = 0
+                bubble_armed = False
             elif old_state == "DIVIDEND" and state == "IC_1X":
                 hold_days = 0
                 armed_exit = False
@@ -562,10 +593,21 @@ def simulate_dividend_enhance_2x(
                 above_streak = 0
                 below_streak = 0
 
+            if panic_guard and ma200_arr is not None:
+                _bias200 = (sp / ma200_arr[i] - 1.0) if ma200_arr[i] > 0 else 0.0
+                if _bias200 >= panic_arm:
+                    bubble_armed = True
+                elif _bias200 <= panic_disarm:
+                    bubble_armed = False
             if armed_exit and sp < m60:
                 pending_to = "DIVIDEND"
                 pending_sig_idx = i
                 pending_reason = "过5Y≥{:.0f}%后破MA{:d}".format(exit_arm_pct * 100.0, ma_win)
+            elif panic_guard and state == "IC_HIGH" and bubble_armed and ma20_arr is not None and sp < ma20_arr[i]:
+                pending_to = "IC_1X"
+                pending_sig_idx = i
+                panic_triggers += 1
+                pending_reason = "急跌阀门降档(偏离MA200≥+{:.0f}%破MA{},降回1.0×)".format(panic_arm * 100.0, panic_ma_win)
             elif state == "IC_HIGH" and below_streak >= ma_confirm_days:
                 pending_to = "IC_1X"
                 pending_sig_idx = i
@@ -615,6 +657,8 @@ def simulate_dividend_enhance_2x(
                 equity_rmb = float(account_capital) * (cur_val / 100.0)
                 one_lot_notional = float(vals[i0]) * float(ic_mult)
                 lots_used = int(math.floor(equity_rmb * target_lev / max(one_lot_notional, 1e-9)))
+                if lots_used == 0 and first_lot_max_lev is not None and (one_lot_notional / max(equity_rmb, 1e-9)) <= float(first_lot_max_lev):
+                    lots_used = 1
                 if lots_used <= 0:
                     base_d = div_norm[i0]
                     for j in range(i0 + 1, i1 + 1):
@@ -742,11 +786,13 @@ def simulate_dividend_enhance_2x(
         },
         "seg_meta": seg_meta,
         "integer_lots": bool(integer_lots),
+        "panic_triggers": panic_triggers,
         "risk_meta": {
             "max_risk_deg": round(max_risk_all, 1),
             "l1_draws": total_draws,
             "min_perm_ratio": round(min_perm_all, 1),
             "liquidated": any_liq,
+            "panic_triggers": panic_triggers,
         },
         "latest": {
             "active_stage": state,
@@ -875,13 +921,14 @@ def _compute_uncached():
         ext_spot_map=ext_spot,
     )
 
-    # 5) 高弹性两档对照（V4：同信号 + 对称 5 日 MA60 两档 1.0×→2.0× + term_slope）
+    # 5) 高弹性两档实盘方案（V4：同信号 + 对称 5 日 MA60 两档 1.0×→1.7× + 18%提保/4.5σ + 急跌阀）
     sim_2x = simulate_dividend_enhance_2x(
         common_dates, spot, div_map,
         ic_ann_disc_map=ic_ann_disc, ext_spot_map=ext_spot,
         lev_stage2=STAGE2_LEV, ma_confirm_days=MA_CONFIRM_DAYS,
         def_switch_friction=SWITCH_FRICTION, stage_switch_friction=STAGE_SWITCH_FRICTION,
         leg_runner=_run_ic_leg,
+        panic_guard=True,
     )
 
     sim["ready"] = True
@@ -903,6 +950,7 @@ def _compute_uncached():
         sim["ref2x_events"] = sim_2x["events"]
         sim["ref2x_risk_meta"] = sim_2x["risk_meta"]
         sim["ref2x_latest"] = sim_2x["latest"]
+        sim["ref2x_panic_triggers"] = sim_2x.get("panic_triggers", 0)
     return sim
 
 
@@ -1032,7 +1080,7 @@ def _fmt_ratio(v):
 
 
 def render_block(series):
-    """渲染「股息增强」完整网页板块（温度计 + 1.0×/2.0× 双现实放行门 + 交互曲线 + 指标卡 + 逐轮超额表 + 切换流水）。"""
+    """渲染「股息增强」完整网页板块（温度计 + 1.0×/1.7× 双现实放行门 + 交互曲线 + 指标卡 + 逐轮超额表 + 切换流水）。"""
     if not series:
         return ""
     lt = series["latest"]
@@ -1098,12 +1146,12 @@ def render_block(series):
     rg2 = series.get("ref2x_reality_gate")
     if rg2:
         g2_cls = "rs-gate pass" if rg2["pass"] else "rs-gate fail"
-        g2_lbl = "✓ 2.0× 两档对照放行门通过" if rg2["pass"] else "⚠ 2.0× 两档对照未过放行门（建议锁定 1.0× 主线）"
+        g2_lbl = "✓ 1.7× 两档方案放行门通过" if rg2["pass"] else "⚠ 1.7× 两档方案未过放行门（建议锁定 1.0× 主线）"
         gate_bar += (
             '<div class="{cls}">'
             '<span><b>{lbl}</b> · 对称 5 日 MA60 两档相对纯 D8 年化净超额 '
             '<span class="{ac}">{aa:+.2f}%</span></span>'
-            '<span>夏普差值 <span class="{sc}">{sd:+.2f}</span> · 逐轮胜率 <b>{w}/{t}</b>（建议 ≥300万资金参考）</span>'
+            '<span>夏普差值 <span class="{sc}">{sd:+.2f}</span> · 逐轮胜率 <b>{w}/{t}</b>（18%提保+4.5σ+急跌阀 · 常规多手建议≥250万）</span>'
             '</div>'
         ).format(
             cls=g2_cls, lbl=g2_lbl,
@@ -1117,7 +1165,7 @@ def render_block(series):
     ]
     if series.get("ref2x_nav") and series.get("ref2x_stats"):
         lines_cfg.append(
-            ("ref2x", "股息增强 2.0×（两档对照）", "var(--rs-ref2)", 2.0, series["ref2x_nav"], series["ref2x_stats"])
+            ("ref2x", "股息增强 1.7×（两档方案）", "var(--rs-ref2)", 2.0, series["ref2x_nav"], series["ref2x_stats"])
         )
     lines_cfg.extend([
         ("div", "纯股息率 D8", "var(--rs-div)", 1.7, series["div_nav"], series["div_stats"]),
@@ -1149,8 +1197,8 @@ def render_block(series):
                 d=series["defense_pct"], o=series["offense_pct"])
         elif k == "ref2x":
             rm2 = series.get("ref2x_risk_meta") or {}
-            extra_row = '<div class="rs-mrow"><span>最高风险度 / 抽血</span><em>{mr:.1f}% / {dr}次</em></div>'.format(
-                mr=rm2.get("max_risk_deg", 0.0), dr=rm2.get("l1_draws", 0))
+            extra_row = '<div class="rs-mrow"><span>风险度/抽血/余粮</span><em>{mr:.1f}% / {dr}次 / {mp:.1f}%</em></div>'.format(
+                mr=rm2.get("max_risk_deg", 0.0), dr=rm2.get("l1_draws", 0), mp=rm2.get("min_perm_ratio", 100.0))
         elif k == "div":
             extra_row = '<div class="rs-mrow"><span>策略定位</span><em>常态底仓基准</em></div>'
         elif k == "dual":
@@ -1194,10 +1242,10 @@ def render_block(series):
             )
         )
     cyc_table = (
-        '<div class="rs-sec-title">逐轮进攻窗口净超额核验（1.0× 主线 / 2.0× 两档对照 vs 同期股息率 D8）</div>'
+        '<div class="rs-sec-title">逐轮进攻窗口净超额核验（1.0× 主线 / 1.7× 两档方案 vs 同期股息率 D8）</div>'
         '<div class="rs-tbl-wrap"><table class="rs-tbl">'
         '<thead><tr><th>轮次</th><th>T+1 执行区间</th><th>入场触发依据</th>'
-        '<th>1.0× 收益</th><th>2.0× 对照</th><th>同期股息率D8</th><th>1.0× 净超额</th>'
+        '<th>1.0× 收益</th><th>1.7× 方案</th><th>同期股息率D8</th><th>1.0× 净超额</th>'
         '<th>1.0× 回撤</th><th>抽血次数</th><th>5Y实看样本</th></tr></thead>'
         '<tbody>{}</tbody></table></div>'
     ).format("".join(cyc_rows) if cyc_rows else '<tr><td colspan="10">共同窗口内尚未触发进攻轮次</td></tr>')
@@ -1239,11 +1287,11 @@ def render_block(series):
         "满足冷却期（退出后 ≥60 交易日）且中证 500 触发<b>「真 5 年分位 ≤ 25% 且 近 3 日 IC 季月年化贴水中位数 ≥ +8.0%」</b>"
         "或极端深坑兜底<b>「真 5 年分位 ≤ 10%」</b>时，次一交易日（T+1）收盘切入"
         "<b>IC（term_slope + 提前 3 日换月）+ 去短债 3 资产永久底仓</b>（35% 期货户现金垫 + 65% 3 资产 ETF，511010=0%，"
-        "15% 公司保证金，全周期最大风险度 {mrd:.1f}%，零强平、换月断档 {st} 天）；"
+        "18% 公司保证金 + 4.5σ 动态水线，全周期最大风险度 {mrd:.1f}%，零强平、换月断档 {st} 天）；"
         "持有满 20 日后若真 5 年分位站上 <b>≥ 65%</b> 则开启右侧止盈开关，此后收盘跌破 <b>MA60</b> 切回股息率 D8。"
-        "防守⇄进攻扣 <b>0.50%</b> 双边摩擦，2.0× 两档对照在进攻态内按连续 5 日站上/跌破 MA60 对称升降档（档内摩擦 0.20%）。"
-        "资金分层与实盘纪律：150–250 万优先执行 <b>1.0× 主线</b>，300 万以上且顶部 2.0× 放行门通过时再参考 <b>2.0× 两档</b>，"
-        "并严格按当日总权益向下取整定仓（floor(总权益 × 目标杠杆 / 单手IC)）。{wn}。"
+        "防守⇄进攻扣 <b>0.50%</b> 双边摩擦，<b>1.7× 两档方案</b>在进攻态内按连续 5 日站上/跌破 MA60 对称升降档（档内摩擦 0.20%，并绑定偏离 MA200 ≥+30% 武装后破 MA20 急跌阀门）。"
+        "资金分层与整数手铁律：按 <code>floor(实时总权益 × 目标杠杆 / 单手IC)</code> 定仓；<b>0→1 首手容差</b>：当 <code>floor=0</code> 但 <code>单手IC / 总权益 ≤ 1.3×</code>（如 90–100 万低谷遇 100–115 万/手 IC）允许开 <b>1 手</b>，≥1 手后严格 floor 绝不超配；"
+        "常规多手 1.0× 建议 ≥150 万，1.7× 两档建议 ≥250 万且顶部放行门通过后启用。{wn}。"
     ).format(
         start=series["start"], end=series["end"], pts=series["points"],
         dp=series["defense_pct"], mrd=dm["max_risk_deg"], st=dm.get("stale_pos_days", 0),
@@ -1252,7 +1300,7 @@ def render_block(series):
 
     return (
         '<section class="rs-panel">'
-        '<div class="rs-head"><b>股息增强 · 股息率 D8 + IC 进攻策略（1.0× 主线 · 2.0× 两档对照）</b>'
+        '<div class="rs-head"><b>股息增强 · 股息率 D8 + IC 进攻策略（1.0× 主线 · 1.7× 两档方案）</b>'
         '<span>共同窗口 {start} → {end} · 浅红底色为低谷进攻区间</span></div>'
         '{hero}'
         '{ext_warn}'
