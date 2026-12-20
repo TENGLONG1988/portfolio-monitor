@@ -149,25 +149,21 @@ def test_ops_center_monitoring_and_render():
     items_ok, _ = ops_center._eval_perm_regime(pr_ok)
     assert len(items_ok) == 1 and items_ok[0]["level"] == "ok"
 
-    # 4) 网页渲染验证同时含 2.0x 实盘与 2.5x 理论上限对比
+    # 4) 网页渲染验证同时含 1.7x 实盘主线（含急跌阀）且不包含已移除的 2.5x 锚点
     dates = _make_dates(45)
     spots = [100.0 + i for i in range(20)] + [70.0] * 10 + [130.0] * 10 + [100.0] * 5
     perm_map = {d: 100.0 + i * 0.1 for i, d in enumerate(dates)}
     kw = dict(ic_ann_disc_map={d: 10.0 for d in dates}, pct_win=30, ma_win=5, basis_med_win=3,
               min_warmup=15, enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
               exit_arm_pct=0.65, min_hold_days=5, cooldown_days=10, ma_confirm_days=5)
-    sim2 = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots)), perm_map, lev_stage2=2.0, **kw)
-    sim25 = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots)), perm_map, lev_stage2=2.5, **kw)
+    sim2 = prc.simulate_perm_regime_v2(dates, dict(zip(dates, spots)), perm_map, lev_stage2=1.7, panic_guard=True, **kw)
     sim2["ready"] = True
     sim2["ext_spot_ready"] = True
-    sim2["ref25_nav"] = sim25["rot_nav"]
-    sim2["ref25_stats"] = sim25["rot_stats"]
-    sim2["ref25_cycles"] = sim25["cycles"]
-    sim2["ref25_risk_meta"] = sim25["risk_meta"]
     sim2["spot_nav"] = [spots[i] / spots[0] * 100.0 for i in range(len(dates))]
     sim2["spot_stats"] = prc.nav_stats(sim2["spot_nav"], dates, rf=prc.RF)
     html = prc.render_block(sim2)
-    assert "两档 2.0×（实盘执行主策略）" in html and "两档 2.5×（上限对比·禁实盘）" in html
+    assert "两档 1.7×（实盘执行主策略" in html and "两档 2.5×" not in html
+    assert sim2.get("panic_guard") is True
     assert "现实放行门" in html and "floor(" in html and "股息率D8" not in html
     print("  [PASS] UNIT-PERM-REGIME-OPS-AND-RENDER")
 

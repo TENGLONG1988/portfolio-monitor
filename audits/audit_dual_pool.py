@@ -61,8 +61,8 @@ def test_t1_settlement_and_bridge_t0():
                                  capital_ratio=1.0, use_bridge=False, dynamic_target=False, use_iv_linkage=False)
     assert r_v1["liquidated"] is True and r_v1["l1_draws"] == 1, f"T+1 lag failed: {r_v1}"
 
-    # 场景2：温和急跌 5%（5000->4750），v2 期货风险度触及 68% 立即启用 T+0 过桥垫补足，且合并水位健康、不动永久组合 ETF
-    d2, f2, s2, m2, n2, far2, q2, p2 = _make_synth([5000.0, 4750.0, 4750.0, 4750.0])
+    # 场景2：温和急跌 3%（5000->4850），18% 提保默认口径下 v2 期货风险度触及 79.4% >= 68% 立即启用 T+0 过桥垫补足，且合并风险度 54.6% < 55%、不动永久组合 ETF
+    d2, f2, s2, m2, n2, far2, q2, p2 = _make_synth([5000.0, 4850.0, 4850.0, 4850.0])
     r_v2 = dp.simulate_dual_pool("IC", f2, s2, m2, p2, d2, n2, far2, q2,
                                  capital_ratio=1.0, use_bridge=True, dynamic_target=True, use_iv_linkage=False)
     assert r_v2["liquidated"] is False and r_v2["bridge_uses"] >= 1 and r_v2["l1_draws"] == 0, f"T+0 bridge failed: {r_v2}"
