@@ -27,7 +27,14 @@
 
 ## 4. 提交前安全自检命令（Pre-Commit Check）
 
-每次 `git commit` / `git push` 前建议执行：
+每次 `git commit` / `git push` 前建议执行。一键全历史自检（弥补 GitHub 在线搜索 `incomplete_results` 盲区，只报命中数量与文件名、不回显疑似值）：
+
+```bash
+# 0) 一键全历史安全自检（退出码 0=无硬信号 / 1=需人工处置）
+bash scripts/security_scan.sh
+```
+
+以下命令做暂存区的即时细粒度检查：
 
 ```bash
 # 1) 查看待提交文件清单，确认无快照、私有持仓、.env 或导出账单
