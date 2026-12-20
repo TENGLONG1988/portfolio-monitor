@@ -168,12 +168,19 @@ def test_dividend_daily_update():
     today = datetime.date.today()
     yest = (today - datetime.timedelta(days=1)).isoformat()
     stale = (today - datetime.timedelta(days=3)).isoformat()
-    # 1. CACHE_MAX_AGE_DAYS == 1 & _is_fresh 按 price_end 校验（忽视 updated）
+    # 1. CACHE_MAX_AGE_DAYS == 1 & _is_fresh 按 price_end 校验（工作日口径：周末不计滞后）
+    #    固定夹具：周五 2026-12-18 收盘价在周六/周日/周一均新鲜，周二滞后 2 个工作日才陈旧
+    fri = "2026-12-18"
     ok_age = (dd.CACHE_MAX_AGE_DAYS == 1)
     ok_fresh = (
         dd._is_fresh({"price_end": today.isoformat(), "updated": stale})
         and dd._is_fresh({"price_end": yest, "updated": stale})
-        and (not dd._is_fresh({"price_end": stale, "updated": today.isoformat()}))
+        and dd._is_fresh({"price_end": fri, "updated": "2026-12-01"}, today=datetime.date(2026, 12, 19))  # 周六
+        and dd._is_fresh({"price_end": fri, "updated": "2026-12-01"}, today=datetime.date(2026, 12, 20))  # 周日
+        and dd._is_fresh({"price_end": fri}, today=datetime.date(2026, 12, 21))  # 周一（滞后 1 个工作日）
+        and (not dd._is_fresh({"price_end": fri}, today=datetime.date(2026, 12, 22)))  # 周二（滞后 2 个工作日）
+        and (not dd._is_fresh({"price_end": stale, "updated": today.isoformat()},
+                              today=today + datetime.timedelta(days=7)))
         and (not dd._is_fresh({"updated": today.isoformat()}))
         and (not dd._is_fresh(None))
     )

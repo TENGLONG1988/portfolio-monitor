@@ -59,7 +59,7 @@ EM_KLINE_HOSTS = (
 )
 START = "20170101"
 MIN_DIV_YEARS = 5       # 候选池门槛：历史累计现金分红年数 >= 5
-CACHE_MAX_AGE_DAYS = 1  # 磁盘缓存最大有效自然日（按 price_end 校验）；超过则判定陈旧并触发刷新/fail-closed
+CACHE_MAX_AGE_DAYS = 1  # 磁盘缓存最大容忍的「交易工作日」滞后（按 price_end 校验，周末不计入）
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
       "Referer": "https://data.eastmoney.com/"}
 
@@ -586,8 +586,25 @@ def _disk_sig(path=None):
         return None
 
 
-def _is_fresh(disk, max_age_days=CACHE_MAX_AGE_DAYS):
-    """检查磁盘缓存是否在有效自然日窗口内（严格按真实行情截止日 price_end 校验，防止复用旧 raw 续命）。"""
+def _weekdays_elapsed(price_end, today):
+    """price_end 之后至 today（含）之间经过的工作日数（周一至周五）；周末价格不变，不产生滞后。"""
+    if price_end >= today:
+        return 0
+    n = 0
+    d = price_end + datetime.timedelta(days=1)
+    while d <= today:
+        if d.weekday() < 5:
+            n += 1
+        d += datetime.timedelta(days=1)
+    return n
+
+
+def _is_fresh(disk, max_age_days=CACHE_MAX_AGE_DAYS, today=None):
+    """检查磁盘缓存是否在有效窗口内（严格按真实行情截止日 price_end 校验，防止复用旧 raw 续命）。
+
+    窗口按工作日计数：周末（周六/周日）不计入滞后，避免周五收盘数据在周末被误判陈旧
+    而触发耗时的全量联网重建。
+    """
     if max_age_days is None:
         return True
     if not isinstance(disk, dict):
@@ -599,7 +616,7 @@ def _is_fresh(disk, max_age_days=CACHE_MAX_AGE_DAYS):
         dt = datetime.date.fromisoformat(pe[:10])
     except ValueError:
         return False
-    return (datetime.date.today() - dt).days <= max_age_days
+    return _weekdays_elapsed(dt, today or datetime.date.today()) <= max_age_days
 
 
 def _valid(disk, codes):
