@@ -369,6 +369,105 @@ def run_first_principle_unit_checks():
         and parsed_em == {"2020-12-23": 11.5, "2020-12-24": 12.1},
     )
 
+    # 9. 退市末日一字跌停封死 50% 折价强平单元测试（消除末日跌停按收盘价成交乐观偏差）
+    dl_ld_px = {"600614": {
+        "2020-06-01": 10.0,
+        "2020-06-02": 10.0,
+        "2020-06-03": 9.0,  # -10% 跌停封死且为最后交易日
+    }}
+    dl_ld_divs = {"600614": [
+        {"year": y, "notice": f"{y+1}-04-10", "ex_date": f"{y+1}-05-10", "cash10": 6.0, "bonus10": 0.0}
+        for y in range(2015, 2020)
+    ]}
+    dl_ld_fin = {"600614": [{"report": "2020-03-31", "notice": "2020-04-20", "sjltz": 10.0, "deps": 1.0}]}
+    dl_ld_stocks = [{"code": "600614", "name": "*ST鹏起", "industry": "化工",
+                     "delisted": True, "last_trade_day": "2020-06-03"}]
+    res_ld = dc.simulate(
+        dl_ld_px, dl_ld_divs, dl_ld_fin, dl_ld_stocks,
+        {"buy_yield": 5.0, "sell_yield": 3.0, "min_years": 5, "entry_ma_days": 0,
+         "rebal_qtr": False, "stock_cap": 1.0, "industry_cap": 1.0, "slots": 1,
+         "slippage": 0.0, "fee_rate": 0.0, "stamp_tax": 0.0,
+         "div_tax_short": 0.0, "div_tax_mid": 0.0, "max_debt": None},
+    )
+    ld_sells = [t for t in (res_ld["trades"] if res_ld else []) if t["action"] == "卖出"]
+    expect(
+        "UNIT-DELIST-LIMITDOWN-HAIRCUT",
+        bool(res_ld)
+        and len(ld_sells) == 1
+        and ld_sells[0]["date"] == "2020-06-03"
+        and "跌停折价强平" in ld_sells[0]["reason"]
+        and abs(ld_sells[0]["price"] - 9.0 * (1.0 - dc.DELIST_LIMIT_DOWN_HAIRCUT)) < 1e-6,
+        "sells={}".format(ld_sells),
+    )
+
+    # 10. 历史曾 ST、后摘帽股（Point-in-Time ST 期间禁买，摘帽次日恢复可买）单元测试
+    fm_px = {"000037": {
+        "2020-06-01": 10.0,
+        "2020-06-02": 10.0,  # ST 期间禁买
+        "2020-06-03": 10.0,  # 摘帽公告日（notice < day 尚未生效，仍禁买）
+        "2020-06-04": 10.0,  # 摘帽次日：盘后达标
+        "2020-06-05": 10.0,  # T+1 买入执行
+        "2020-06-06": 10.0,  # 持仓观测日
+    }}
+    fm_divs = {"000037": [
+        {"year": y, "notice": f"{y+1}-04-10", "ex_date": f"{y+1}-05-10", "cash10": 6.0, "bonus10": 0.0}
+        for y in range(2015, 2020)
+    ]}
+    fm_fin = {"000037": [{"report": "2020-03-31", "notice": "2020-04-20", "sjltz": 10.0, "deps": 1.0}]}
+    fm_stocks = [{"code": "000037", "name": "深南电A", "industry": "公用事业"}]
+    fm_st = {"000037": [["2020-01-01", True], ["2020-06-03", False]]}
+    res_fm = dc.simulate(
+        fm_px, fm_divs, fm_fin, fm_stocks,
+        {"buy_yield": 5.0, "sell_yield": 3.0, "min_years": 5, "entry_ma_days": 0,
+         "rebal_qtr": False, "stock_cap": 1.0, "industry_cap": 1.0, "slots": 1,
+         "slippage": 0.0, "fee_rate": 0.0, "stamp_tax": 0.0,
+         "div_tax_short": 0.0, "div_tax_mid": 0.0, "max_debt": None},
+        st_events=fm_st,
+    )
+    fm_buys = [t for t in (res_fm["trades"] if res_fm else []) if t["action"] == "买入"]
+    expect(
+        "UNIT-FORMERLY-ST-REVOKE",
+        bool(res_fm) and len(fm_buys) == 1 and fm_buys[0]["date"] == "2020-06-05",
+        "buys={}".format(fm_buys),
+    )
+
+    # 11. Baostock 逐日 isST 状态跳变与 _is_st_on 零前视对齐单元测试
+    from scripts import update_st_events as ust
+    bs_evs = ust.events_from_daily_is_st([
+        ("2020-04-29", "0"),
+        ("2020-04-30", "1"),  # 当日开始 ST -> 记录 ["2020-04-29", True]
+        ("2020-05-06", "1"),
+        ("2020-05-07", "0"),  # 当日摘帽 -> 记录 ["2020-05-06", False]
+    ])
+    bs_st_c = ([d for d, _ in bs_evs], [v for _, v in bs_evs])
+    bs_init_evs = ust.events_from_daily_is_st([
+        ("2018-01-02", "1"),  # 首日即 ST -> 记录 ["2018-01-01", True]
+        ("2018-01-03", "1"),
+    ])
+    bs_init_c = ([d for d, _ in bs_init_evs], [v for _, v in bs_init_evs])
+    expect(
+        "UNIT-BAOSTOCK-DAILY-IS-ST",
+        bs_evs == [["2020-04-29", True], ["2020-05-06", False]]
+        and (not dc._is_st_on(bs_st_c, "2020-04-29"))
+        and dc._is_st_on(bs_st_c, "2020-04-30")
+        and dc._is_st_on(bs_st_c, "2020-05-06")
+        and (not dc._is_st_on(bs_st_c, "2020-05-07"))
+        and bs_init_evs == [["2018-01-01", True]]
+        and dc._is_st_on(bs_init_c, "2018-01-02"),
+        "bs_evs={} bs_init_evs={}".format(bs_evs, bs_init_evs),
+    )
+
+    # 12. 东财回退公告标题解析与零倒推校验单元测试
+    expect(
+        "UNIT-ST-TITLE-REGEX",
+        ust.parse_ann_title("*ST南电A:关于撤销公司股票交易退市风险警示的公告") is False
+        and ust.parse_ann_title("关于对公司股票交易实施退市风险警示的公告") is True
+        and ust.parse_ann_title("关于撤销退市风险警示并实施其他风险警示的公告") is True
+        and ust.parse_ann_title("关于申请撤销公司股票交易退市风险警示的公告") is None
+        and ust.sanitize_timeline([["1999-04-29", True]], is_currently_st=False, is_delisted=False) == []
+        and ust.sanitize_timeline([], is_currently_st=True, is_delisted=True) == [],
+    )
+
 
 def _prev_raw_day(pm, day):
     """原始行情中严格早于 day 的最近交易日。"""
@@ -477,7 +576,10 @@ def audit(r, data, uni, html, st_events=None):
         i = idx[t["date"]]
         p = px_all[c].get(t["date"])
         slip = float(prm.get("slippage", 0.0))
-        exp_p = p * (1.0 + slip if t["action"] == "买入" else 1.0 - slip) if p else None
+        if t["action"] == "卖出" and "跌停折价强平" in str(t.get("reason", "")):
+            exp_p = p * (1.0 - dc.DELIST_LIMIT_DOWN_HAIRCUT) * (1.0 - slip) if p else None
+        else:
+            exp_p = p * (1.0 + slip if t["action"] == "买入" else 1.0 - slip) if p else None
         if not exp_p or abs(exp_p - t["price"]) > 0.011:
             fails.append("PRICE: {} {} 价格不符".format(c, t["date"]))
         def _sell_triggered(dd_):
