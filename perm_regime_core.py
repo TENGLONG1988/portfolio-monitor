@@ -46,8 +46,11 @@ SWITCH_FRICTION = 0.0020
 
 # 两档杠杆与对称趋势确认参数（经 15 年全网格与样本外实证锁定）
 STAGE1_LEV = 1.0
-STAGE2_LIVE_LEV = 2.0
-STAGE2_REF_LEV = 2.5
+STAGE2_LIVE_LEV = 1.7        # 18% 提保 + 4.5σ 压测下守住 >=10% ETF 余粮的实盘主线
+PANIC_MA_WIN = 20            # 急跌阀门短均线窗口
+PANIC_MA200_WIN = 200        # 偏离度锚定均线窗口
+PANIC_BUBBLE_ARM = 0.30      # 偏离 MA200 >= +30% 武装急跌阀门
+PANIC_BUBBLE_DISARM = 0.10   # 偏离 MA200 <= +10% 解除急跌阀门
 MA_CONFIRM_DAYS = 5
 PCT_WIN = 1260
 MA_WIN = 60
@@ -154,6 +157,11 @@ def simulate_perm_regime_v2(
     integer_lots=False,
     account_capital=2_000_000.0,
     ic_mult=200.0,
+    panic_guard=False,
+    panic_ma_win=PANIC_MA_WIN,
+    panic_arm=PANIC_BUBBLE_ARM,
+    panic_disarm=PANIC_BUBBLE_DISARM,
+    ma200_win=PANIC_MA200_WIN,
 ):
     """永久增强两档策略严格 T+1 状态机回测（支持 2.0× 实盘与 2.5× 对比）。
 
@@ -191,6 +199,25 @@ def simulate_perm_regime_v2(
     cooldown_left = 0
     above_streak = 0
     below_streak = 0
+    bubble_armed = False
+    panic_triggers = 0
+    ma20_arr = None
+    ma200_arr = None
+    if panic_guard:
+        merged_sp = dict(ext_spot_map) if ext_spot_map else {}
+        for _d in dates:
+            merged_sp[_d] = float(spot_map[_d])
+        _ext_ds = sorted(merged_sp.keys())
+        _sp_hist = []
+        _m20_map = {}
+        _m200_map = {}
+        for _i, _d in enumerate(_ext_ds):
+            _v = float(merged_sp[_d])
+            _sp_hist.append(_v)
+            _m20_map[_d] = sum(_sp_hist[max(0, _i - panic_ma_win + 1):_i + 1]) / min(panic_ma_win, _i + 1)
+            _m200_map[_d] = sum(_sp_hist[max(0, _i - ma200_win + 1):_i + 1]) / min(ma200_win, _i + 1)
+        ma20_arr = [_m20_map[d] for d in dates]
+        ma200_arr = [_m200_map[d] for d in dates]
 
     regime_path = []
     events = []
@@ -230,6 +257,7 @@ def simulate_perm_regime_v2(
                 cooldown_left = cooldown_days
                 above_streak = 0
                 below_streak = 0
+                bubble_armed = False
             elif old_state == "PERMANENT" and state == "IC_1X":
                 hold_days = 0
                 armed_exit = False
@@ -273,11 +301,22 @@ def simulate_perm_regime_v2(
                 above_streak = 0
                 below_streak = 0
 
-            # 严格按三档优先级判定
+            if panic_guard and ma200_arr is not None:
+                _bias200 = (sp / ma200_arr[i] - 1.0) if ma200_arr[i] > 0 else 0.0
+                if _bias200 >= panic_arm:
+                    bubble_armed = True
+                elif _bias200 <= panic_disarm:
+                    bubble_armed = False
+            # 严格按优先级判定：E3a 全退 > 急跌阀门降档 > 5日破MA60降档 > 5日站MA60升档
             if armed_exit and sp < m60:
                 pending_to = "PERMANENT"
                 pending_sig_idx = i
                 pending_reason = "右侧止盈退出（5Y分位曾 ≥{:.0f}% 且收盘破 MA60）".format(exit_arm_pct * 100.0)
+            elif panic_guard and state == "IC_HIGH" and bubble_armed and ma20_arr is not None and sp < ma20_arr[i]:
+                pending_to = "IC_1X"
+                pending_sig_idx = i
+                panic_triggers += 1
+                pending_reason = "急跌阀门降档（偏离 MA200 ≥ +{:.0f}% 已武装且收盘破 MA{}，降回 1.0×）".format(panic_arm * 100.0, panic_ma_win)
             elif state == "IC_HIGH" and below_streak >= ma_confirm_days:
                 pending_to = "IC_1X"
                 pending_sig_idx = i
@@ -546,6 +585,8 @@ def simulate_perm_regime_v2(
             "one_lot_wan": one_lot_wan,
             "min_capital_wan": MIN_CAPITAL_WAN,
         },
+        "panic_guard": bool(panic_guard),
+        "panic_triggers": panic_triggers,
     }
 
 
@@ -625,23 +666,16 @@ def _compute_uncached():
             open_fee_scale=open_fee_scale,
         )
 
-    # 1) 实盘执行主策略：两档 2.0×（对称连续 5 日升降档）
+    # 实盘执行主策略：两档 1.7×（默认 18% 提保 + 4.5σ 水位线 + 强绑定急跌阀门）
     sim_2x = simulate_perm_regime_v2(
         common_dates, spot, perm_strat_map,
         ic_ann_disc_map=ic_ann_disc, ext_spot_map=ext_spot,
         lev_stage2=STAGE2_LIVE_LEV, ma_confirm_days=MA_CONFIRM_DAYS,
         switch_friction=SWITCH_FRICTION, leg_runner=_run_ic_leg,
+        panic_guard=True,
     )
     if not sim_2x:
         return None
-
-    # 2) 理论上限对比：两档 2.5×（同信号、同对称 5 日降档，仅供网页对比、严禁实盘）
-    sim_25x = simulate_perm_regime_v2(
-        common_dates, spot, perm_strat_map,
-        ic_ann_disc_map=ic_ann_disc, ext_spot_map=ext_spot,
-        lev_stage2=STAGE2_REF_LEV, ma_confirm_days=MA_CONFIRM_DAYS,
-        switch_friction=SWITCH_FRICTION, leg_runner=_run_ic_leg,
-    )
 
     s0 = float(spot[common_dates[0]])
     spot_norm = [float(spot[d]) / s0 * 100.0 for d in common_dates]
@@ -649,10 +683,6 @@ def _compute_uncached():
 
     sim_2x["ready"] = True
     sim_2x["ext_spot_ready"] = bool(ext_spot)
-    sim_2x["ref25_nav"] = sim_25x["rot_nav"] if sim_25x else None
-    sim_2x["ref25_stats"] = sim_25x["rot_stats"] if sim_25x else None
-    sim_2x["ref25_cycles"] = sim_25x["cycles"] if sim_25x else []
-    sim_2x["ref25_risk_meta"] = sim_25x["risk_meta"] if sim_25x else {}
     sim_2x["spot_nav"] = spot_norm
     sim_2x["spot_stats"] = spot_stats
     return sim_2x
@@ -666,8 +696,8 @@ def compute(force=False):
 def _stage_label(stage, armed_exit=False):
     if stage == "IC_HIGH":
         if armed_exit:
-            return "右侧 2.0× 满载（过 65% 止盈监控 · 破 MA60 即退）"
-        return "右侧 2.0× 进攻态 · 70% 期货池 + 30% 3资产永久"
+            return "右侧 1.7× 满载（过 65% 止盈监控 · 破 MA60 即退）"
+        return "右侧 1.7× 进攻态 · 18%提保/4.5σ/急跌阀"
     if stage == "IC_1X":
         if armed_exit:
             return "左侧 1.0× 底仓（过 65% 止盈监控 · 破 MA60 即退）"
@@ -693,7 +723,7 @@ def render_block(series):
     confirm_d = lt.get("ma_confirm_days", MA_CONFIRM_DAYS)
 
     if st_code == "IC_1X":
-        ma_sub = "连续站上 {}/{} 日升 2.0×".format(lt.get("above_ma_streak", 0), confirm_d)
+        ma_sub = "连续站上 {}/{} 日升 1.7×".format(lt.get("above_ma_streak", 0), confirm_d)
     elif st_code == "IC_HIGH":
         ma_sub = "连续跌破 {}/{} 日降回 1.0×".format(lt.get("below_ma_streak", 0), confirm_d)
     else:
@@ -701,7 +731,7 @@ def render_block(series):
 
     hero = (
         '<div class="{cls}">'
-        '<div class="rs-state"><small>实盘 2.0× 执行状态（截至 {dt} · 单手 IC ≈ {lot:.1f} 万）</small>'
+        '<div class="rs-state"><small>实盘 1.7× 执行状态（截至 {dt} · 单手 IC ≈ {lot:.1f} 万 · 18%提保+4.5σ）</small>'
         '<strong>{st}</strong></div>'
         '<div class="rs-kpi"><span>中证 500 现货</span><b>{sp:,.1f}</b><em>相对 MA60 {md:+.1f}%</em></div>'
         '<div class="rs-kpi"><span>真 5 年滚动分位</span><b>{pct:.1f}%</b><em>进 ≤25%(兜底10%) / 启退 ≥65%</em></div>'
@@ -715,7 +745,7 @@ def render_block(series):
 
     rg = series["reality_gate"]
     gate_cls = "rs-gate pass" if rg["pass"] else "rs-gate fail"
-    gate_lbl = "✓ 现实放行门通过（2.0× 实盘）" if rg["pass"] else "⚠ 现实放行门未通过（建议死守纯永久组合）"
+    gate_lbl = "✓ 现实放行门通过（1.7× 实盘 · 18%提保）" if rg["pass"] else "⚠ 现实放行门未通过（建议死守纯永久组合）"
     gate_bar = (
         '<div class="{cls}">'
         '<span><b>{lbl}</b> · 相对纯永久组合年化净超额 '
@@ -730,12 +760,8 @@ def render_block(series):
     )
 
     lines_cfg = [
-        ("rot2", "两档 2.0×（实盘执行主策略）", "var(--rs-main)", 2.5, series["rot_nav"], series["rot_stats"]),
+        ("rot2", "两档 1.7×（实盘执行主策略 · 18%+4.5σ+急跌阀）", "var(--rs-main)", 2.5, series["rot_nav"], series["rot_stats"]),
     ]
-    if series.get("ref25_nav") and series.get("ref25_stats"):
-        lines_cfg.append(
-            ("rot25", "两档 2.5×（上限对比·禁实盘）", "var(--rs-dual)", 1.9, series["ref25_nav"], series["ref25_stats"])
-        )
     lines_cfg.extend([
         ("perm", "纯永久投资组合", "var(--rs-div)", 1.7, series["perm_nav"], series["perm_stats"]),
         ("spot", "中证 500 现货", "var(--rs-perm)", 1.4, series["spot_nav"], series["spot_stats"]),
@@ -757,15 +783,12 @@ def render_block(series):
     )
 
     rm2 = series.get("risk_meta") or {}
-    rm25 = series.get("ref25_risk_meta") or {}
     cards = []
     for k, lbl, col, _, _, st in lines_cfg:
         if k == "rot2":
-            extra_row = '<div class="rs-mrow"><span>防守 / 1× / 2× 占比</span><em>{d:.0f}% / {s1:.0f}% / {s2:.0f}%</em></div>'.format(
-                d=series["defense_pct"], s1=series["stage1_pct"], s2=series["stage2_pct"])
-        elif k == "rot25":
-            extra_row = '<div class="rs-mrow"><span>最低 ETF 余粮 / 风险</span><em>{mp:.1f}%（2024 抽干·禁实盘）</em></div>'.format(
-                mp=rm25.get("min_perm_ratio", 0.0))
+            extra_row = '<div class="rs-mrow"><span>防守 / 1× / 1.7× 占比 · 急跌阀</span><em>{d:.0f}% / {s1:.0f}% / {s2:.0f}% · {pt}次</em></div>'.format(
+                d=series["defense_pct"], s1=series["stage1_pct"], s2=series["stage2_pct"],
+                pt=series.get("panic_triggers", 0))
         elif k == "perm":
             extra_row = '<div class="rs-mrow"><span>策略定位</span><em>常态全天候 4 资产底仓</em></div>'
         else:
@@ -789,35 +812,32 @@ def render_block(series):
             )
         )
 
-    ref25_by_no = {c["cycle_no"]: c for c in (series.get("ref25_cycles") or [])}
     cyc_rows = []
     for c in series["cycles"]:
         ex_cls = "up" if c["net_excess"] >= 0 else "down"
-        c25 = ref25_by_no.get(c["cycle_no"])
-        r25_txt = "{:+.1f}% / {:.1f}%".format(c25["rot_ret"], c25["mdd"]) if c25 else "—"
         cyc_rows.append(
             "<tr><td>第 {no} 轮</td><td>{ent} → {ext}（{days}日）</td><td>{rsn}</td>"
-            "<td>{r2:+.1f}%</td><td>{r25}</td><td>{pm:+.1f}%</td>"
+            "<td>{r2:+.1f}%</td><td>{pm:+.1f}%</td>"
             "<td><b class=\"{ec}\">{ex:+.1f}%</b></td><td>{mdd:.1f}%</td>"
             "<td>{mr:.1f}% / {dr}次</td><td>{mp:.1f}%</td></tr>".format(
                 no=c["cycle_no"], ent=_esc(c["enter_date"]), ext=_esc(c["exit_date"]),
                 days=c["days"], rsn=_esc(c["enter_reason"]),
-                r2=c["rot_ret"], r25=r25_txt, pm=c["perm_ret"],
+                r2=c["rot_ret"], pm=c["perm_ret"],
                 ec=ex_cls, ex=c["net_excess"], mdd=c["mdd"],
                 mr=c["max_risk"], dr=c["draws"], mp=c["min_perm"],
             )
         )
     cyc_table = (
-        '<div class="rs-sec-title">逐轮进攻窗口实测（实盘 2.0× vs 上限对比 2.5× vs 同期纯永久）</div>'
+        '<div class="rs-sec-title">逐轮进攻窗口实测（实盘 1.7× · 18%提保+4.5σ+急跌阀 vs 同期纯永久）</div>'
         '<div class="rs-tbl-wrap"><table class="rs-tbl">'
         '<thead><tr><th>轮次</th><th>T+1 执行区间</th><th>入场触发依据</th>'
-        '<th>2.0× 收益</th><th>2.5× 收益/回撤</th><th>同期永久</th>'
-        '<th>2.0× 净超额</th><th>2.0× 段内MDD</th><th>峰值风险/抽血</th><th>最低ETF余粮</th></tr></thead>'
+        '<th>1.7× 收益</th><th>同期永久</th>'
+        '<th>1.7× 净超额</th><th>1.7× 段内MDD</th><th>峰值风险/抽血</th><th>最低ETF余粮</th></tr></thead>'
         '<tbody>{}</tbody></table></div>'
-    ).format("".join(cyc_rows) if cyc_rows else '<tr><td colspan="10">共同窗口内尚未触发进攻轮次</td></tr>')
+    ).format("".join(cyc_rows) if cyc_rows else '<tr><td colspan="9">共同窗口内尚未触发进攻轮次</td></tr>')
 
     ev_rows = []
-    stage_cn = {"PERMANENT": "纯永久防守", "IC_1X": "左侧 1.0× 底仓", "IC_HIGH": "右侧 2.0× 满载"}
+    stage_cn = {"PERMANENT": "纯永久防守", "IC_1X": "左侧 1.0× 底仓", "IC_HIGH": "右侧 1.7× 满载"}
     for e in reversed(series["events"]):
         to_s = e["to"]
         tag_cls = "to-defense" if to_s == "PERMANENT" else "to-offense"
@@ -832,7 +852,7 @@ def render_block(series):
             )
         )
     ev_table = (
-        '<div class="rs-sec-title">2.0× 实盘状态切换流水（共 {} 次，严格 T+1 收盘执行）</div>'
+        '<div class="rs-sec-title">1.7× 实盘状态切换流水（共 {} 次，严格 T+1 收盘执行）</div>'
         '<div class="rs-tbl-wrap"><table class="rs-tbl">'
         '<thead><tr><th>信号日</th><th>T+1 执行日</th><th>状态迁移</th><th>触发条件</th>'
         '<th>中证500</th><th>真5Y分位</th><th>MA60</th><th>3日中位贴水</th></tr></thead>'
@@ -859,16 +879,17 @@ def render_block(series):
         "而 2.5× 在 2024 年已将 12.5% ETF 抽干至 0%，<b>仅作网页理论上限对比、严禁实盘</b>；"
         "④ 整数手定仓铁律：<code>手数 = floor(当日实时总权益 × 目标杠杆 / 单手IC名义)</code>，建议最低资金 ≥ {mc:.0f} 万；"
         "⑤ 样本局限：2019–2026 真 5 年分位仅触发 N = {cyc_n} 轮，长期收益预期按 13%–19% 中性看待。"
-        "（2.0× 全周期峰值风险度 {mrd:.1f}%，抽血 {dr} 次，最低 ETF 余粮 {mp:.1f}%）。"
+        "（1.7× 主线全周期峰值风险度 {mrd:.1f}%，抽血 {dr} 次，最低 ETF 余粮 {mp:.1f}%，急跌阀触发 {pt} 次）。"
     ).format(
         start=series["start"], end=series["end"], pts=series["points"], win_desc=win_desc,
         mc=MIN_CAPITAL_WAN, cyc_n=len(series["cycles"]),
         mrd=rm2.get("max_risk_deg", 0.0), dr=rm2.get("l1_draws", 0), mp=rm2.get("min_perm_ratio", 100.0),
+        pt=series.get("panic_triggers", 0),
     )
 
     return (
         '<section class="rs-panel">'
-        '<div class="rs-head"><b>永久增强 · 两档 IC 进攻策略（实盘 2.0× · 对称 5 日 MA60 升降档 · 2.5× 对比）</b>'
+        '<div class="rs-head"><b>永久增强 · 两档 IC 进攻策略（实盘 1.7× · 18%提保+4.5σ+急跌阀）</b>'
         '<span>共同窗口 {start} → {end} · 浅红底色为低谷进攻区间</span></div>'
         '{hero}'
         '{gate_bar}'
@@ -880,9 +901,9 @@ def render_block(series):
         '<button type="button" data-span="all" class="on">全部</button></div>'
         '</div>'
         '<div class="rs-chart" id="rsChart">'
-        '<canvas id="rsCanvas" role="img" aria-label="永久增强两档策略 2.0x 与 2.5x 净值对比"></canvas>'
+        '<canvas id="rsCanvas" role="img" aria-label="永久增强两档策略 1.7x 净值对比"></canvas>'
         '<div class="pf-tip" id="rsTip"></div></div>'
-        '<div class="rs-hint">浅红底色 = 低谷进攻态（左侧 1.0× 底仓 / 右侧 2.0× 满载）· 主线为 2.0× 实盘，次线为 2.5× 上限对比（禁实盘）· 滚轮缩放 · 点击锁定读数 · 点击空白全屏</div>'
+        '<div class="rs-hint">浅红底色 = 低谷进攻态（左侧 1.0× 底仓 / 右侧 1.7× 满载 · 18% 提保 + 4.5σ + 急跌阀）· 已移除不可执行的 2.5× 锚点· 滚轮缩放 · 点击锁定读数 · 点击空白全屏</div>'
         '<div class="rs-fs" id="rsFs" hidden>'
         '<div class="rs-fs-bar"><span>永久增强策略走势 · 全屏</span>'
         '<button type="button" id="rsFsReset">复位</button>'
