@@ -924,7 +924,11 @@ class Handler(BaseHTTPRequestHandler):
             d = dv.compute()
             if not d:
                 self._send(503, "application/json; charset=utf-8",
-                           b'{"ok":false,"reason":"dividend compute failed"}')
+                           json.dumps({
+                               "ok": False,
+                               "reason": "dividend compute failed",
+                               "bg_refresh": dv.dd.get_refresh_status(),
+                           }, ensure_ascii=False).encode("utf-8"))
                 return
             uni = dv.dd.load_universe()
             sa = dv.survivorship_audit(uni, dv.dd.load_st_events())
@@ -951,6 +955,7 @@ class Handler(BaseHTTPRequestHandler):
                            "excluded_no_price": sa.get("excluded_no_price"),
                            "data_dir_set": bool(os.environ.get("DATA_DIR", "").strip()),
                            "cache_updated": _cache_mtime,
+                           "bg_refresh": dv.dd.get_refresh_status(),
                        }, ensure_ascii=False).encode("utf-8"))
             return
         if path in ("/index.html", "/home"):
@@ -1065,6 +1070,34 @@ def _warmup_all():
         _STOP_EVENT.wait(240)
 
 
+
+
+def _dividend_daily_refresh_loop():
+    """进程内股息数据收盘后自动日更守卫（Asia/Shanghai 15:45 后检查，独立后台线程，绝不阻塞 HTTP）。"""
+    if _STOP_EVENT.wait(20.0):
+        return
+    while not _STOP_EVENT.is_set():
+        try:
+            import dividend_data as dd
+            now = dd.now_cn()
+            today = now.date()
+            disk = dd._read_cache_disk()
+            pe_str = (disk.get("price_end") or "")[:10] if isinstance(disk, dict) else ""
+            stale_now = not dd._is_fresh(disk, today=today)
+            post_close_due = (
+                dd.is_cn_trading_day(today)
+                and (now.hour > 15 or (now.hour == 15 and now.minute >= 45))
+                and pe_str < today.isoformat()
+            )
+            if stale_now:
+                dd.trigger_async_refresh(reason="bg_loop_stale")
+            elif post_close_due:
+                dd.trigger_async_refresh(reason="post_close_daily")
+        except Exception as exc:
+            _logger.warning("dividend daily refresh check failed: %s", exc)
+        _STOP_EVENT.wait(900.0)
+
+
 class _BoundedHTTPServer(HTTPServer):
     """有界线程池 HTTP 服务：限制最大并发线程数并强制单连接读写超时。"""
     request_queue_size = 64
@@ -1124,7 +1157,9 @@ def main():
         except Exception:
             pass
 
+    os.environ.setdefault("PORTFOLIO_BG_DIVIDEND_REFRESH", "1")
     threading.Thread(target=_warmup_all, name="warmup-pages", daemon=True).start()
+    threading.Thread(target=_dividend_daily_refresh_loop, name="dividend-daily-refresh", daemon=True).start()
     _logger.info(
         "serving host=%s port=%s as_of=%s combos=%s disk_pages=%s max_workers=%s timeout=%ss sample_snapshot=%s",
         host, port, SNAP["as_of"] if SNAP else "none", len(COMBO_NAMES), loaded,
