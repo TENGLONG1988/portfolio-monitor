@@ -204,17 +204,25 @@ def main():
         os.makedirs(repo_d)
         with open(os.path.join(repo_d, ".dividend_cache.json"), "w", encoding="utf-8") as f:
             f.write('{"price_end":"2026-12-18"}')
-        with open(os.path.join(repo_d, ".dividend_raw_px.json"), "w", encoding="utf-8") as f:
+        # 夹具必须使用真实文件名形态：隐藏 raw 与隐藏 .bak 都需被识别（防测试伪绿）
+        with open(os.path.join(repo_d, ".dividend_price_raw.json"), "w", encoding="utf-8") as f:
             f.write("{}")
+        with open(os.path.join(repo_d, ".dividend_price_raw_3000.bak"), "w", encoding="utf-8") as f:
+            f.write("bak")
         with open(os.path.join(repo_d, "old.bak"), "w", encoding="utf-8") as f:
             f.write("bak")
         res_st = pd_mod.stage_for_deploy(repo_d, stage_d)
         assert res_st["xz_ok"] is True and os.path.isfile(os.path.join(repo_d, ".dividend_cache.json.xz"))
+        assert set(res_st["moved"]) == {
+            ".dividend_cache.json", ".dividend_price_raw.json",
+            ".dividend_price_raw_3000.bak", "old.bak",
+        }, "moved={}".format(res_st["moved"])
         assert not os.path.exists(os.path.join(repo_d, ".dividend_cache.json"))
-        assert not os.path.exists(os.path.join(repo_d, ".dividend_raw_px.json"))
+        assert not os.path.exists(os.path.join(repo_d, ".dividend_price_raw.json"))
+        assert not os.path.exists(os.path.join(repo_d, ".dividend_price_raw_3000.bak"))
         assert not os.path.exists(os.path.join(repo_d, "old.bak"))
         res_rs = pd_mod.restore_from_stage(repo_d, stage_d)
-        assert len(res_rs["restored"]) == 3 and os.path.isfile(os.path.join(repo_d, ".dividend_cache.json"))
+        assert len(res_rs["restored"]) == 4 and os.path.isfile(os.path.join(repo_d, ".dividend_cache.json"))
     _nz = round(-0.001, 2)
     if _nz == 0.0:
         _nz = 0.0

@@ -44,6 +44,10 @@ class BaoStockCircuitOpenError(RuntimeError):
     """连续查询失败达到熔断阈值时抛出，停止继续请求 BaoStock。"""
 
 
+class BaoStockQueryError(RuntimeError):
+    """单次 BaoStock 查询在重试后仍失败：fail-closed 抛出，禁止返回空列表冒充「无数据」。"""
+
+
 def is_ashare_bs_code(bs_code):
     """仅保留沪深 A 股（60xxxx / 688xxx / 00xxxx / 30xxxx），排除指数、B 股与基金。"""
     s = str(bs_code or "").strip().lower()
@@ -423,7 +427,7 @@ class _BaoStockSession:
             raise BaoStockCircuitOpenError(
                 f"BaoStock 连续失败 {self.consecutive_failures} 次触发熔断（最后错误: {last_err}）"
             )
-        return []
+        raise BaoStockQueryError(f"BaoStock 查询失败（重试 {self.max_retry} 次后放弃）: {last_err}") from last_err
 
 
 def _discover_delisted(session, start_year=2006):
@@ -827,7 +831,7 @@ def fetch_delisted_baostock(out_path=OUT_PATH, start_year=2006, min_div_years=MI
         print(f"[delisted] 完成：纳入 {payload['delisted_included']} 只高息已退市股 -> {out_path}", flush=True)
         return payload
 
-    except (BaoStockCircuitOpenError, KeyboardInterrupt) as exc:
+    except (BaoStockCircuitOpenError, BaoStockQueryError, KeyboardInterrupt) as exc:
         tripped_err = exc
         payload = _build_payload(
             state, "baostock_delisted_ashare", min_div_years, len(delisted), mode, partial=True
@@ -844,6 +848,8 @@ def fetch_delisted_baostock(out_path=OUT_PATH, start_year=2006, min_div_years=MI
                 only_codes=only_codes, sleep_sec=sleep_sec,
                 checkpoint_every=checkpoint_every, timeout=timeout, incremental=True,
             )
+        if isinstance(exc, BaoStockQueryError):
+            raise
         return payload
     finally:
         session.logout()

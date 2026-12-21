@@ -485,15 +485,20 @@ def run_first_principle_unit_checks():
             return m
 
         sys.modules["baostock"] = _mk_bs(2)
-        _ev, _ok, _bad, _rt = ust._bs_worker(["600000"], "2005-01-01", "2026-12-20")
-        _retry_ok = _ok == ["600000"] and _rt == 2 and _ev.get("600000") == [["2020-04-29", True]]
+        _rows, _ok, _bad, _rt, _cb = ust._bs_worker(["600000"], "2005-01-01", "2026-12-20")
+        _ev = {k: ust.events_from_daily_is_st(v) for k, v in _rows.items()}
+        _ev = {k: v for k, v in _ev.items() if v}
+        _retry_ok = (
+            _ok == ["600000"] and _rt == 2 and _ev.get("600000") == [["2020-04-29", True]]
+            and _cb is False
+        )
         sys.modules["baostock"] = _mk_bs(99)
-        _ev2, _ok2, _bad2, _rt2 = ust._bs_worker(["600001"], "2005-01-01", "2026-12-20")
-        _fail_ok = _ok2 == [] and _bad2 == ["600001"] and _rt2 == 2
+        _rows2, _ok2, _bad2, _rt2, _cb2 = ust._bs_worker(["600001"], "2005-01-01", "2026-12-20")
+        _fail_ok = _ok2 == [] and _bad2 == ["600001"] and _rt2 == 2 and _cb2 is False
         expect(
             "UNIT-BAOSTOCK-RECONNECT-RETRY",
             _retry_ok and _fail_ok,
-            "retry_ok={} fail_ok={} rt={} rt2={}".format(_retry_ok, _fail_ok, _rt, _rt2),
+            "retry_ok={} fail_ok={} rt={} rt2={} rows={}".format(_retry_ok, _fail_ok, _rt, _rt2, _rows),
         )
     finally:
         ust.time.sleep = _orig_sleep
@@ -501,6 +506,41 @@ def run_first_principle_unit_checks():
             sys.modules["baostock"] = _real_bs
         else:
             sys.modules.pop("baostock", None)
+
+    # 11c. 退市脚本会话：查询失败必须 fail-closed 抛错（禁止返回 [] 冒充无数据）+ 连续失败熔断
+    from scripts import fetch_delisted_baostock as fdb
+    _fake_bs = _types.SimpleNamespace(
+        login=lambda: _types.SimpleNamespace(error_code="0"), logout=lambda: None
+    )
+    _sess = fdb._BaoStockSession(_fake_bs, sleep_sec=0, max_retry=0, breaker_limit=2)
+    _fail_closed = False
+    _tripped = False
+    try:
+        _sess.query(lambda: (_ for _ in ()).throw(ConnectionResetError("mock reset")))
+    except fdb.BaoStockQueryError:
+        _fail_closed = True
+    try:
+        _sess.query(lambda: (_ for _ in ()).throw(ConnectionResetError("mock reset 2")))
+    except fdb.BaoStockCircuitOpenError:
+        _tripped = _sess.tripped is True
+    expect(
+        "UNIT-BAOSTOCK-SESSION-FAILCLOSED",
+        _fail_closed and _tripped,
+        "fail_closed={} tripped={}".format(_fail_closed, _tripped),
+    )
+
+    # 11d. ST 增量合并：保留窗口前历史，窗口内跳变按零前视语义无损拼接且幂等
+    _prev = [["2020-01-01", True], ["2020-05-06", False]]
+    _rows = [("2026-12-07", "0"), ("2026-12-08", "1"), ("2026-12-09", "1"), ("2026-12-10", "0")]
+    _merged = ust.merge_incremental_daily_is_st(_prev, _rows)
+    _merged2 = ust.merge_incremental_daily_is_st(_merged, _rows)
+    expect(
+        "UNIT-ST-INCREMENTAL-MERGE",
+        _merged == [["2020-01-01", True], ["2020-05-06", False],
+                    ["2026-12-07", True], ["2026-12-09", False]]
+        and _merged2 == _merged,
+        "merged={} merged2={}".format(_merged, _merged2),
+    )
 
     # 12. 东财回退公告标题解析与零倒推校验单元测试
     expect(

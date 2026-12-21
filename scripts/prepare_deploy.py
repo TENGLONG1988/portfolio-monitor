@@ -8,7 +8,7 @@
   python3 scripts/prepare_deploy.py --restore   # 将暂存目录中的文件原样还原回仓库根目录
 """
 import argparse
-import glob
+import fnmatch
 import json
 import lzma
 import os
@@ -21,10 +21,11 @@ MANIFEST_NAME = ".manifest.json"
 CACHE_JSON = ".dividend_cache.json"
 CACHE_XZ = ".dividend_cache.json.xz"
 
-# 需在部署前移出仓库根目录的大体积/临时文件匹配模式（仅限根目录，绝不触碰源码与 tests）
+# 需在部署前移出仓库根目录的大体积/临时文件匹配模式（仅限根目录，绝不触碰源码与 tests）。
+# 用 fnmatch 而非 glob：glob 的 "*" 不匹配隐藏文件，会漏掉真实存在的 .dividend_price_raw.json / .*.bak。
 BULKY_PATTERNS = (
     ".dividend_cache.json",
-    ".dividend_raw_*.json",
+    ".dividend_*_raw*.json",
     "*.bak",
     "*.bak.*",
     "*.orig",
@@ -52,10 +53,14 @@ def _fmt_mb(n_bytes):
 
 def _find_bulky_files(root):
     found = set()
-    for pat in BULKY_PATTERNS:
-        for p in glob.glob(os.path.join(root, pat)):
-            if os.path.isfile(p):
-                found.add(os.path.basename(p))
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    for name in names:
+        p = os.path.join(root, name)
+        if os.path.isfile(p) and any(fnmatch.fnmatch(name, pat) for pat in BULKY_PATTERNS):
+            found.add(name)
     return sorted(found)
 
 
