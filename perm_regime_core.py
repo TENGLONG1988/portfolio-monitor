@@ -525,6 +525,10 @@ def simulate_perm_regime_v2(
     perm_stats = nav_stats(perm_norm, dates, rf=RF)
     ann_alpha = round((rot_stats["ann"] or 0.0) - (perm_stats["ann"] or 0.0), 2)
     sharpe_diff = round((rot_stats["sharpe"] or 0.0) - (perm_stats["sharpe"] or 0.0), 2)
+    if ann_alpha == 0.0:
+        ann_alpha = 0.0
+    if sharpe_diff == 0.0:
+        sharpe_diff = 0.0
     wins = sum(1 for c in cycles if c["net_excess"] > 0)
     gate_pass = (ann_alpha >= 1.5) and (not any_liq) and (len(cycles) == 0 or wins * 2 >= len(cycles))
 

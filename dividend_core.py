@@ -941,10 +941,18 @@ def _maybe_invalidate_cache():
     return False
 
 
-def _compute_uncached(force=False, params=None):
-    """事实源失效或数据陈旧时返回 None，由上层 fail-closed。"""
-    data = dd.load_data(force=force)
+def _compute_uncached(force=False, params=None, allow_network=False):
+    """事实源失效或数据陈旧时返回 None，由上层 fail-closed。
+
+    默认 allow_network=False：绝不在 Web 请求路径内同步执行 300s+ 全量联网重建，
+    杜绝占住 Singleflight 锁导致 /dividend、/regime 与健康探针级联超时。
+    若开启环境变量 PORTFOLIO_BG_DIVIDEND_REFRESH=1（由 server.py 启动时设置），
+    遇到陈旧缓存会非阻塞拉起后台刷新线程并立即返回 None。
+    """
+    data = dd.load_data(force=force, allow_network=allow_network)
     if data.get("stale"):
+        if (not allow_network) and os.environ.get("PORTFOLIO_BG_DIVIDEND_REFRESH") == "1":
+            dd.trigger_async_refresh(reason="stale_request")
         return None
     uni = dd.load_universe()
     if not all(data.get("fin", {}).get(s["code"]) for s in uni["stocks"]):
@@ -966,14 +974,14 @@ def _compute_uncached(force=False, params=None):
     return out
 
 
-def compute(force=False, params=None):
+def compute(force=False, params=None, allow_network=False):
     """统一入口：无自定义参数时命中进程内 Singleflight TTL 缓存；磁盘缓存更新时自动失效。"""
     if params is not None:
-        return _compute_uncached(force=force, params=params)
+        return _compute_uncached(force=force, params=params, allow_network=allow_network)
     _maybe_invalidate_cache()
 
     def _build():
-        out = _compute_uncached(force=force)
+        out = _compute_uncached(force=force, allow_network=allow_network)
         if isinstance(out, dict):
             _CACHE_META["sig"] = _disk_cache_sig()
             _CACHE_META["price_end"] = out.get("price_end") or ""
