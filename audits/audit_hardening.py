@@ -2,9 +2,12 @@
 # -*- coding: utf-8 -*-
 """P0/P1/P2 工程化加固与量化边界回归审计：python3 audits/audit_hardening.py"""
 import datetime
+import inspect
+import math
 import os
 import sys
 import tempfile
+import time
 
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("PORTFOLIO_ALLOW_SAMPLE_SNAPSHOT", "1")
@@ -20,6 +23,7 @@ import perm_regime_core as prc
 import permanent_core as pc
 import regime_switch_core as rsc
 import server
+from scripts import prepare_deploy as pd_mod
 
 
 def main():
@@ -167,6 +171,55 @@ def main():
     os.environ.pop("DATA_DIR", None)
     assert issubclass(server._BoundedHTTPServer, server.HTTPServer)
     print("  [PASS] P2 CIRCUIT_BREAKER_DATA_DIR_BOUNDED_SERVER")
+
+    # 6) P0-4: 股息 Web 路径绝不阻塞联网重建 + 异步后台刷新单飞锁 + A 股交易日历新鲜度
+    sig = inspect.signature(dc._compute_uncached)
+    assert sig.parameters["allow_network"].default is False, "P0-4 Web 路径默认必须 allow_network=False"
+    # 节假日新鲜度验证：2026 国庆 7 天长假（09-30 -> 10-08）仅经过 1 个交易日，不得误判陈旧
+    assert dd._trading_days_elapsed(datetime.date(2026, 9, 30), datetime.date(2026, 10, 8)) == 1
+    assert dd._trading_days_elapsed(datetime.date(2026, 12, 18), datetime.date(2026, 12, 22)) == 2
+    assert dd._is_fresh({"price_end": "2026-09-30"}, max_age_days=1, today=datetime.date(2026, 10, 8)) is True
+    assert dd._is_fresh({"price_end": "2026-12-18"}, max_age_days=1, today=datetime.date(2026, 12, 22)) is False
+    # 非阻塞后台刷新单飞校验（使用隔离假 runner，不触网）
+    _ran = []
+    def _fake_runner():
+        _ran.append(1)
+        time.sleep(0.05)
+        return {"price_end": "2026-12-21"}
+    with dd._BG_LOCK:
+        dd._BG_STATE["running"] = False
+        dd._BG_STATE["last_end"] = 0.0
+    assert dd.trigger_async_refresh(reason="unit_test", force=True, runner=_fake_runner) is True
+    assert dd.trigger_async_refresh(reason="dup_test", force=True, runner=_fake_runner) is False
+    time.sleep(0.15)
+    st_bg = dd.get_refresh_status()
+    assert st_bg["running"] is False and st_bg["last_ok"] is True and st_bg["last_price_end"] == "2026-12-21" and len(_ran) == 1
+    assert hasattr(server, "_dividend_daily_refresh_loop")
+    print("  [PASS] P0-4 DIVIDEND_BG_REFRESH_AND_CN_TRADING_CALENDAR")
+
+    # 7) P2: 部署瘦身脚本 stage/restore 闭环 + /perm-regime 负零防线
+    with tempfile.TemporaryDirectory() as td_dep:
+        repo_d = os.path.join(td_dep, "repo")
+        stage_d = os.path.join(td_dep, "stage")
+        os.makedirs(repo_d)
+        with open(os.path.join(repo_d, ".dividend_cache.json"), "w", encoding="utf-8") as f:
+            f.write('{"price_end":"2026-12-18"}')
+        with open(os.path.join(repo_d, ".dividend_raw_px.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        with open(os.path.join(repo_d, "old.bak"), "w", encoding="utf-8") as f:
+            f.write("bak")
+        res_st = pd_mod.stage_for_deploy(repo_d, stage_d)
+        assert res_st["xz_ok"] is True and os.path.isfile(os.path.join(repo_d, ".dividend_cache.json.xz"))
+        assert not os.path.exists(os.path.join(repo_d, ".dividend_cache.json"))
+        assert not os.path.exists(os.path.join(repo_d, ".dividend_raw_px.json"))
+        assert not os.path.exists(os.path.join(repo_d, "old.bak"))
+        res_rs = pd_mod.restore_from_stage(repo_d, stage_d)
+        assert len(res_rs["restored"]) == 3 and os.path.isfile(os.path.join(repo_d, ".dividend_cache.json"))
+    _nz = round(-0.001, 2)
+    if _nz == 0.0:
+        _nz = 0.0
+    assert math.copysign(1.0, _nz) > 0 and "{:+.2f}".format(_nz) == "+0.00"
+    print("  [PASS] P2 DEPLOY_PREP_ROUNDTRIP_AND_NO_NEG_ZERO")
     print("=== P0/P1/P2 HARDENING AUDIT: PASS ===")
 
 

@@ -611,23 +611,75 @@ def _disk_sig(path=None):
         return None
 
 
-def _weekdays_elapsed(price_end, today):
-    """price_end 之后至 today（含）之间经过的工作日数（周一至周五）；周末价格不变，不产生滞后。"""
+_CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+# 中国 A 股法定休市工作日（2025–2027）；覆盖元旦/春节/清明/劳动节/端午/中秋/国庆，
+# 超出范围的年份优雅退化为周一至周五工作日计数，防止长假后误判陈旧触发全量联网重建。
+CN_HOLIDAYS = frozenset({
+    # 2025
+    "2025-01-01",
+    "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31",
+    "2025-02-03", "2025-02-04",
+    "2025-04-04",
+    "2025-05-01", "2025-05-02", "2025-05-05",
+    "2025-06-02",
+    "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08",
+    # 2026
+    "2026-01-01", "2026-01-02",
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+    "2026-04-06",
+    "2026-05-01", "2026-05-04", "2026-05-05",
+    "2026-06-19",
+    "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+    # 2027
+    "2027-01-01",
+    "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12",
+    "2027-04-05",
+    "2027-05-03", "2027-05-04", "2027-05-05",
+    "2027-06-09",
+    "2027-09-15",
+    "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
+})
+
+
+def today_cn():
+    """返回北京时间（Asia/Shanghai, UTC+8）当前日期，避免云端服务器 EST/UTC 时区漂移。"""
+    return datetime.datetime.now(_CN_TZ).date()
+
+
+def now_cn():
+    """返回北京时间（Asia/Shanghai, UTC+8）当前 datetime。"""
+    return datetime.datetime.now(_CN_TZ)
+
+
+def is_cn_trading_day(d):
+    """判断给定日期是否为 A 股交易日（排除周末及法定休市日）。"""
+    return d.weekday() < 5 and d.isoformat() not in CN_HOLIDAYS
+
+
+def _trading_days_elapsed(price_end, today):
+    """price_end 之后至 today（含）之间经过的 A 股交易日数（排除周末与法定节假日）。"""
     if price_end >= today:
         return 0
     n = 0
     d = price_end + datetime.timedelta(days=1)
     while d <= today:
-        if d.weekday() < 5:
+        if is_cn_trading_day(d):
             n += 1
         d += datetime.timedelta(days=1)
     return n
 
 
-def _is_fresh(disk, max_age_days=CACHE_MAX_AGE_DAYS, today=None):
-    """检查磁盘缓存是否在有效窗口内（严格按真实行情截止日 price_end 校验，防止复用旧 raw 续命）。
+def _weekdays_elapsed(price_end, today):
+    """兼容旧调用别名：转发至 A 股交易日计数 _trading_days_elapsed。"""
+    return _trading_days_elapsed(price_end, today)
 
-    窗口按工作日计数：周末（周六/周日）不计入滞后，避免周五收盘数据在周末被误判陈旧
+
+def _is_fresh(disk, max_age_days=CACHE_MAX_AGE_DAYS, today=None):
+    """检查磁盘缓存是否在有效窗口内（严格按真实行情截止日 price_end 与 A 股交易日历校验）。
+
+    周末与法定节假日（春节/国庆等）不计入滞后，避免长假后首个交易日误判陈旧
     而触发耗时的全量联网重建。
     """
     if max_age_days is None:
@@ -641,7 +693,80 @@ def _is_fresh(disk, max_age_days=CACHE_MAX_AGE_DAYS, today=None):
         dt = datetime.date.fromisoformat(pe[:10])
     except ValueError:
         return False
-    return _weekdays_elapsed(dt, today or datetime.date.today()) <= max_age_days
+    return _trading_days_elapsed(dt, today or today_cn()) <= max_age_days
+
+
+_BG_LOCK = threading.Lock()
+_BG_COOLDOWN_SEC = 1800.0
+_BG_STATE = {
+    "running": False,
+    "reason": "",
+    "last_start": 0.0,
+    "last_end": 0.0,
+    "last_ok": None,
+    "last_error": "",
+    "last_price_end": "",
+}
+
+
+def get_refresh_status():
+    """返回后台股息全量刷新状态快照（供健康探针与监控排查，绝不阻塞）。"""
+    with _BG_LOCK:
+        st = dict(_BG_STATE)
+    return {
+        "running": bool(st["running"]),
+        "reason": st["reason"],
+        "last_ok": st["last_ok"],
+        "last_error": st["last_error"],
+        "last_price_end": st["last_price_end"],
+        "last_end": time.strftime("%Y-%m-%d %H:%M", time.localtime(st["last_end"])) if st["last_end"] else None,
+    }
+
+
+def trigger_async_refresh(reason="stale", force=False, runner=None):
+    """非阻塞触发后台全量重建（独立锁 + 失败冷却防风暴 + 原子写盘）。
+
+    返回 True 表示本次成功拉起后台刷新线程；False 表示已在运行或处于冷却期。
+    """
+    now = time.time()
+    with _BG_LOCK:
+        if _BG_STATE["running"]:
+            return False
+        if (not force) and _BG_STATE["last_end"] > 0 and (now - _BG_STATE["last_end"]) < _BG_COOLDOWN_SEC:
+            return False
+        _BG_STATE["running"] = True
+        _BG_STATE["reason"] = str(reason or "stale")
+        _BG_STATE["last_start"] = now
+        _BG_STATE["last_error"] = ""
+
+    fn = runner or (lambda: rebuild_all(use_raw=False))
+
+    def _worker():
+        ok = False
+        err = ""
+        pe = ""
+        try:
+            res = fn()
+            if isinstance(res, dict) and not res.get("stale"):
+                ok = True
+                pe = str(res.get("price_end") or "")
+            else:
+                err = str((res or {}).get("reason") or "rebuild returned stale/empty")
+        except Exception as exc:
+            err = str(exc)[:200]
+        finally:
+            with _BG_LOCK:
+                _BG_STATE["running"] = False
+                _BG_STATE["last_end"] = time.time()
+                _BG_STATE["last_ok"] = ok
+                _BG_STATE["last_error"] = err
+                if pe:
+                    _BG_STATE["last_price_end"] = pe
+            print("[dividend-bg-refresh] reason={} ok={} price_end={} err={}".format(
+                reason, ok, pe or "-", err or "-"), flush=True)
+
+    threading.Thread(target=_worker, name="dividend-bg-rebuild", daemon=True).start()
+    return True
 
 
 def _valid(disk, codes):
