@@ -197,6 +197,59 @@ def _fetch_kline(code):
     return code, {}
 
 
+def _fetch_kline_sina_window(code, datalen=40):
+    """新浪未复权日线小窗口（增量日更专用）：只取最近 datalen 个交易日，口径与全量一致。"""
+    url = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+           "CN_MarketData.getKLineData?symbol={code}&scale=240&ma=no&datalen={n}").format(
+        code=_tx_code(code), n=int(datalen))
+    txt = _http(url, retries=3)
+    rows = json.loads(txt)
+    out = {}
+    for x in rows:
+        try:
+            px = float(x["close"])
+            if px > 0:
+                out[str(x["day"])[:10]] = px
+        except (ValueError, TypeError, KeyError):
+            continue
+    return out
+
+
+def _fetch_kline_em_window(code, beg):
+    """东财 push2his 未复权日线窗口（北交所与新浪失败兜底）：fqt=0 保证未复权口径。"""
+    url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid}"
+           "&fields1=f1,f2,f3&fields2=f51,f53&klt=101&fqt=0&beg={beg}&end=20500101").format(
+        secid=_em_secid(code), beg=str(beg).replace("-", ""))
+    txt = _http(url, retries=4, hosts=EM_KLINE_HOSTS)
+    return _parse_em_klines(json.loads(txt))
+
+
+def _fetch_kline_delta(code, since, datalen=40):
+    """返回该股在 since 之后的新增未复权日线 {date: close}（增量日更原子单元）。
+
+    沪深以新浪小窗口为主、东财窗口兜底；北交所新浪无数据直接走东财窗口。
+    两者均为未复权真实成交价，与 build_prices 的口径完全一致，不引入前视或复权回放。
+    """
+    s = str(code or "").strip()
+    is_bse = s.startswith(("4", "8", "92"))
+    if is_bse:
+        fns = (lambda: _fetch_kline_em_window(s, since),)
+    else:
+        fns = (lambda: _fetch_kline_sina_window(s, datalen),
+               lambda: _fetch_kline_em_window(s, since))
+    last_err = None
+    for fn in fns:
+        try:
+            px = fn()
+            if px:
+                return {d: v for d, v in px.items() if d > since}
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    return {}
+
+
 def _fetch_industry(code):
     filt = "(SECURITY_CODE%3D%22" + code + "%22)"
     try:
@@ -500,6 +553,84 @@ def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
     return data
 
 
+def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_workers=8, codes=None):
+    """增量日更（治本路径）：仅追加 price_end 之后的新交易日价格，复用缓存其余事实源。
+
+    与 rebuild_all(use_raw=False) 的本质区别：
+    - 分红/财报/负债/行业是季度/年度低频数据，日更重抓属浪费且触发东财限流；
+    - 全历史价格已在缓存，逐只重抓 6000+ 条是沙箱卡死的根因；
+    - 本函数只抓每只窗口内新增日，4098 只 × 8 并发约 1-2 分钟即可完成。
+
+    防污染约束：
+    - 只接受 date > 旧 price_end 且 <= today 的未复权收盘价（排除未来函数）；
+    - 至少 min_coverage 比例的候选股成功取到新价才推进 price_end，否则 fail-closed；
+    - 原子写盘，失败不改旧缓存。
+    返回 dict(price_end, updated, added, coverage, stale)；异常时向上抛，由后台线程记录。
+    """
+    today = today or today_cn()
+    disk = _read_cache_disk()
+    if not isinstance(disk, dict) or not isinstance(disk.get("prices"), dict):
+        raise RuntimeError("增量更新失败：磁盘缓存无有效 prices")
+    old_pe = str(disk.get("price_end") or "")[:10]
+    if len(old_pe) != 10:
+        raise RuntimeError("增量更新失败：磁盘缓存无有效 price_end")
+    today_s = today.isoformat() if hasattr(today, "isoformat") else str(today)[:10]
+    if old_pe >= today_s:
+        return {"price_end": old_pe, "updated": 0, "added": 0, "coverage": 1.0, "stale": False}
+
+    fetch = delta_fetcher or _fetch_kline_delta
+    if codes is None:
+        uni = load_universe()
+        codes = [s["code"] for s in uni["stocks"]]
+    codes = list(codes)
+    prices = disk["prices"]
+    new_dates = set()
+    updated = 0
+    added = 0
+    t0 = time.time()
+
+    for i in range(0, len(codes), 400):
+        chunk = codes[i:i + 400]
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            futs = {ex.submit(fetch, c, old_pe): c for c in chunk}
+            for f in as_completed(futs):
+                c = futs[f]
+                try:
+                    delta = f.result()
+                except Exception:
+                    continue
+                if not isinstance(delta, dict):
+                    continue
+                accepted = {d: v for d, v in delta.items()
+                            if old_pe < d <= today_s and isinstance(v, (int, float)) and v > 0}
+                if not accepted:
+                    continue
+                series = prices.get(c)
+                if not isinstance(series, dict):
+                    continue
+                series.update(accepted)
+                new_dates.update(accepted)
+                updated += 1
+                added += len(accepted)
+
+    coverage = updated / max(1, len(codes))
+    if not new_dates or coverage < min_coverage:
+        raise RuntimeError(
+            "增量更新失败：新增覆盖 {:.1%} < 门槛 {:.0%}，拒绝推进 price_end（fail-closed）".format(
+                coverage, min_coverage))
+    new_pe = max(new_dates)
+    disk["price_end"] = new_pe
+    disk["updated"] = now_cn().isoformat()
+    disk["market_scan"] = True
+    atomic_write_json(CACHE_PATH, disk)
+    with _LOCK:
+        _MEM["data"], _MEM["ts"], _MEM["sig"] = disk, time.time(), _disk_sig()
+    print("[dividend] 增量更新完成: {} -> {} 更新{}只/{}只 新增{}点 覆盖{:.1%} ({:.0f}s)".format(
+        old_pe, new_pe, updated, len(codes), added, coverage, time.time() - t0), flush=True)
+    return {"price_end": new_pe, "updated": updated, "added": added,
+            "coverage": coverage, "stale": False}
+
+
 def rebuild_all(use_raw=True):
     """全量重建：分红 -> 候选池 -> 财报/负债/价格/行业 -> 组装 universe + cache。"""
     t0 = time.time()
@@ -698,6 +829,8 @@ def _is_fresh(disk, max_age_days=CACHE_MAX_AGE_DAYS, today=None):
 
 _BG_LOCK = threading.Lock()
 _BG_COOLDOWN_SEC = 1800.0
+_BG_TIMEOUT_SEC = 900.0  # 有界超时：增量正常 1-2 分钟，15 分钟即判卡死并释放占位（防永久 running）
+_BG_STATE_PATH = data_path(".dividend_refresh_state.json", BASE)
 _BG_STATE = {
     "running": False,
     "reason": "",
@@ -706,11 +839,38 @@ _BG_STATE = {
     "last_ok": None,
     "last_error": "",
     "last_price_end": "",
+    "timed_out": False,
 }
 
 
+def _bg_load_state():
+    """启动时从磁盘恢复刷新状态（进程重启不丢 last_ok/last_error/last_end）；running 强制归零。"""
+    try:
+        d = read_json(_BG_STATE_PATH)
+        if isinstance(d, dict):
+            for k in ("reason", "last_start", "last_end", "last_ok", "last_error",
+                      "last_price_end", "timed_out"):
+                if k in d:
+                    _BG_STATE[k] = d[k]
+    except Exception:
+        pass
+    # 进程重启后任何在途线程都已消失，running 必须归零，杜绝「僵尸占位」。
+    _BG_STATE["running"] = False
+
+
+def _bg_save_state():
+    """原子落盘刷新状态（调用方须持 _BG_LOCK）。"""
+    try:
+        atomic_write_json(_BG_STATE_PATH, dict(_BG_STATE))
+    except Exception:
+        pass
+
+
+_bg_load_state()
+
+
 def get_refresh_status():
-    """返回后台股息全量刷新状态快照（供健康探针与监控排查，绝不阻塞）。"""
+    """返回后台股息增量刷新状态快照（供健康探针与监控排查，绝不阻塞）。"""
     with _BG_LOCK:
         st = dict(_BG_STATE)
     return {
@@ -719,14 +879,20 @@ def get_refresh_status():
         "last_ok": st["last_ok"],
         "last_error": st["last_error"],
         "last_price_end": st["last_price_end"],
+        "timed_out": bool(st.get("timed_out")),
         "last_end": time.strftime("%Y-%m-%d %H:%M", time.localtime(st["last_end"])) if st["last_end"] else None,
     }
 
 
-def trigger_async_refresh(reason="stale", force=False, runner=None):
-    """非阻塞触发后台全量重建（独立锁 + 失败冷却防风暴 + 原子写盘）。
+def trigger_async_refresh(reason="stale", force=False, runner=None, timeout=None):
+    """非阻塞触发后台增量刷新（独立锁 + 失败冷却 + 有界超时 + 状态持久化）。
 
-    返回 True 表示本次成功拉起后台刷新线程；False 表示已在运行或处于冷却期。
+    治本要点：
+    - 默认 runner 从 rebuild_all(use_raw=False) 改为 incremental_update()，杜绝全历史重抓卡死；
+    - 有界超时：worker 在 timeout 秒内未完成即判失败并释放 running 占位，杜绝永久僵尸；
+    - 状态落盘：每次结束原子写 .dividend_refresh_state.json，进程重启后可见 last_ok/last_error。
+
+    返回 True 表示本次成功拉起线程；False 表示已在运行或处于冷却期。
     """
     now = time.time()
     with _BG_LOCK:
@@ -738,23 +904,38 @@ def trigger_async_refresh(reason="stale", force=False, runner=None):
         _BG_STATE["reason"] = str(reason or "stale")
         _BG_STATE["last_start"] = now
         _BG_STATE["last_error"] = ""
+        _BG_STATE["timed_out"] = False
+        _bg_save_state()
 
-    fn = runner or (lambda: rebuild_all(use_raw=False))
+    fn = runner or incremental_update
+    budget = float(timeout) if timeout else _BG_TIMEOUT_SEC
 
     def _worker():
         ok = False
         err = ""
         pe = ""
+        ex = ThreadPoolExecutor(max_workers=1)
         try:
-            res = fn()
-            if isinstance(res, dict) and not res.get("stale"):
-                ok = True
-                pe = str(res.get("price_end") or "")
+            fut = ex.submit(fn)
+            try:
+                res = fut.result(timeout=budget)
+            except TimeoutError:
+                err = "后台刷新超时 >{}s，已释放占位（fail-closed）".format(int(budget))
+                fut.cancel()
+                with _BG_LOCK:
+                    _BG_STATE["timed_out"] = True
+                # 关键：wait=False，绝不在 worker 内等待卡死任务，否则超时形同虚设。
+                # 卡死子线程随进程退出被回收；running 占位已在 finally 释放，下一轮可重入。
             else:
-                err = str((res or {}).get("reason") or "rebuild returned stale/empty")
+                if isinstance(res, dict) and not res.get("stale"):
+                    ok = True
+                    pe = str(res.get("price_end") or "")
+                else:
+                    err = str((res or {}).get("reason") or "refresh returned stale/empty")
         except Exception as exc:
             err = str(exc)[:200]
         finally:
+            ex.shutdown(wait=False)
             with _BG_LOCK:
                 _BG_STATE["running"] = False
                 _BG_STATE["last_end"] = time.time()
@@ -762,10 +943,11 @@ def trigger_async_refresh(reason="stale", force=False, runner=None):
                 _BG_STATE["last_error"] = err
                 if pe:
                     _BG_STATE["last_price_end"] = pe
-            print("[dividend-bg-refresh] reason={} ok={} price_end={} err={}".format(
-                reason, ok, pe or "-", err or "-"), flush=True)
+                _bg_save_state()
+            print("[dividend-bg-refresh] reason={} ok={} price_end={} err={} timed_out={}".format(
+                reason, ok, pe or "-", err or "-", _BG_STATE.get("timed_out")), flush=True)
 
-    threading.Thread(target=_worker, name="dividend-bg-rebuild", daemon=True).start()
+    threading.Thread(target=_worker, name="dividend-bg-refresh", daemon=True).start()
     return True
 
 

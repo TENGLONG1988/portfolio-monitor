@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 .*_cache.json
 .dividend_cache.json.xz
+.dividend_refresh_state.json
 .page_cache/
 .mem_report.html
 snapshot*.json

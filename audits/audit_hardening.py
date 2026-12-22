@@ -3,6 +3,7 @@
 """P0/P1/P2 工程化加固与量化边界回归审计：python3 audits/audit_hardening.py"""
 import datetime
 import inspect
+import json
 import math
 import os
 import sys
@@ -196,6 +197,78 @@ def main():
     assert st_bg["running"] is False and st_bg["last_ok"] is True and st_bg["last_price_end"] == "2026-12-21" and len(_ran) == 1
     assert hasattr(server, "_dividend_daily_refresh_loop")
     print("  [PASS] P0-4 DIVIDEND_BG_REFRESH_AND_CN_TRADING_CALENDAR")
+
+    # 6b) P0 治本：增量日更（只追加新交易日） + 覆盖率 fail-closed + 有界超时释放占位
+    # 默认 runner 必须已是增量更新，绝不能退回全量重建（防回归卡死）
+    assert dd.trigger_async_refresh.__defaults__ is not None
+    import inspect as _insp
+    _trig_src = _insp.getsource(dd.trigger_async_refresh)
+    # 只检查实际赋值语句行（排除 docstring/注释），防默认 runner 回归全量重建
+    _runner_lines = [ln.strip() for ln in _trig_src.splitlines()
+                     if ln.strip().startswith("fn = runner or")]
+    assert _runner_lines == ["fn = runner or incremental_update"], \
+        "后台默认 runner 必须为增量更新，实为 {}".format(_runner_lines)
+    # 增量合并：假 fetcher 返回新日 + 越界未来日 + 非正数，断言只接受 (旧price_end, today] 的正价
+    old_cache = dd.CACHE_PATH
+    old_mem = dict(dd._MEM)
+    try:
+        with tempfile.TemporaryDirectory() as td_inc:
+            fake_cache = os.path.join(td_inc, ".dividend_cache.json")
+            base = {"prices": {"000001": {"2026-12-18": 10.0},
+                               "000002": {"2026-12-18": 20.0}},
+                    "divs": {"000001": [], "000002": []},
+                    "fin": {"000001": [], "000002": []},
+                    "debt": {"000001": [], "000002": []},
+                    "price_end": "2026-12-18"}
+            json.dump(base, open(fake_cache, "w", encoding="utf-8"))
+            dd.CACHE_PATH = fake_cache
+            dd._MEM.clear()
+            dd._MEM.update({"data": None, "ts": 0.0, "sig": None})
+
+            def _fake_delta(code, since):
+                return {"2026-12-19": 11.0, "2026-12-21": 12.0,
+                        "2026-12-31": 99.0, "2026-12-17": 9.0, "2026-12-22": -1.0}
+
+            r_inc = dd.incremental_update(today=datetime.date(2026, 12, 22),
+                                          delta_fetcher=_fake_delta, min_coverage=0.9,
+                                          codes=["000001", "000002"])
+            disk2 = json.load(open(fake_cache, encoding="utf-8"))
+            got = disk2["prices"]["000001"]
+            assert r_inc["price_end"] == "2026-12-21" and disk2["price_end"] == "2026-12-21"
+            assert got == {"2026-12-18": 10.0, "2026-12-19": 11.0, "2026-12-21": 12.0}, \
+                "增量只接受 (旧price_end, today] 的正价，未来日/旧日/负价必须剔除"
+            # 覆盖率不足 fail-closed：只有 1/2 只成功 -> 拒绝推进 price_end 且不写盘
+            json.dump(base, open(fake_cache, "w", encoding="utf-8"))
+            def _partial(code, since):
+                return {"2026-12-21": 12.0} if code == "000001" else {}
+            try:
+                dd.incremental_update(today=datetime.date(2026, 12, 22),
+                                      delta_fetcher=_partial, min_coverage=0.9,
+                                      codes=["000001", "000002"])
+                raise AssertionError("覆盖率不足必须 fail-closed")
+            except RuntimeError:
+                disk3 = json.load(open(fake_cache, encoding="utf-8"))
+                assert disk3["price_end"] == "2026-12-18", "fail-closed 不得污染旧缓存"
+    finally:
+        dd.CACHE_PATH = old_cache
+        dd._MEM.clear()
+        dd._MEM.update(old_mem)
+
+    # 有界超时：卡死 runner 必须在 budget 内释放 running 占位并标记 timed_out
+    def _stuck():
+        time.sleep(3)
+        return {"price_end": "2026-12-22"}
+    with dd._BG_LOCK:
+        dd._BG_STATE["running"] = False
+        dd._BG_STATE["last_end"] = 0.0
+    assert dd.trigger_async_refresh(reason="timeout-unit", force=True, runner=_stuck, timeout=0.2) is True
+    time.sleep(0.6)
+    st_to = dd.get_refresh_status()
+    assert st_to["running"] is False and st_to["timed_out"] is True and st_to["last_ok"] is False, \
+        "有界超时必须释放占位并 fail-closed"
+    # 状态持久化文件存在（进程重启可恢复）
+    assert os.path.isfile(dd._BG_STATE_PATH), "刷新状态必须落盘"
+    print("  [PASS] P0-4b DIVIDEND_INCREMENTAL_UPDATE_AND_BOUNDED_TIMEOUT")
 
     # 7) P2: 部署瘦身脚本 stage/restore 闭环 + /perm-regime 负零防线
     with tempfile.TemporaryDirectory() as td_dep:
