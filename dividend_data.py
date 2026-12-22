@@ -52,6 +52,8 @@ SINA_KLINE = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/
               "CN_MarketData.getKLineData?symbol={code}&scale=240&ma=no&datalen=6000")
 EM_KLINE = ("https://{HOST}/api/qt/stock/kline/get?secid={secid}"
             "&fields1=f1,f2,f3&fields2=f51,f53&klt=101&fqt=0&beg=20010101&end=20500101")
+EM_KLINE_AMT = ("https://{HOST}/api/qt/stock/kline/get?secid={secid}"
+                "&fields1=f1,f2,f3&fields2=f51,f53,f57&klt=101&fqt=0&beg=20010101&end=20500101")
 EM_KLINE_HOSTS = (
     "push2his.eastmoney.com",
     "82.push2his.eastmoney.com",
@@ -250,6 +252,119 @@ def _fetch_kline_delta(code, since, datalen=40):
     return {}
 
 
+def _parse_em_klines_with_amt(payload):
+    """解析东财 push2his 未复权日线（含成交额 f57，单位元）为 ({date: close}, {date: amount})。"""
+    klines = ((payload or {}).get("data") or {}).get("klines") or []
+    px_out, amt_out = {}, {}
+    for line in klines:
+        parts = str(line).split(",")
+        if len(parts) < 2:
+            continue
+        d = parts[0][:10]
+        try:
+            px = float(parts[1])
+            if px > 0:
+                px_out[d] = px
+                if len(parts) >= 3:
+                    amt = float(parts[2])
+                    if amt >= 0:
+                        amt_out[d] = amt
+        except (ValueError, TypeError):
+            continue
+    return px_out, amt_out
+
+
+def _parse_sina_klines_with_amt(rows):
+    """解析新浪未复权日线 JSON：volume 为股数，close * volume 为当日成交额（元）。"""
+    px_out, amt_out = {}, {}
+    for x in rows or []:
+        try:
+            px = float(x["close"])
+            if px <= 0:
+                continue
+            d = str(x["day"])[:10]
+            px_out[d] = px
+            vol = max(0.0, float(x.get("volume") or 0.0))
+            amt_out[d] = px * vol
+        except (ValueError, TypeError, KeyError):
+            continue
+    return px_out, amt_out
+
+
+def _fetch_kline_em_with_amt(code):
+    """东财 push2his 未复权日线及成交额（元）。"""
+    url = EM_KLINE_AMT.format(HOST="{HOST}", secid=_em_secid(code))
+    txt = _http(url, retries=4, hosts=EM_KLINE_HOSTS)
+    return _parse_em_klines_with_amt(json.loads(txt))
+
+
+def _fetch_kline_sina_with_amt(code):
+    """新浪未复权日线及成交额（close * volume，元）。"""
+    url = SINA_KLINE.format(code=_tx_code(code))
+    txt = _http(url, retries=3)
+    return _parse_sina_klines_with_amt(json.loads(txt))
+
+
+def _fetch_kline_with_amt(code):
+    """未复权日线与成交额：北交所优先东财，沪深优先新浪并自动回退东财。"""
+    s = str(code or "").strip()
+    is_bse = s.startswith(("4", "8", "92"))
+    order = (_fetch_kline_em_with_amt, _fetch_kline_sina_with_amt) if is_bse else (
+        _fetch_kline_sina_with_amt, _fetch_kline_em_with_amt)
+    last_err = None
+    for fn in order:
+        try:
+            px, amt = fn(s)
+            if px:
+                return code, px, amt
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    return code, {}, {}
+
+
+def _fetch_kline_sina_window_with_amt(code, datalen=40):
+    """新浪未复权日线小窗口（含成交额元，增量日更回填 ADV20 专用）。"""
+    url = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+           "CN_MarketData.getKLineData?symbol={code}&scale=240&ma=no&datalen={n}").format(
+        code=_tx_code(code), n=int(datalen))
+    txt = _http(url, retries=3)
+    return _parse_sina_klines_with_amt(json.loads(txt))
+
+
+def _fetch_kline_em_window_with_amt(code, beg):
+    """东财 push2his 未复权日线窗口（含成交额元，多主机轮询）。"""
+    url = ("https://{HOST}/api/qt/stock/kline/get?secid={secid}"
+           "&fields1=f1,f2,f3&fields2=f51,f53,f57&klt=101&fqt=0&beg={beg}&end=20500101").format(
+        HOST="{HOST}", secid=_em_secid(code), beg=str(beg).replace("-", ""))
+    txt = _http(url, retries=4, hosts=EM_KLINE_HOSTS)
+    return _parse_em_klines_with_amt(json.loads(txt))
+
+
+def _fetch_kline_delta_with_amt(code, since, datalen=40):
+    """返回 (新增未复权日线 {date>since: close}, 窗口成交额 {date: amount_yuan})。"""
+    s = str(code or "").strip()
+    is_bse = s.startswith(("4", "8", "92"))
+    if is_bse:
+        fns = (lambda: _fetch_kline_em_window_with_amt(s, since),)
+    else:
+        fns = (lambda: _fetch_kline_sina_window_with_amt(s, datalen),
+               lambda: _fetch_kline_em_window_with_amt(s, since))
+    last_err = None
+    for fn in fns:
+        try:
+            px, amt = fn()
+            if px:
+                return ({d: v for d, v in px.items() if d > since},
+                        {d: a for d, a in amt.items() if a >= 0})
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    return {}, {}
+
+
 def _fetch_industry(code):
     filt = "(SECURITY_CODE%3D%22" + code + "%22)"
     try:
@@ -408,6 +523,27 @@ def build_prices(codes, batch=400, workers=8):
     return prices, fail
 
 
+def build_prices_and_amounts(codes, batch=400, workers=8):
+    """全市场未复权日线与成交额（元）：分批并发，逐只失败隔离；返回 (prices, amounts, fail)。"""
+    prices, amounts, fail = {}, {}, []
+    for i in range(0, len(codes), batch):
+        chunk = codes[i:i + batch]
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_fetch_kline_with_amt, c) for c in chunk]
+            for f in as_completed(futs):
+                try:
+                    code, px, amt = f.result()
+                except Exception:
+                    continue
+                if px:
+                    prices[code] = px
+                    if amt:
+                        amounts[code] = amt
+                else:
+                    fail.append(code)
+    return prices, amounts, fail
+
+
 def build_industries(codes, batch=300, workers=10):
     out = {}
     for i in range(0, len(codes), batch):
@@ -460,6 +596,7 @@ RAW_FIN = data_path(".dividend_fin_raw.json", BASE)
 RAW_DEBT = data_path(".dividend_debt_raw.json", BASE)
 RAW_IND = data_path(".dividend_industry_raw.json", BASE)
 RAW_PX = data_path(".dividend_price_raw.json", BASE)
+RAW_AMT = data_path(".dividend_amount_raw.json", BASE)
 RAW_DELISTED = data_path(".dividend_delisted_raw.json", BASE)
 
 
@@ -472,7 +609,7 @@ def load_delisted_raw():
     return None
 
 
-def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
+def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0, amounts=None):
     """把已落盘的 raw 事实源组装为 universe + cache（不再联网）。"""
     # 数据截止 = 全局价格末日；剔除未来除权事件，杜绝未来函数
     as_of = max(max(p) for p in prices.values() if p)
@@ -546,6 +683,10 @@ def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
             "price_end": max(max(p) for p in prices_out.values() if p),
             "updated": datetime.date.today().isoformat(),
             "market_scan": True}
+    if isinstance(amounts, dict) and amounts:
+        amts_out = {c: amounts[c] for c in keep if amounts.get(c)}
+        if amts_out:
+            data["amounts"] = amts_out
     atomic_write_json(CACHE_PATH, data)
     _MEM["data"], _MEM["ts"], _MEM["sig"] = data, time.time(), _disk_sig()
     print("[dividend] 组装完成: universe {} 只 cache {:.0f}MB ({:.0f}s)".format(
@@ -554,12 +695,12 @@ def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
 
 
 def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_workers=8, codes=None):
-    """增量日更（治本路径）：仅追加 price_end 之后的新交易日价格，复用缓存其余事实源。
+    """增量日更（治本路径）：仅追加 price_end 之后的新交易日价格与窗口成交额，复用缓存其余事实源。
 
     与 rebuild_all(use_raw=False) 的本质区别：
     - 分红/财报/负债/行业是季度/年度低频数据，日更重抓属浪费且触发东财限流；
     - 全历史价格已在缓存，逐只重抓 6000+ 条是沙箱卡死的根因；
-    - 本函数只抓每只窗口内新增日，4098 只 × 8 并发约 1-2 分钟即可完成。
+    - 本函数只抓每只窗口内新增日（顺带回填近 40 日成交额），4098 只 × 8 并发约 1-2 分钟即可完成。
 
     防污染约束：
     - 只接受 date > 旧 price_end 且 <= today 的未复权收盘价（排除未来函数）；
@@ -578,12 +719,14 @@ def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_wo
     if old_pe >= today_s:
         return {"price_end": old_pe, "updated": 0, "added": 0, "coverage": 1.0, "stale": False}
 
-    fetch = delta_fetcher or _fetch_kline_delta
+    fetch = delta_fetcher or _fetch_kline_delta_with_amt
     if codes is None:
         uni = load_universe()
         codes = [s["code"] for s in uni["stocks"]]
     codes = list(codes)
     prices = disk["prices"]
+    pending_px = {}
+    pending_amts = {}
     new_dates = set()
     updated = 0
     added = 0
@@ -596,8 +739,14 @@ def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_wo
             for f in as_completed(futs):
                 c = futs[f]
                 try:
-                    delta = f.result()
+                    res = f.result()
                 except Exception:
+                    continue
+                if isinstance(res, tuple) and len(res) == 2:
+                    delta, win_amt = res
+                elif isinstance(res, dict):
+                    delta, win_amt = res, None
+                else:
                     continue
                 if not isinstance(delta, dict):
                     continue
@@ -608,7 +757,16 @@ def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_wo
                 series = prices.get(c)
                 if not isinstance(series, dict):
                     continue
-                series.update(accepted)
+                pending_px[c] = accepted
+                if isinstance(win_amt, dict) and win_amt:
+                    acc_amt = {
+                        str(d)[:10]: float(a)
+                        for d, a in win_amt.items()
+                        if len(str(d)) >= 10 and str(d)[:10] <= today_s
+                        and isinstance(a, (int, float)) and a >= 0
+                    }
+                    if acc_amt:
+                        pending_amts[c] = acc_amt
                 new_dates.update(accepted)
                 updated += 1
                 added += len(accepted)
@@ -618,6 +776,23 @@ def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_wo
         raise RuntimeError(
             "增量更新失败：新增覆盖 {:.1%} < 门槛 {:.0%}，拒绝推进 price_end（fail-closed）".format(
                 coverage, min_coverage))
+    for c, accepted in pending_px.items():
+        prices[c].update(accepted)
+    if pending_amts:
+        amts = disk.get("amounts")
+        if not isinstance(amts, dict):
+            amts = {}
+            disk["amounts"] = amts
+        for c, acc_amt in pending_amts.items():
+            cur = amts.get(c)
+            if not isinstance(cur, dict):
+                cur = {}
+            was_full = len(cur) > 160
+            cur.update(acc_amt)
+            if (not was_full) and len(cur) > 160:
+                keep_keys = sorted(cur)[-160:]
+                cur = {k: cur[k] for k in keep_keys}
+            amts[c] = cur
     new_pe = max(new_dates)
     disk["price_end"] = new_pe
     disk["updated"] = now_cn().isoformat()
@@ -625,10 +800,10 @@ def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_wo
     atomic_write_json(CACHE_PATH, disk)
     with _LOCK:
         _MEM["data"], _MEM["ts"], _MEM["sig"] = disk, time.time(), _disk_sig()
-    print("[dividend] 增量更新完成: {} -> {} 更新{}只/{}只 新增{}点 覆盖{:.1%} ({:.0f}s)".format(
-        old_pe, new_pe, updated, len(codes), added, coverage, time.time() - t0), flush=True)
+    print("[dividend] 增量更新完成: {} -> {} 更新{}只/{}只 新增{}点 覆盖{:.1%} 成交额回填{}只 ({:.0f}s)".format(
+        old_pe, new_pe, updated, len(codes), added, coverage, len(pending_amts), time.time() - t0), flush=True)
     return {"price_end": new_pe, "updated": updated, "added": added,
-            "coverage": coverage, "stale": False}
+            "coverage": coverage, "amt_updated": len(pending_amts), "stale": False}
 
 
 def rebuild_all(use_raw=True):
@@ -649,12 +824,16 @@ def rebuild_all(use_raw=True):
                 inds = json.load(f)
             with open(RAW_PX, encoding="utf-8") as f:
                 prices = json.load(f)
+            amounts = None
+            if os.path.exists(RAW_AMT):
+                with open(RAW_AMT, encoding="utf-8") as f:
+                    amounts = json.load(f)
             cand = uni_raw["cand"]
             names = uni_raw["names"]
             print("[dividend] 复用 raw: 分红{} 候选{} 财报{} 负债{} 行业{} 价格{} ({:.0f}s)".format(
                 len(allrows), len(cand), len(finrows), len(debtrows), len(inds), len(prices),
                 time.time() - t0), flush=True)
-            return _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0)
+            return _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0, amounts=amounts)
         except Exception as e:
             print("[dividend] raw 复用失败，转联网重建:", str(e)[:100], flush=True)
     return _rebuild_network(t0)
@@ -669,9 +848,9 @@ def _rebuild_network(t0):
     print("[dividend] 财报 {} 只 ({:.0f}s)".format(len(fin), time.time() - t0), flush=True)
     debt = build_debts(cand)
     print("[dividend] 负债率 {} 只 ({:.0f}s)".format(len(debt), time.time() - t0), flush=True)
-    prices, fail = build_prices(cand)
-    print("[dividend] 价格 {} 只 失败 {} ({:.0f}s)".format(
-        len(prices), len(fail), time.time() - t0), flush=True)
+    prices, amounts, fail = build_prices_and_amounts(cand)
+    print("[dividend] 价格 {} 只 成交额 {} 只 失败 {} ({:.0f}s)".format(
+        len(prices), len(amounts), len(fail), time.time() - t0), flush=True)
     inds = build_industries(cand)
     atomic_write_json(RAW_DIV, allrows)
     atomic_write_json(RAW_UNI, {"cand": cand, "names": names})
@@ -686,7 +865,9 @@ def _rebuild_network(t0):
     atomic_write_json(RAW_DEBT, debt_raw)
     atomic_write_json(RAW_IND, inds)
     atomic_write_json(RAW_PX, prices)
-    return _assemble(cand, names, allrows, fin_raw, debt_raw, inds, prices, t0)
+    if amounts:
+        atomic_write_json(RAW_AMT, amounts)
+    return _assemble(cand, names, allrows, fin_raw, debt_raw, inds, prices, t0, amounts=amounts)
 
 
 # ---------- 对外接口 ----------

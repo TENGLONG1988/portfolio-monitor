@@ -938,25 +938,47 @@ class Handler(BaseHTTPRequestHandler):
                     "%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(_cache_p)))
             except OSError:
                 _cache_mtime = None
+            _bp = d.get("best_practice") or {}
+            _bp_st = _bp.get("stats") or {}
+            _bp_rg = _bp.get("reality_gate") or {}
+            _hz = {
+                "ok": True, "page": "dividend",
+                "start": d["start"], "end": d["end"],
+                "points": len(d["dates"]),
+                "ret": round(d["stats"].get("ret", 0), 2),
+                "ann": round(d["stats"].get("ann", 0), 2),
+                "mdd": round(d["stats"].get("mdd", 0), 2),
+                "trades": d["trade_count"],
+                "holdings": len(d["holdings"]),
+                "universe_stocks": len(uni["stocks"]),
+                "universe_note": d.get("universe_note"),
+                "bse_included": sa.get("bse_included"),
+                "delisted_included": sa.get("delisted_included"),
+                "excluded_no_price": sa.get("excluded_no_price"),
+                "data_dir_set": bool(os.environ.get("DATA_DIR", "").strip()),
+                "cache_updated": _cache_mtime,
+                "bg_refresh": dv.dd.get_refresh_status(),
+            }
+            if _bp:
+                _hz["best_practice"] = {
+                    "ann": round(_bp_st.get("ann", 0), 2),
+                    "mdd": round(_bp_st.get("mdd", 0), 2),
+                    "sharpe": round(_bp_st.get("sharpe", 0), 3),
+                    "calmar": round(_bp_st.get("calmar", 0), 2),
+                    "holdings": len(_bp.get("holdings") or []),
+                    "trades": _bp.get("trade_count", 0),
+                    "recent_10y": _bp_rg.get("bp_10y") or {},
+                    "reality_gate": {
+                        "has_amounts": bool(_bp_rg.get("has_amounts")),
+                        "pool_checked": _bp_rg.get("pool_checked", 0),
+                        "flagged_count": _bp_rg.get("flagged_count", 0),
+                        "gate1_trap_triggered": bool(_bp_rg.get("gate1_trap_triggered")),
+                        "calmar_diff_d8_vs_py_10y": _bp_rg.get("calmar_diff_d8_vs_py_10y"),
+                        "gate2_d8_calmar_weak": bool(_bp_rg.get("gate2_d8_calmar_weak")),
+                    },
+                }
             self._send(200, "application/json; charset=utf-8",
-                       json.dumps({
-                           "ok": True, "page": "dividend",
-                           "start": d["start"], "end": d["end"],
-                           "points": len(d["dates"]),
-                           "ret": round(d["stats"].get("ret", 0), 2),
-                           "ann": round(d["stats"].get("ann", 0), 2),
-                           "mdd": round(d["stats"].get("mdd", 0), 2),
-                           "trades": d["trade_count"],
-                           "holdings": len(d["holdings"]),
-                           "universe_stocks": len(uni["stocks"]),
-                           "universe_note": d.get("universe_note"),
-                           "bse_included": sa.get("bse_included"),
-                           "delisted_included": sa.get("delisted_included"),
-                           "excluded_no_price": sa.get("excluded_no_price"),
-                           "data_dir_set": bool(os.environ.get("DATA_DIR", "").strip()),
-                           "cache_updated": _cache_mtime,
-                           "bg_refresh": dv.dd.get_refresh_status(),
-                       }, ensure_ascii=False).encode("utf-8"))
+                       json.dumps(_hz, ensure_ascii=False).encode("utf-8"))
             return
         if path in ("/index.html", "/home"):
             path = "/"
