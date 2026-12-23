@@ -1106,7 +1106,8 @@ def audit(r, data, uni, html, st_events=None):
                 fails.append("PAGE: payload 与结果对象不一致")
             bp_obj = r.get("best_practice")
             if bp_obj:
-                for bk in ("bp_v", "bp_p", "py_v"):
+                bkeys = ("bp_v", "bp_p", "py_v") + (("bpy_v",) if bp_obj.get("bp_yield_values") else ())
+                for bk in bkeys:
                     if len(payload.get(bk) or []) != len(dates):
                         fails.append("BP-NAV: {} 长度与 dates 不一致".format(bk))
                 bp_ind_w = {}

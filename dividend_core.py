@@ -1597,18 +1597,20 @@ def _d9_filter_reason(item):
     return "盈利覆盖股息/Vol120排序优胜替换"
 
 
-def _build_reality_gate_and_diff(d8_out, bp_out, py_out, has_amounts):
-    """汇总红蓝对抗现实闸门抽检、全周期/双十年三线消融与 D8/D9 v2 持仓差异。"""
+def _build_reality_gate_and_diff(d8_out, bp_out, py_out, has_amounts, bpy_out=None):
+    """汇总红蓝对抗现实闸门抽检、全周期/双十年多线消融与 D8/D9 v2 持仓差异。"""
     d8_full = d8_out.get("stats") or {}
     bp_full = bp_out.get("stats") or {}
     py_full = py_out.get("stats") or {} if py_out else {}
 
     d8_06_15 = _slice_nav_stats(d8_out.get("dates"), d8_out.get("values"), "2006-01-01", "2015-12-31")
     bp_06_15 = _slice_nav_stats(bp_out.get("dates"), bp_out.get("values"), "2006-01-01", "2015-12-31")
+    bpy_06_15 = _slice_nav_stats(bpy_out.get("dates"), bpy_out.get("values"), "2006-01-01", "2015-12-31") if bpy_out else {}
     py_06_15 = _slice_nav_stats(py_out.get("dates"), py_out.get("values"), "2006-01-01", "2015-12-31") if py_out else {}
 
     d8_10y = _slice_nav_stats(d8_out.get("dates"), d8_out.get("values"), "2016-01-01")
     bp_10y = _slice_nav_stats(bp_out.get("dates"), bp_out.get("values"), "2016-01-01")
+    bpy_10y = _slice_nav_stats(bpy_out.get("dates"), bpy_out.get("values"), "2016-01-01") if bpy_out else {}
     py_10y = _slice_nav_stats(py_out.get("dates"), py_out.get("values"), "2016-01-01") if py_out else {}
 
     flagged_items = []
@@ -1703,9 +1705,11 @@ def _build_reality_gate_and_diff(d8_out, bp_out, py_out, has_amounts):
         "d9_vs_d8_10y": _stat_diff(bp_10y, d8_10y),
         "d8_06_15": d8_06_15,
         "bp_06_15": bp_06_15,
+        "bpy_06_15": bpy_06_15,
         "py_06_15": py_06_15,
         "d8_10y": d8_10y,
         "bp_10y": bp_10y,
+        "bpy_10y": bpy_10y,
         "py_10y": py_10y,
         "consensus_codes": consensus_codes,
         "removed_from_d8": removed_from_d8,
@@ -1748,14 +1752,18 @@ def _compute_uncached(force=False, params=None, allow_network=False):
         bp = simulate(data["prices"], data["divs"], data.get("fin", {}),
                       uni["stocks"], BEST_PRACTICE_PARAMS, debt=data.get("debt", {}),
                       st_events=st_events, amounts=amounts, _ctx=ctx)
+        bpy = simulate(data["prices"], data["divs"], data.get("fin", {}),
+                       uni["stocks"], BEST_PRACTICE_YIELD_PARAMS, debt=data.get("debt", {}),
+                       st_events=st_events, amounts=amounts, _ctx=ctx)
         py = simulate(data["prices"], data["divs"], data.get("fin", {}),
                       uni["stocks"], {"rank_mode": "yield"}, debt=data.get("debt", {}),
                       st_events=st_events, amounts=amounts, _ctx=ctx)
         if bp:
             aligned_bp_v = _align_nav(out["dates"], bp["dates"], bp["values"], 100.0)
             aligned_bp_p = _align_nav(out["dates"], bp["dates"], bp["price_values"], 100.0)
+            aligned_bpy_v = _align_nav(out["dates"], bpy["dates"], bpy["values"], 100.0) if bpy else []
             aligned_py_v = _align_nav(out["dates"], py["dates"], py["values"], 100.0) if py else []
-            rg = _build_reality_gate_and_diff(out, bp, py, ctx.get("has_amounts"))
+            rg = _build_reality_gate_and_diff(out, bp, py, ctx.get("has_amounts"), bpy_out=bpy)
             out["best_practice"] = {
                 "name": "D9 v2 最佳实践版（盈利覆盖股息 · 注水低波再平衡 · 全板块流动性）",
                 "params": dict(BEST_PRACTICE_PARAMS),
@@ -1763,9 +1771,13 @@ def _compute_uncached(force=False, params=None, allow_network=False):
                 "end": bp["end"],
                 "values": aligned_bp_v,
                 "price_values": aligned_bp_p,
+                "bp_yield_values": aligned_bpy_v,
                 "pure_yield_values": aligned_py_v,
                 "stats": bp["stats"],
                 "price_stats": bp["price_stats"],
+                "bp_yield_stats": bpy["stats"] if bpy else {},
+                "bp_yield_trade_count": bpy["trade_count"] if bpy else 0,
+                "bp_yield_summary": bpy["summary"] if bpy else {},
                 "pure_yield_stats": py["stats"] if py else {},
                 "pure_yield_trade_count": py["trade_count"] if py else 0,
                 "pure_yield_summary": py["summary"] if py else {},
@@ -1903,14 +1915,14 @@ CHART_JS = r"""
   if (!C || !el || !window.CanvasRenderingContext2D) return;
   var D; try { D = JSON.parse(el.textContent); } catch (e) { return; }
   var dates = D.d || [], vals = D.v || [], pvals = D.p || [], n = dates.length;
-  var bpv = D.bp_v || [], bpp = D.bp_p || [], pyv = D.py_v || [];
+  var bpv = D.bp_v || [], bpyv = D.bpy_v || [], bpp = D.bp_p || [], pyv = D.py_v || [];
   if (!n) return;
   var canvas = document.getElementById('dvCanvas'), tip = document.getElementById('dvTip');
   if (!canvas) return;
   var host = canvas.closest('.dv-panel') || document.documentElement;
   var view = { a: 0, b: n - 1 }, hover = -1, geom = null;
   var MINSPAN = Math.min(15, n - 1);
-  var vis = { bp_v: true, v: true, py_v: true, p: true, bp_p: false };
+  var vis = { bp_v: true, bpy_v: true, v: true, py_v: true, p: true, bp_p: false };
 
   var legBtns = host.querySelectorAll('.dv-leg-btn[data-ser]');
   Array.prototype.forEach.call(legBtns, function (btn) {
@@ -1937,6 +1949,7 @@ CHART_JS = r"""
     var i0 = Math.max(0, Math.floor(view.a)), i1 = Math.min(n - 1, Math.ceil(view.b));
     var arrs = [];
     if (vis.bp_v && bpv.length === n) arrs.push(bpv);
+    if (vis.bpy_v && bpyv.length === n) arrs.push(bpyv);
     if (vis.v && vals.length === n) arrs.push(vals);
     if (vis.py_v && pyv.length === n) arrs.push(pyv);
     if (vis.p && pvals.length === n) arrs.push(pvals);
@@ -1958,10 +1971,11 @@ CHART_JS = r"""
                 padL, padR, padT, padB, ph, X);
 
     var cD9 = C.cv(host, '--under') || '#047857';
+    var cBPY = C.cv(host, '--accent') || '#b45309';
     var cD8 = C.cv(host, '--futu') || '#0038d1';
     var cPY = C.cv(host, '--flat') || '#526071';
     var cPX = C.cv(host, '--over') || '#c81e1e';
-    var cBPP = C.cv(host, '--accent') || '#b45309';
+    var cBPP = C.cv(host, '--faint2') || '#64748b';
 
     function mkPts(arr) {
       var out = [];
@@ -1970,6 +1984,7 @@ CHART_JS = r"""
     }
 
     var ptsBP = (vis.bp_v && bpv.length === n) ? mkPts(bpv) : [];
+    var ptsBPY = (vis.bpy_v && bpyv.length === n) ? mkPts(bpyv) : [];
     var ptsD8 = (vis.v && vals.length === n) ? mkPts(vals) : [];
     var ptsPY = (vis.py_v && pyv.length === n) ? mkPts(pyv) : [];
     var ptsPX = (vis.p && pvals.length === n) ? mkPts(pvals) : [];
@@ -1982,10 +1997,12 @@ CHART_JS = r"""
     if (ptsBPP.length) C.strokePts(ctx, ptsBPP, cBPP, 1.5, [5, 4]);
     if (ptsPY.length) C.strokePts(ctx, ptsPY, cPY, 1.6, [2, 3]);
     if (ptsD8.length) C.strokePts(ctx, ptsD8, cD8, 2.1, null);
+    if (ptsBPY.length) C.strokePts(ctx, ptsBPY, cBPY, 2.0, null);
     if (ptsBP.length) C.strokePts(ctx, ptsBP, cD9, 2.4, null);
 
     if (i1 === n - 1) {
       if (ptsD8.length) C.drawEndDot(ctx, host, ptsD8[ptsD8.length - 1].x, ptsD8[ptsD8.length - 1].y, cD8, 2.8);
+      if (ptsBPY.length) C.drawEndDot(ctx, host, ptsBPY[ptsBPY.length - 1].x, ptsBPY[ptsBPY.length - 1].y, cBPY, 2.8);
       if (ptsBP.length) C.drawEndDot(ctx, host, ptsBP[ptsBP.length - 1].x, ptsBP[ptsBP.length - 1].y, cD9, 3.1);
     }
 
@@ -1993,25 +2010,31 @@ CHART_JS = r"""
       var hx = X(hover);
       C.drawCrosshair(ctx, host, hx, padT, ph, dates[hover], w, h, padB, padL, padR);
       if (vis.v && vals.length === n) C.drawFocusDot(ctx, host, hx, Y(vals[hover]), cD8, 3.0);
+      if (vis.bpy_v && bpyv.length === n) C.drawFocusDot(ctx, host, hx, Y(bpyv[hover]), cBPY, 3.0);
       if (vis.bp_v && bpv.length === n) C.drawFocusDot(ctx, host, hx, Y(bpv[hover]), cD9, 3.2);
       if (tip) {
         var html = '<div style="font-weight:700;color:var(--ink)">' + dates[hover] + '</div>';
         if (bpv.length === n) {
           var bv = bpv[hover], bchg = bv - 100;
-          html += '<div>D9 最佳实践含息 <em style="font-style:normal;font-weight:700;margin-left:8px;color:var(--under)">' +
+          html += '<div>D9 v2 最佳实践含息 <em style="font-style:normal;font-weight:700;margin-left:8px;color:var(--under)">' +
             bv.toFixed(2) + ' (' + (bchg >= 0 ? '+' : '') + bchg.toFixed(2) + '%)</em></div>';
+        }
+        if (bpyv.length === n) {
+          var byv = bpyv[hover], bychg = byv - 100;
+          html += '<div>D9 v2 股息率排序含息 <em style="font-style:normal;font-weight:700;margin-left:8px;color:var(--accent)">' +
+            byv.toFixed(2) + ' (' + (bychg >= 0 ? '+' : '') + bychg.toFixed(2) + '%)</em></div>';
         }
         var chg = vals[hover] - 100;
         html += '<div>D8 基线含息 <em style="font-style:normal;font-weight:700;margin-left:8px;color:var(--futu)">' +
           vals[hover].toFixed(2) + ' (' + (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%)</em></div>';
         if (bpv.length === n) {
           var diff = bpv[hover] - vals[hover];
-          html += '<div>D9 相对 D8 净值差 <em style="font-style:normal;font-weight:700;margin-left:8px;color:' +
+          html += '<div>D9 v2 相对 D8 净值差 <em style="font-style:normal;font-weight:700;margin-left:8px;color:' +
             (diff >= 0 ? 'var(--under)' : 'var(--over)') + '">' + (diff >= 0 ? '+' : '') + diff.toFixed(2) + '</em></div>';
         }
         if (pyv.length === n) {
           var yv = pyv[hover], ychg = yv - 100;
-          html += '<div>纯股息率含息 <em style="font-style:normal;font-weight:700;margin-left:8px;color:var(--flat)">' +
+          html += '<div>纯股息率含息(D8) <em style="font-style:normal;font-weight:700;margin-left:8px;color:var(--flat)">' +
             yv.toFixed(2) + ' (' + (ychg >= 0 ? '+' : '') + ychg.toFixed(2) + '%)</em></div>';
         }
         if (pvals.length === n) {
@@ -2120,12 +2143,16 @@ def _render_ablation_card(r, bp):
     st_py = bp.get("pure_yield_stats") or {}
     d8_06 = rg.get("d8_06_15") or {}
     bp_06 = rg.get("bp_06_15") or {}
+    bpy_06 = rg.get("bpy_06_15") or {}
     py_06 = rg.get("py_06_15") or {}
     d8_10y = rg.get("d8_10y") or {}
     bp_10y = rg.get("bp_10y") or {}
+    bpy_10y = rg.get("bpy_10y") or {}
     py_10y = rg.get("py_10y") or {}
+    st_bpy = bp.get("bp_yield_stats") or {}
     sm_d8 = r.get("summary") or {}
     sm_bp = bp.get("summary") or {}
+    sm_bpy = bp.get("bp_yield_summary") or {}
     sm_py = bp.get("pure_yield_summary") or {}
 
     g1_bad = bool(rg.get("gate1_trap_triggered"))
@@ -2186,8 +2213,9 @@ def _render_ablation_card(r, bp):
 
     rows_html = (
         _row("D9 v2 最佳实践版（推荐对比）", True, st_bp, bp_06, bp_10y, bp.get("trade_count"), sm_bp)
+        + (_row("D9 v2 股息率排序版（第三步纯股息）", False, st_bpy, bpy_06, bpy_10y, bp.get("bp_yield_trade_count"), sm_bpy) if st_bpy else "")
         + _row("D8 基线版（当前线上）", False, st_d8, d8_06, d8_10y, r.get("trade_count"), sm_d8)
-        + _row("纯股息率版（无波动惩罚）", False, st_py, py_06, py_10y, bp.get("pure_yield_trade_count"), sm_py)
+        + _row("纯股息率版（D8无波动惩罚）", False, st_py, py_06, py_10y, bp.get("pure_yield_trade_count"), sm_py)
     )
     return (
         '<div class="dv-card bp">'
@@ -2445,12 +2473,19 @@ def render_block(r):
         pl_obj["bp_v"] = bp.get("values") or []
         pl_obj["bp_p"] = bp.get("price_values") or []
         pl_obj["py_v"] = bp.get("pure_yield_values") or []
+        if bp.get("bp_yield_values"):
+            pl_obj["bpy_v"] = bp.get("bp_yield_values")
     payload = json.dumps(pl_obj, ensure_ascii=False, separators=(",", ":"))
 
     if bp:
+        bpy_btn = (
+            '<button type="button" class="dv-leg-btn" data-ser="bpy_v"><i class="bpy"></i>D9 v2 股息率排序含息</button>'
+            if bp.get("bp_yield_values") else ""
+        )
         legend_html = (
             '<div class="dv-legend">'
             '<button type="button" class="dv-leg-btn" data-ser="bp_v"><i class="bp"></i>D9 最佳实践含息再投资净值</button>'
+            + bpy_btn +
             '<button type="button" class="dv-leg-btn" data-ser="v"><i></i>D8 含息再投资净值</button>'
             '<button type="button" class="dv-leg-btn" data-ser="py_v"><i class="py"></i>纯股息率含息对照</button>'
             '<button type="button" class="dv-leg-btn" data-ser="p"><i class="px"></i>纯价格净值（D8）</button>'
@@ -2480,10 +2515,11 @@ def render_block(r):
         '<div class="dv-chart"><canvas id="dvCanvas" role="img" '
         'aria-label="股息率模式 D8 与 D9 v2 最佳实践含息及纯价格多曲线走势"></canvas>'
         '<div class="dv-tip" id="dvTip"></div></div>'
-        '<div class="dv-hint">点击图例显隐曲线 · 滚轮缩放 · 双击复位 · 悬停对比 D9 v2/D8/纯股息率与纯价格净值 · 区间 '
+        '<div class="dv-hint">点击图例显隐曲线 · 滚轮缩放 · 双击复位 · 悬停对比 D9 v2/D9 v2股息率排序/D8/纯股息率与纯价格净值 · 区间 '
         + _esc(r["start"]) + ' 至 ' + _esc(r["end"]) + ' · D8 建仓/清仓 ' + str(r["trade_count"])
         + ' 次（季度逆波再平衡 ' + str(sm.get("rebal_count", 0)) + ' 笔）'
         + ((' · D9 v2 建仓/清仓 ' + str(bp.get("trade_count", 0)) + ' 次') if bp else '')
+        + ((' · D9 v2 股息率排序 ' + str(bp.get("bp_yield_trade_count", 0)) + ' 次') if bp and bp.get("bp_yield_stats") else '')
         + '</div>'
         + _render_ablation_card(r, bp)
         + _render_bp_holdings_card(bp) +
