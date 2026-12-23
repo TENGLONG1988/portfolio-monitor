@@ -571,12 +571,14 @@ def run_first_principle_unit_checks():
         {"code": "600101", "name": "高分红掏空股", "industry": "食品饮料"},
         {"code": "600102", "name": "亏损硬撑派息", "industry": "房地产"},
         {"code": "600103", "name": "送转稳健现金牛", "industry": "公用事业"},
+        {"code": "600105", "name": "略超线优质现金牛", "industry": "家电"},
     ]
     tr_prices = {
         "600101": _osc_prices(bp_ds, 10.0),
         "600102": _osc_prices(bp_ds, 10.0),
         "600103": {d: (10.0 if d < "2024-06-04" else 4.75) * (1.0 + 0.005 * (1 if i % 2 == 0 else -1))
                    for i, d in enumerate(bp_ds)},
+        "600105": _osc_prices(bp_ds, 10.0),
     }
     tr_divs = {
         "600101": [{"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-10",
@@ -590,31 +592,38 @@ def run_first_principle_unit_checks():
             {"year": 2023, "notice": "2024-04-01", "ex_date": "2024-06-04",
              "cash10": 5.0, "bonus10": 10.0},
         ],
+        "600105": [{"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-10",
+                    "cash10": 5.4, "bonus10": 0.0} for y in range(2019, 2024)],
     }
     tr_fin = {
-        # 连续 3 年扣非 EPS=0.52、派息 0.60 -> 扣非分红率 115.4%（绕过 3x 突增规则）
-        "600101": [{"report": f"{y}-12-31", "notice": f"{y+1}-03-20", "sjltz": 2.0, "deps": 0.52}
+        # 连续 3 年扣非 EPS=0.35、派息 0.60 -> PR=171.4%，Y_earned=6.0*(1.0/1.714)=3.50% < 4.0%（拦截）
+        "600101": [{"report": f"{y}-12-31", "notice": f"{y+1}-03-20", "sjltz": 2.0, "deps": 0.35}
                    for y in range(2020, 2024)],
-        # 2023 年报扣非亏损 -0.20 却仍派息，且 2024Q1 低基数反弹 +5% 绕过 D8 季报止损
+        # 2023 年报扣非亏损 -0.20 却仍派息，且 2024Q1 低基数反弹 +5% 绕过 D8 季报止损（拦截）
         "600102": [{"report": f"{y}-12-31", "notice": f"{y+1}-03-20", "sjltz": 2.0, "deps": (-0.20 if y == 2023 else 1.0)}
                    for y in range(2020, 2024)] + [
             {"report": "2024-03-31", "notice": "2024-04-28", "sjltz": 5.0, "deps": None}
         ],
-        # 含 2006 年新准则前 deps==0.0 哨兵记录，2023 年 10转10派5 对应除权前 EPS=1.0 -> 真实分红率 50%
+        # 含 2006 年新准则前 deps==0.0 哨兵记录，2023 年 10转10派5 对应除权前 EPS=1.0 -> 真实分红率 50%（保留）
         "600103": [{"report": "2006-12-31", "notice": "2007-03-20", "sjltz": 10.0, "deps": 0.0}] + [
             {"report": f"{y}-12-31", "notice": f"{y+1}-03-20", "sjltz": 5.0, "deps": 1.0}
             for y in range(2020, 2024)
         ],
+        # 略超线优质股：Y=5.4%, deps=0.52 -> PR=103.8%，Y_earned=5.4*(1.0/1.038)=5.20% >= 4.0%（平滑保留）
+        "600105": [{"report": f"{y}-12-31", "notice": f"{y+1}-03-20", "sjltz": 2.0, "deps": 0.52}
+                   for y in range(2020, 2024)],
     }
     ctx_tr = dc._prepare_market_ctx(tr_prices, tr_divs, tr_fin, tr_stocks)
     pr_103 = dc._eval_bp_fundamentals("600103", "2024-07-01", 4.75, 2023, ctx_tr)
     pr_101 = dc._eval_bp_fundamentals("600101", "2024-07-01", 10.0, 2023, ctx_tr)
+    ey_101 = dc._eval_earned_yield("600101", "2024-07-01", 10.0, 6.0, 2023, ctx_tr, 1.20, 1.00, True)
+    ey_105 = dc._eval_earned_yield("600105", "2024-07-01", 10.0, 5.4, 2023, ctx_tr, 1.20, 1.00, True)
     res_d8_tr = dc.simulate(tr_prices, tr_divs, tr_fin, tr_stocks,
-                            {"slots": 3, "stock_cap": 0.33, "industry_cap": 1.0, "entry_ma_days": 0,
+                            {"slots": 4, "stock_cap": 0.25, "industry_cap": 1.0, "entry_ma_days": 0,
                              "rebal_qtr": False, "slippage": 0.0, "fee_rate": 0.0, "stamp_tax": 0.0},
                             _ctx=ctx_tr)
     res_d9_tr = dc.simulate(tr_prices, tr_divs, tr_fin, tr_stocks,
-                            {**dc.BEST_PRACTICE_PARAMS, "slots": 3, "stock_cap": 0.33, "industry_cap": 1.0,
+                            {**dc.BEST_PRACTICE_PARAMS, "slots": 4, "stock_cap": 0.25, "industry_cap": 1.0,
                              "entry_ma_days": 0, "rebal_qtr": False, "slippage": 0.0, "fee_rate": 0.0, "stamp_tax": 0.0},
                             _ctx=ctx_tr)
     d8_bought = {t["code"] for t in (res_d8_tr or {}).get("trades", []) if t["action"] == "买入"}
@@ -625,11 +634,13 @@ def run_first_principle_unit_checks():
         "UNIT-BP-PAYOUT-TRAP-AND-SPLIT",
         sentinel_skipped
         and pr_103[2] is not None and abs(pr_103[2] - 50.0) < 1e-6
-        and pr_101[3] is not None and pr_101[3] > 100.0
+        and pr_101[3] is not None and pr_101[3] > 170.0
+        and (ey_101[0] is True and ey_101[1] < 4.0)
+        and (ey_105[0] is True and ey_105[1] >= 4.0)
         and ("600101" in d8_bought and "600102" in d8_bought)
-        and d9_bought == {"600103"},
-        "sentinel={} pr103={} pr101={} d8={} d9={}".format(
-            sentinel_skipped, pr_103[2], pr_101[3], d8_bought, d9_bought),
+        and d9_bought == {"600103", "600105"},
+        "sentinel={} pr103={} pr101={} ey101={} ey105={} d8={} d9={}".format(
+            sentinel_skipped, pr_103[2], pr_101[3], ey_101, ey_105, d8_bought, d9_bought),
     )
 
     # 14. D9 年报亏损/分红率零前视：notice="2024-04-25" 当天不可见，次日 "2024-04-26" 才生效
@@ -649,121 +660,105 @@ def run_first_principle_unit_checks():
         "same={} next={}".format(f_same, f_next),
     )
 
-    # 15. 红方算账反例：A 股 (4.1% / 15% vol) vs B 股 (8.0% / 高总波动、下行低波)
-    rk_ds = _gen_weekdays("2024-01-02", 145)
-    # A 股低波横盘 (10.0±0.008 -> 波动率~15% 下限)；B 股围绕 10.0 偏右跳涨回调 (总波动>30%，均价稳在 10.0 附近)
-    rk_px_a = {d: round(10.0 * (1.0 + 0.004 * (1 if i % 2 == 0 else -1)), 3) for i, d in enumerate(rk_ds)}
-    b_p = 10.0
-    rk_px_b = {}
-    pat = (1.046, 0.9885, 0.9885, 0.9885, 0.9885)
-    for i, d in enumerate(rk_ds):
-        if i > 0:
-            b_p *= pat[i % len(pat)]
-        rk_px_b[d] = round(b_p, 3)
-    # 令两股均围绕 10.0 波动，现金分红分别精确对应 4.1% (0.41) 与 8.0% (0.80)
-    rk_stocks = [
-        {"code": "600201", "name": "低息低波A", "industry": "银行"},
-        {"code": "600202", "name": "高息上涨B", "industry": "煤炭"},
-    ]
-    rk_day = rk_ds[125]
-    rk_divs = {
-        "600201": [
-            {"year": y, "notice": "2023-01-01", "ex_date": "2023-01-02",
-             "cash10": 4.1, "bonus10": 0.0} for y in range(2019, 2023)
-        ] + [
-            {"year": 2023, "notice": rk_day, "ex_date": rk_day,
-             "cash10": 4.1, "bonus10": 0.0},
-        ],
-        "600202": [
-            {"year": y, "notice": "2023-01-01", "ex_date": "2023-01-02",
-             "cash10": 8.0, "bonus10": 0.0} for y in range(2019, 2023)
-        ] + [
-            {"year": 2023, "notice": rk_day, "ex_date": rk_day,
-             "cash10": 8.0, "bonus10": 0.0},
-        ],
+    # 15. 单纯形注水逆波动再平衡投影：满额分配无死现金漏损 + 严守单股<=5.5%与行业<=20%
+    wf_codes = [f"60{i:04d}" for i in range(25)]
+    wf_info = {
+        c: {"ind1": ("银行" if i < 6 else f"行业{i // 2}")}
+        for i, c in enumerate(wf_codes)
     }
-    rk_fin = {
-        c: [{"report": f"{y}-12-31", "notice": f"{y+1}-01-01", "sjltz": 5.0, "deps": 100.0}
-            for y in range(2020, 2024)]
-        for c in ("600201", "600202")
-    }
-    sc_a_d8 = dc._rank_score(4.1, 4.1, 0.15, dc.DEFAULTS)
-    sc_b_d8 = dc._rank_score(8.0, 8.0, 0.34, dc.DEFAULTS)
-    sc_a_d9 = dc._rank_score(4.1, 4.1, 0.15, dc.BEST_PRACTICE_PARAMS)
-    sc_b_d9 = dc._rank_score(8.0, 8.0, 0.26, dc.BEST_PRACTICE_PARAMS)
-    # 端到端单槽位模拟核验：2023 分红在 rk_ds[125]（Vol120 已就绪）凑满 5 年触发首次选股
-    ctx_rk = dc._prepare_market_ctx({"600201": rk_px_a, "600202": rk_px_b}, rk_divs, rk_fin, rk_stocks)
-    res_rk_d8 = dc.simulate({"600201": rk_px_a, "600202": rk_px_b}, rk_divs, rk_fin, rk_stocks,
-                            {"slots": 1, "stock_cap": 1.0, "industry_cap": 1.0, "entry_ma_days": 0,
-                             "rebal_qtr": False, "slippage": 0.0, "fee_rate": 0.0, "stamp_tax": 0.0},
-                            _ctx=ctx_rk)
-    res_rk_d9 = dc.simulate({"600201": rk_px_a, "600202": rk_px_b}, rk_divs, rk_fin, rk_stocks,
-                            {**dc.BEST_PRACTICE_PARAMS, "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
-                             "entry_ma_days": 0, "rebal_qtr": False, "slippage": 0.0, "fee_rate": 0.0, "stamp_tax": 0.0},
-                            _ctx=ctx_rk)
-    ya = dc._eval_div_state(ctx_rk["vis_tl"]["600201"], rk_day, rk_px_a[rk_day], 15.0, 3.0)[0]
-    yb = dc._eval_div_state(ctx_rk["vis_tl"]["600202"], rk_day, rk_px_b[rk_day], 15.0, 3.0)[0]
-    s8_a = dc._rank_score(ya, ya, ctx_rk["vol_map"]["600201"][rk_day], dc.DEFAULTS)
-    s8_b = dc._rank_score(yb, yb, ctx_rk["vol_map"]["600202"][rk_day], dc.DEFAULTS)
-    s9_a = dc._rank_score(ya, ya, ctx_rk["down_vol_map"]["600201"][rk_day], dc.BEST_PRACTICE_PARAMS)
-    s9_b = dc._rank_score(yb, yb, ctx_rk["down_vol_map"]["600202"][rk_day], dc.BEST_PRACTICE_PARAMS)
-    d8_first = res_rk_d8["trades"][0]["code"] if res_rk_d8 and res_rk_d8["trades"] else None
-    d9_first = res_rk_d9["trades"][0]["code"] if res_rk_d9 and res_rk_d9["trades"] else None
+    # 前 2 只极低波 (raw_w=1/0.15) 会撞上 5.5% 上限，中间银行组校验 20% 行业上限
+    wf_raw = {c: (1.0 / 0.15 if i < 2 else (1.0 / 0.25 if i < 6 else 1.0 / 0.35)) for i, c in enumerate(wf_codes)}
+    wf_total = 100.0
+    wf_avail = 100.0
+    wf_alloc = dc._waterfill_targets(wf_codes, wf_raw, wf_avail, wf_total, 0.055, 0.20, wf_info, {})
+    wf_sum = sum(wf_alloc.values())
+    wf_max_s = max(wf_alloc.values())
+    wf_ind_sums = {}
+    for c, v in wf_alloc.items():
+        ic = wf_info[c]["ind1"]
+        wf_ind_sums[ic] = wf_ind_sums.get(ic, 0.0) + v
+    wf_max_i = max(wf_ind_sums.values())
     expect(
-        "UNIT-BP-DOWNSIDE-SQRT-RANK",
-        sc_a_d8 > sc_b_d8 and sc_b_d9 > sc_a_d9
-        and s8_a > s8_b and s9_b > s9_a
-        and d8_first == "600201" and d9_first == "600202",
-        "s8=({:.2f} vs {:.2f}, d8={}) s9=({:.2f} vs {:.2f}, d9={}) va={:.2f} vb={:.2f} dvb={:.2f}".format(
-            s8_a, s8_b, d8_first, s9_a, s9_b, d9_first,
-            ctx_rk["vol_map"]["600201"][rk_day], ctx_rk["vol_map"]["600202"][rk_day],
-            ctx_rk["down_vol_map"]["600202"][rk_day]),
+        "UNIT-BP-WATERFILL-SIMPLEX",
+        abs(wf_sum - wf_avail) < 1e-6
+        and wf_max_s <= wf_total * 0.055 + 1e-6
+        and wf_max_i <= wf_total * 0.20 + 1e-6
+        and wf_alloc[wf_codes[0]] > wf_total * 0.04
+        and wf_alloc[wf_codes[0]] <= wf_total * 0.055 + 1e-6,
+        "sum={:.4f} max_s={:.4f} max_i={:.4f} w0={:.4f}".format(
+            wf_sum, wf_max_s, wf_max_i, wf_alloc[wf_codes[0]]),
     )
 
-    # 16. 双层流动性门禁：北交所剔除 + 无 amounts 时 LOT 零收益停滞剔除 + 有 amounts 时 ADV20>=2500万
+    # 16. 跨板块流动性门禁（消除 tick-size 误杀）：低价大行 18% 零收益日保留；长期停牌>260日与 ADV20<2500万 拦截
     lq_ds = _gen_weekdays("2024-01-02", 135)
+    lq_gate_day = lq_ds[125]
+    # 停牌跨度测试：构造前段跳空 200 天使 120 根 K 线自然日跨度 > 260 天
+    sp_ds = _gen_weekdays("2023-03-01", 20) + lq_ds[-115:]
     lq_stocks = [
-        {"code": "830799", "name": "北交所小票", "industry": "机械设备"},
-        {"code": "600301", "name": "零收益僵尸", "industry": "公用事业"},
+        {"code": "601288", "name": "低价国有大行", "industry": "金融"},
+        {"code": "600301", "name": "长期停牌僵尸", "industry": "公用事业"},
         {"code": "600302", "name": "冷清低成交", "industry": "公用事业"},
         {"code": "600303", "name": "高流动现金牛", "industry": "银行"},
     ]
+    # 低价股约 18% 交易日收平（模拟 0.01 元 tick-size），有/无 amounts 均不得被误杀
+    bank_px = {}
+    bp_v = 3.50
+    for i, d in enumerate(lq_ds):
+        if i % 5 != 0:
+            bp_v = 3.50 + (0.01 if (i // 5) % 2 == 0 else -0.01) if i % 5 == 1 else bp_v
+        else:
+            bp_v = 3.50
+        bank_px[d] = round(bp_v, 2)
     lq_prices = {
-        "830799": _osc_prices(lq_ds, 10.0),
-        # 50% 交易日零收益横盘 -> 伪低波僵尸
-        "600301": {d: 10.0 for d in lq_ds},
+        "601288": bank_px,
+        "600301": _osc_prices(sp_ds, 10.0),
         "600302": _osc_prices(lq_ds, 10.0),
         "600303": _osc_prices(lq_ds, 10.0),
     }
+    # 第 5 年分红在 lq_gate_day (120 根波动/跨度与 20 日均成交额均已就绪) 触发首次选股
+    def _mk_lq_divs(cash10):
+        return [
+            {"year": y, "notice": f"{y+1}-01-01", "ex_date": f"{y+1}-01-02",
+             "cash10": cash10, "bonus10": 0.0} for y in range(2019, 2023)
+        ] + [
+            {"year": 2023, "notice": lq_gate_day, "ex_date": lq_gate_day,
+             "cash10": cash10, "bonus10": 0.0},
+        ]
     lq_divs = {
-        s["code"]: [{"year": y, "notice": f"{y+1}-01-01", "ex_date": f"{y+1}-01-02",
-                     "cash10": 6.0, "bonus10": 0.0} for y in range(2019, 2024)]
-        for s in lq_stocks
+        "601288": _mk_lq_divs(2.1),
+        "600301": _mk_lq_divs(6.0),
+        "600302": _mk_lq_divs(6.0),
+        "600303": _mk_lq_divs(6.0),
     }
     lq_fin = {
-        s["code"]: [{"report": f"{y}-12-31", "notice": f"{y+1}-01-01", "sjltz": 5.0, "deps": 1.2}
-                    for y in range(2020, 2024)]
-        for s in lq_stocks
+        "601288": [{"report": f"{y}-12-31", "notice": f"{y+1}-01-01", "sjltz": 5.0, "deps": 0.45}
+                   for y in range(2020, 2024)],
+        "600301": [{"report": f"{y}-12-31", "notice": f"{y+1}-01-01", "sjltz": 5.0, "deps": 1.2}
+                   for y in range(2020, 2024)],
+        "600302": [{"report": f"{y}-12-31", "notice": f"{y+1}-01-01", "sjltz": 5.0, "deps": 1.2}
+                   for y in range(2020, 2024)],
+        "600303": [{"report": f"{y}-12-31", "notice": f"{y+1}-01-01", "sjltz": 5.0, "deps": 1.2}
+                   for y in range(2020, 2024)],
     }
     lq_base_p = {**dc.BEST_PRACTICE_PARAMS, "slots": 4, "stock_cap": 0.25, "industry_cap": 1.0,
                  "entry_ma_days": 0, "rebal_qtr": False, "slippage": 0.0, "fee_rate": 0.0, "stamp_tax": 0.0}
     res_lq_noamt = dc.simulate(lq_prices, lq_divs, lq_fin, lq_stocks, lq_base_p, amounts=None)
     noamt_codes = {h["code"] for h in (res_lq_noamt or {}).get("holdings", [])}
     lq_amounts = {
-        "830799": {d: 5000e4 for d in lq_ds},
-        "600301": {d: 5000e4 for d in lq_ds},
+        "601288": {d: 5000e4 for d in lq_ds},
+        "600301": {d: 5000e4 for d in sp_ds},
         "600302": {d: 800e4 for d in lq_ds},    # 800 万 < 2500 万，须拦截
         "600303": {d: 5000e4 for d in lq_ds},   # 5000 万 >= 2500 万，须保留
     }
     res_lq_amt = dc.simulate(lq_prices, lq_divs, lq_fin, lq_stocks, lq_base_p, amounts=lq_amounts)
     amt_codes = {h["code"] for h in (res_lq_amt or {}).get("holdings", [])}
     expect(
-        "UNIT-BP-LIQUIDITY-DUAL-GATE",
-        noamt_codes == {"600302", "600303"} and amt_codes == {"600303"},
+        "UNIT-BP-LIQUIDITY-NO-TICK-TRAP",
+        noamt_codes == {"601288", "600302", "600303"} and amt_codes == {"601288", "600303"},
         "noamt={} amt={}".format(noamt_codes, amt_codes),
     )
 
-    # 17. 双曲线/三线 DOM payload、文案与无紫色色值检查
+    # 17. 双曲线/三线 DOM payload、双十年表头、文案与无紫色色值检查
     ctx_ui = dc._prepare_market_ctx(lq_prices, lq_divs, lq_fin, lq_stocks, amounts=lq_amounts)
     r_d8 = dc.simulate(lq_prices, lq_divs, lq_fin, lq_stocks,
                        {"slots": 4, "stock_cap": 0.25, "industry_cap": 1.0, "entry_ma_days": 0},
@@ -773,7 +768,8 @@ def run_first_principle_unit_checks():
                        {"rank_mode": "yield", "slots": 4, "stock_cap": 0.25, "industry_cap": 1.0, "entry_ma_days": 0},
                        amounts=lq_amounts, _ctx=ctx_ui)
     r_d8["best_practice"] = {
-        "name": "D9 最佳实践版",
+        "name": "D9 v2 最佳实践版",
+        "params": dict(dc.BEST_PRACTICE_PARAMS),
         "start": r_d9["start"], "end": r_d9["end"],
         "values": dc._align_nav(r_d8["dates"], r_d9["dates"], r_d9["values"]),
         "price_values": dc._align_nav(r_d8["dates"], r_d9["dates"], r_d9["price_values"]),
@@ -795,9 +791,11 @@ def run_first_principle_unit_checks():
         "UNIT-BP-DUAL-CURVE-AND-DOM",
         n_ui > 0
         and all(len(pl_ui.get(k) or []) == n_ui for k in ("v", "p", "bp_v", "bp_p", "py_v"))
-        and "D9 最佳实践含息再投资净值" in html_ui
-        and "红蓝对抗现实闸门与三线消融对照" in html_ui
-        and "科学计算方案与第一性原理优化说明" in html_ui
+        and "D9 v2" in html_ui
+        and "前10年(2006–2015)" in html_ui
+        and "盈利覆盖股息" in html_ui
+        and "单纯形注水" in html_ui
+        and "Control+1" in html_ui
         and "近10年(2016)" in html_ui
         and purple_hit is None,
         "n={} keys={} purple={}".format(n_ui, list(pl_ui.keys()), purple_hit.group(0) if purple_hit else None),
@@ -1108,15 +1106,34 @@ def audit(r, data, uni, html, st_events=None):
                 fails.append("PAGE: payload 与结果对象不一致")
             bp_obj = r.get("best_practice")
             if bp_obj:
-                if len(payload.get("bp_v") or []) != len(dates):
-                    fails.append("BP-NAV: bp_v 长度与 dates 不一致")
+                for bk in ("bp_v", "bp_p", "py_v"):
+                    if len(payload.get(bk) or []) != len(dates):
+                        fails.append("BP-NAV: {} 长度与 dates 不一致".format(bk))
+                bp_ind_w = {}
                 for h_bp in bp_obj.get("holdings") or []:
-                    if str(h_bp.get("code") or "").startswith(("4", "8", "92")):
-                        fails.append("BP-BSE: D9 持仓不应含北交所 {}".format(h_bp.get("code")))
-                    pr3 = h_bp.get("payout_3y")
-                    if pr3 is not None and (pr3 < 0 or pr3 > 100.0):
-                        fails.append("BP-PAYOUT: D9 持仓 {} 3Y扣非分红率异常 {}".format(h_bp.get("code"), pr3))
-                for tok in ("D9 最佳实践含息再投资净值", "红蓝对抗现实闸门与三线消融对照", "科学计算方案与第一性原理优化说明"):
+                    if indep_is_st(h_bp.get("name", "")):
+                        fails.append("BP-ST: D9 v2 持仓含 ST/退 股 {}".format(h_bp.get("code")))
+                    ey_bp = h_bp.get("earned_yield")
+                    if ey_bp is not None and ey_bp < 0:
+                        fails.append("BP-EY: D9 v2 持仓 {} earned_yield 异常 {}".format(h_bp.get("code"), ey_bp))
+                    ind_b = indep_primary_ind(h_bp.get("industry", ""))
+                    bp_ind_w[ind_b] = bp_ind_w.get(ind_b, 0.0) + h_bp.get("weight", 0.0)
+                for h_ind_bp in bp_obj.get("industry_exposure") or []:
+                    if abs(h_ind_bp["weight"] - bp_ind_w.get(h_ind_bp["industry"], 0.0)) > 0.05:
+                        fails.append("BP-IND-EXP: {} 行业权重汇总不一致".format(h_ind_bp["industry"]))
+                if len(codes) >= 1000:
+                    bp_st = bp_obj.get("stats") or {}
+                    if not (
+                        bp_st.get("ann", -999) > st.get("ann", 999)
+                        and bp_st.get("mdd", -999) > st.get("mdd", 999)
+                        and bp_st.get("sharpe", -999) > st.get("sharpe", 999)
+                        and bp_st.get("calmar", -999) > st.get("calmar", 999)
+                    ):
+                        fails.append(
+                            "BP-DOM: D9 v2 全量未全面优于 D8 (bp={} vs d8={})".format(bp_st, st)
+                        )
+                for tok in ("D9 最佳实践含息再投资净值", "红蓝对抗现实闸门与三线消融对照",
+                            "科学计算方案与第一性原理优化说明", "前10年(2006–2015)"):
                     if tok not in html:
                         fails.append("BP-PAGE: 缺 {} 标记".format(tok))
     if "+" + "{:.2f}".format(st["ret"]) + "%" not in html and st["ret"] < 0:
@@ -1150,18 +1167,19 @@ def main():
     stocks = uni["stocks"]
     fin = data.get("fin", {})
     debt = data.get("debt", {})
+    ctx_fi = dc._prepare_market_ctx(data["prices"], data["divs"], fin, stocks, debt=debt)
 
     bad = dc.simulate(data["prices"], data["divs"], fin, stocks,
-                      {"buy_yield": 30.0, "max_yield": 50.0}, debt=debt)
+                      {"buy_yield": 30.0, "max_yield": 50.0}, debt=debt, _ctx=ctx_fi)
     n_bad = len([t for t in bad["trades"] if t["action"] == "买入"]) if bad else 0
     ok &= expect("BUY-THRESHOLD", n_bad < len([t for t in r["trades"] if t["action"] == "买入"]))
 
-    bad2 = dc.simulate(data["prices"], data["divs"], fin, stocks, {"sell_yield": 30.0}, debt=debt)
+    bad2 = dc.simulate(data["prices"], data["divs"], fin, stocks, {"sell_yield": 30.0}, debt=debt, _ctx=ctx_fi)
     ok &= expect("SELL-THRESHOLD", bool(bad2) and
                  len([t for t in bad2["trades"] if t["action"] == "卖出"]) >
                  len([t for t in r["trades"] if t["action"] == "卖出"]))
 
-    bad3 = dc.simulate(data["prices"], data["divs"], fin, stocks, {"min_years": 100}, debt=debt)
+    bad3 = dc.simulate(data["prices"], data["divs"], fin, stocks, {"min_years": 100}, debt=debt, _ctx=ctx_fi)
     ok &= expect("YEARS-GATE", bad3 is None or
                  not [t for t in bad3["trades"] if t["action"] == "买入"])
 
@@ -1182,7 +1200,7 @@ def main():
                  not [t for t in bad6["trades"] if t["action"] == "买入"])
 
     bad7 = dc.simulate(data["prices"], data["divs"], fin, stocks,
-                       {"slots": 1, "stock_cap": 1.0, "industry_cap": 1.0}, debt=debt)
+                       {"slots": 1, "stock_cap": 1.0, "industry_cap": 1.0}, debt=debt, _ctx=ctx_fi)
     ok &= expect("SLOT-CAP", bool(bad7) and len(bad7["holdings"]) <= 1)
 
     ok &= expect("DOM", bool(audit(r, data, uni, html.replace("dvCanvas", "dvX"))))
@@ -1232,14 +1250,14 @@ def main():
     bad_ded = dc.simulate(data["prices"], data["divs"], fin, stocks, {"use_deduct": False}, debt=debt)
     ok &= expect("DEDUCT-GATE", bool(bad_ded) and abs(bad_ded["values"][-1] - r["values"][-1]) > 1.0)
 
-    bad_debt = dc.simulate(data["prices"], data["divs"], fin, stocks, {"max_debt": 1e9}, debt=debt)
+    bad_debt = dc.simulate(data["prices"], data["divs"], fin, stocks, {"max_debt": 1e9}, debt=debt, _ctx=ctx_fi)
     ok &= expect("DEBT-GATE", bool(bad_debt) and abs(bad_debt["values"][-1] - r["values"][-1]) > 1.0)
 
     bad_ma = dc.simulate(data["prices"], data["divs"], fin, stocks, {"entry_ma_days": 0}, debt=debt)
     ok &= expect("MA60-GATE", bool(bad_ma) and abs(bad_ma["stats"]["mdd"] - r["stats"]["mdd"]) > 1.0)
 
     bad_tax = dc.simulate(data["prices"], data["divs"], fin, stocks,
-                          {"stamp_tax": 0.0, "div_tax_short": 0.0}, debt=debt)
+                          {"stamp_tax": 0.0, "div_tax_short": 0.0}, debt=debt, _ctx=ctx_fi)
     ok &= expect("TAX-GATE", bool(bad_tax) and abs(bad_tax["values"][-1] - r["values"][-1]) > 0.5)
 
     print("=== 闸门结论 ===", "PASS" if ok and not F else "FAIL")
