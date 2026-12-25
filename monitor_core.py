@@ -338,7 +338,7 @@ def _sparkline(hist, w=300, h=44, gid=0):
     ).format(n=len(pts), lo=lo, hi=hi, last=last, w=w, h=h, poly=poly, area=area, gid=gid)
 
 
-def _gen_html(results, store, threshold, write_file=True):
+def _gen_html(results, store, threshold, write_file=True, combo_bt=None):
     if write_file:
         os.makedirs(REPORT_DIR, exist_ok=True)
     report_date = max((r.get("date", "") or "" for r in results), default="")
@@ -396,6 +396,10 @@ def _gen_html(results, store, threshold, write_file=True):
     # 组合按偏离率降序：最需关注的排最前
     items.sort(key=lambda x: x["dev"], reverse=True)
     # ---- 组合列表：每行可展开该组合的基金明细（其他行保持可见）----
+    bt_mod = None
+    if combo_bt:
+        import combo_backtest_core as bt_mod
+    indexed_bts = []
     rank_rows = []
     for i, x in enumerate(items, 1):
         pct = min(x["dev"] / threshold * 100, 100) if threshold else 0
@@ -433,12 +437,18 @@ def _gen_html(results, store, threshold, write_file=True):
         # 回测补齐标注直接随 HTML 输出（不依赖 JS 后注入）：走势含估算点，非逐日实盘记录。
         est_tag = ('<span class="est-tag" title="该组合缺逐日历史；走势由恒定份额+历史净值回测，'
                    '末点为实时偏离率">走势含回测估算点</span>') if x["backfilled"] else ""
+        bt = combo_bt.get(x["combo"]) if (combo_bt and bt_mod) else None
+        if bt:
+            indexed_bts.append((i, bt))
+        perf_badge = bt_mod.render_row_badge(bt) if (bt and bt_mod) else ""
+        bt_section = bt_mod.render_combo_section(i, bt) if (bt and bt_mod) else ""
         rank_rows.append(
             '<div class="combo-item{alert_cls}" id="c{i}">'
             '<a class="rank-row" href="#c{i}" aria-controls="body{i}" aria-expanded="false"'
             ' aria-label="展开或收起 {combo} 基金明细">'
             '<span class="rank-no">{i}</span>'
             '<span class="rank-name">{combo}</span>'
+            '{perf_badge}'
             '<span class="rank-track"><i class="{bar}" style="width:{pct:.1f}%"></i></span>'
             '<span class="rank-val">{dev:.2f}<i>pp</i></span>'
             '<span class="tag {tag_cls}">{tag}</span>'
@@ -446,16 +456,18 @@ def _gen_html(results, store, threshold, write_file=True):
             '</a>'
             '<div class="combo-body" id="body{i}">'
             '<div class="combo-meta">{init}数据截至 {date} · 最大单基金偏离 {md:.2f}pp{est}</div>'
+            '{bt_section}'
             '{spark}'
             '<div class="thresh-line">调仓阈值 {thr:.1f}pp · 基金按超配→低配→持平分组，组内按偏离量降序</div>'
             '<ul class="funds">{rows}</ul>'
             '</div>'
             '</div>'.format(
                 alert_cls=" is-alert" if x["status"] == "预警" else "",
-                i=i, combo=_html.escape(str(x["combo"])), bar=bar, pct=pct, dev=x["dev"],
+                i=i, combo=_html.escape(str(x["combo"])), perf_badge=perf_badge,
+                bar=bar, pct=pct, dev=x["dev"],
                 tag=tag, tag_cls=tag_cls, est=est_tag,
                 init=init_txt, date=_html.escape(str(x["latest"])), md=x["max_fund_dev"],
-                spark=spark, thr=threshold, rows="".join(fund_rows),
+                bt_section=bt_section, spark=spark, thr=threshold, rows="".join(fund_rows),
             )
         )
     n_total = len(items)
@@ -693,6 +705,9 @@ h1{font-size:16px}
     item.classList.toggle('open',open);
     var t=item.querySelector('.rank-row');
     if(t) t.setAttribute('aria-expanded',open?'true':'false');
+    if(open && window.PMComboCharts && item.id && item.id.charAt(0)==='c'){{
+      window.PMComboCharts.ensure(item.id.slice(1));
+    }}
   }}
   // 组合列表行：点击就地展开/收起基金明细，其他行不受影响
   document.querySelectorAll('.rank-row').forEach(function(row){{
@@ -712,10 +727,34 @@ h1{font-size:16px}
 </script>
 """.format(date=report_date, thr=threshold, rank=rank_html)
 
+    extra_css = ""
+    head_js = ""
+    tail_js = ""
+    if indexed_bts and bt_mod:
+        import chart_core
+        extra_css = bt_mod.CSS + (
+            ".pf-tip{display:none;position:absolute;z-index:20;background:var(--glass);"
+            "border:1px solid var(--line-strong);border-top:2px solid var(--futu);border-radius:8px;"
+            "padding:9px 12px;pointer-events:none;box-shadow:var(--shadow-lg);font-size:var(--text-sm);"
+            "color:var(--strong);font-variant-numeric:tabular-nums;line-height:1.65;min-width:186px}"
+            ".pf-tip>div{display:flex;align-items:center;gap:6px;white-space:nowrap}"
+            ".pf-tip>div.pf-tip-d{display:block;color:var(--ink);font:700 var(--text-sm)/1.35 var(--num);"
+            "margin-bottom:5px;padding-bottom:5px;border-bottom:1px solid var(--line)}"
+            ".pf-tip i{display:inline-block;width:8px;height:8px;border-radius:2px;flex-shrink:0}"
+            ".pf-tip em{font:700 var(--text-sm)/1.65 var(--num);font-style:normal;margin-left:auto;padding-left:14px;color:var(--ink)}"
+            ".pf-tip b{color:var(--futu);font-weight:650}"
+        )
+        head_js = '<script>' + chart_core.CHART_CORE_JS + '</script>'
+        tail_js = (
+            '<script type="application/json" id="cbData">'
+            + bt_mod.chart_payload_all(indexed_bts)
+            + '</script><script>' + bt_mod.CHART_JS + '</script>'
+        )
+
     html = ('<!DOCTYPE html>\n<html lang="zh-CN"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>大龙的基金组合监控</title><style>{}</style></head><body>{}</body></html>').format(
-                css, body)
+            '<title>大龙的基金组合监控</title><style>{}</style></head><body>{}{}{}</body></html>').format(
+                css + extra_css, head_js, body, tail_js)
 
     if write_file:
         with open(REPORT_HTML, "w", encoding="utf-8") as f:
