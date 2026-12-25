@@ -231,7 +231,7 @@ def main():
 
             r_inc = dd.incremental_update(today=datetime.date(2026, 12, 22),
                                           delta_fetcher=_fake_delta, min_coverage=0.9,
-                                          codes=["000001", "000002"])
+                                          codes=["000001", "000002"], accept_today=True)
             disk2 = json.load(open(fake_cache, encoding="utf-8"))
             got = disk2["prices"]["000001"]
             assert r_inc["price_end"] == "2026-12-21" and disk2["price_end"] == "2026-12-21"
@@ -244,7 +244,7 @@ def main():
             try:
                 dd.incremental_update(today=datetime.date(2026, 12, 22),
                                       delta_fetcher=_partial, min_coverage=0.9,
-                                      codes=["000001", "000002"])
+                                      codes=["000001", "000002"], accept_today=True)
                 raise AssertionError("覆盖率不足必须 fail-closed")
             except RuntimeError:
                 disk3 = json.load(open(fake_cache, encoding="utf-8"))
@@ -269,6 +269,63 @@ def main():
     # 状态持久化文件存在（进程重启可恢复）
     assert os.path.isfile(dd._BG_STATE_PATH), "刷新状态必须落盘"
     print("  [PASS] P0-4b DIVIDEND_INCREMENTAL_UPDATE_AND_BOUNDED_TIMEOUT")
+
+    # 6c) P0 治本：滞后≠不可用（显式标注，绝不冒充当日）+ 首页告警与加速解耦 + 僵尸占位自愈
+    import unittest.mock as _mock
+    _u = {"source": "unit", "strategy": "unit", "note": "unit",
+          "stocks": [{"code": "000001", "name": "U1", "industry": "银行"}]}
+    _days = [datetime.date(2026, 1, 1) + datetime.timedelta(days=i) for i in range(150)]
+    _disk_u = {
+        "prices": {"000001": {d.isoformat(): 10.0 + i * 0.01 for i, d in enumerate(_days)}},
+        "divs": {"000001": []},
+        "fin": {"000001": [{"report": "2025-12-31", "notice": "2026-04-01",
+                            "sjltz": 5.0, "deps": 0.5}]},
+        "debt": {"000001": [{"report": "2025-12-31", "notice": "2026-04-01", "dar": 30.0}]},
+        "price_end": _days[-1].isoformat(), "updated": _days[-1].isoformat(), "market_scan": True,
+    }
+    _fake_out = {"dates": ["2026-12-20", "2026-12-21"], "values": [100.0, 101.0],
+                 "price_values": [100.0, 100.5], "stats": {}, "price_stats": {},
+                 "holdings": [], "trades": [], "rebal_events": [], "summary": {}}
+    with _mock.patch.object(dd, "load_universe", return_value=_u), \
+         _mock.patch.object(dd, "load_st_events", return_value={}), \
+         _mock.patch.object(dd, "load_data", return_value={"stale": True, "reason": "unit_stale"}), \
+         _mock.patch.object(dd, "_read_cache_disk", return_value=_disk_u), \
+         _mock.patch.object(dc, "simulate", side_effect=lambda *a, **kw: dict(_fake_out)):
+        out_lag = dc._compute_uncached()
+    assert out_lag and out_lag.get("data_stale") is True and out_lag.get("data_age_days") > 0, \
+        "滞后但缓存有效时必须出数且显式标注，不得冒充当日"
+    _it, _ = ops_center._eval_dividend(out_lag)
+    assert _it and _it[0]["level"] == "watch" and "行情滞后" in _it[0]["title"], \
+        "滞后必须以 watch 显式提示"
+    assert ops_center._eval_dividend(None)[0] == [], \
+        "首页加速未计算不得报「数据暂不可用」假告警"
+    with _mock.patch.object(dd, "load_universe", return_value=_u), \
+         _mock.patch.object(dd, "load_data", return_value={"stale": True, "reason": "unit_missing"}), \
+         _mock.patch.object(dd, "_read_cache_disk", return_value=None), \
+         _mock.patch.object(dc, "simulate", side_effect=lambda *a, **kw: dict(_fake_out)):
+        assert dc._compute_uncached() is None, "缓存缺失必须 fail-closed"
+    with dd._BG_LOCK:
+        dd._BG_STATE["running"] = True
+        dd._BG_STATE["last_start"] = time.time() - 1000
+    assert dd.trigger_async_refresh(reason="zombie-unit", force=True,
+                                    runner=_fake_runner, timeout=60) is True, \
+        "超过预算的僵尸 running 占位必须自愈重启"
+    time.sleep(0.15)
+    # 盘中保护：拒绝当日未收盘价，残缺横截面不得污染回测与候补池
+    _pc = {"prices": {"000001": {"2026-12-24": 10.0}}, "divs": {"000001": []},
+           "fin": {"000001": [{}]}, "debt": {}, "price_end": "2026-12-24",
+           "updated": "2026-12-24", "market_scan": True}
+    _wrote = []
+    with _mock.patch.object(dd, "_read_cache_disk",
+                            side_effect=lambda: json.loads(json.dumps(_pc))), \
+         _mock.patch.object(dd, "atomic_write_json",
+                            side_effect=lambda p, d: _wrote.append(d)), \
+         _mock.patch.object(dd, "_fetch_kline_delta", return_value={"2026-12-25": 10.5}):
+        res_intra = dd.incremental_update(today=datetime.date(2026, 12, 25), accept_today=False,
+                                          codes=["000001"], delta_fetcher=dd._fetch_kline_delta)
+    assert res_intra["price_end"] == "2026-12-24" and res_intra["updated"] == 0 and not _wrote, \
+        "盘中仅当日未收盘价时必须空操作且不写盘"
+    print("  [PASS] P0-4c DIVIDEND_STALE_VS_UNAVAILABLE_AND_ZOMBIE_SELFHEAL")
 
     # 7) P2: 部署瘦身脚本 stage/restore 闭环 + /perm-regime 负零防线
     with tempfile.TemporaryDirectory() as td_dep:

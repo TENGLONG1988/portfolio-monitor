@@ -942,18 +942,24 @@ def _maybe_invalidate_cache():
 
 
 def _compute_uncached(force=False, params=None, allow_network=False):
-    """事实源失效或数据陈旧时返回 None，由上层 fail-closed。
+    """事实源缺失/损坏时返回 None（fail-closed）；仅滞后时降级为最近有效快照并显式标注。
 
-    默认 allow_network=False：绝不在 Web 请求路径内同步执行 300s+ 全量联网重建，
-    杜绝占住 Singleflight 锁导致 /dividend、/regime 与健康探针级联超时。
-    若开启环境变量 PORTFOLIO_BG_DIVIDEND_REFRESH=1（由 server.py 启动时设置），
-    遇到陈旧缓存会非阻塞拉起后台刷新线程并立即返回 None。
+    可用性（磁盘缓存结构完整、无前视）与新鲜度（price_end 是否落后）是两件事：
+    - 默认 allow_network=False：绝不在 Web 请求路径内同步执行 300s+ 全量联网重建；
+    - 缓存滞后时非阻塞拉起后台增量刷新，同时以最近有效快照出数并标注 data_stale /
+      data_age_days，绝不冒充当日；仅缓存缺失或损坏才整体不可用。
     """
     data = dd.load_data(force=force, allow_network=allow_network)
+    stale_fallback = False
     if data.get("stale"):
         if (not allow_network) and os.environ.get("PORTFOLIO_BG_DIVIDEND_REFRESH") == "1":
             dd.trigger_async_refresh(reason="stale_request")
-        return None
+        uni_check = dd.load_universe()
+        disk = dd._read_cache_disk()
+        if not isinstance(disk, dict) or not dd._valid(disk, [s["code"] for s in uni_check["stocks"]]):
+            return None
+        data = disk
+        stale_fallback = True
     uni = dd.load_universe()
     if not all(data.get("fin", {}).get(s["code"]) for s in uni["stocks"]):
         return None
@@ -971,6 +977,19 @@ def _compute_uncached(force=False, params=None, allow_network=False):
     out["price_end"] = data.get("price_end", "")
     out["market_scan"] = bool(data.get("market_scan"))
     out["candidate_total"] = uni.get("candidate_total", len(uni["stocks"]))
+    if stale_fallback:
+        try:
+            pe = datetime.date.fromisoformat(str(out["price_end"])[:10])
+            age = dd._trading_days_elapsed(pe, dd.today_cn())
+        except (ValueError, TypeError):
+            age = 0
+        out["data_stale"] = True
+        out["data_age_days"] = age
+        out["data_stale_reason"] = "行情截至 {}，滞后 {} 个交易日，后台增量更新中".format(
+            out["price_end"], age)
+    else:
+        out["data_stale"] = False
+        out["data_age_days"] = 0
     return out
 
 
@@ -1304,8 +1323,15 @@ def render_block(r):
         {"d": r["dates"], "v": r["values"], "p": r.get("price_values", r["values"])},
         ensure_ascii=False, separators=(",", ":"),
     )
+    stale_banner = (
+        '<div class="dv-card" style="border-top:2.5px solid var(--over)">'
+        '<b style="color:var(--over)">行情滞后提示：</b>'
+        + _esc(r.get("data_stale_reason", "")) +
+        '。以下为最近一次完整有效快照的回测结果，非当日收盘口径。</div>'
+    ) if r.get("data_stale") else ""
     return (
         '<div class="dv-panel">'
+        + stale_banner +
         '<div class="dv-kpis">' + kpi_html + '</div>'
         '<div class="dv-ctrl">'
         '<div class="dv-legend"><span><i></i>含息再投资净值（Total Return）</span>'

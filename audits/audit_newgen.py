@@ -24,7 +24,14 @@ NAVS = json.load(open(PROJ + "/.newgen_nav_cache.json", encoding="utf-8"))["navs
 
 
 def build():
+    global NAVS
     s = ng.compute(force=True)
+    # compute(force=True) 会增量刷新磁盘净值缓存；同步 NAVS 使其与 s 同源同刻，
+    # 杜绝 import 时快照滞后于本次回测日期轴（多信源漂移假红）。
+    if os.path.exists(ng.NAV_CACHE):
+        _d = json.load(open(ng.NAV_CACHE, encoding="utf-8"))
+        if isinstance(_d, dict) and isinstance(_d.get("navs"), dict):
+            NAVS = _d["navs"]
     html = server.render_html([], {"combos": {}}, mgr=None, active="/", ng=s)
     return s, html
 

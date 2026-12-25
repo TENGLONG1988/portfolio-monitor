@@ -553,7 +553,8 @@ def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
     return data
 
 
-def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_workers=8, codes=None):
+def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_workers=8,
+                       codes=None, accept_today=None):
     """增量日更（治本路径）：仅追加 price_end 之后的新交易日价格，复用缓存其余事实源。
 
     与 rebuild_all(use_raw=False) 的本质区别：
@@ -562,20 +563,29 @@ def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_wo
     - 本函数只抓每只窗口内新增日，4098 只 × 8 并发约 1-2 分钟即可完成。
 
     防污染约束：
-    - 只接受 date > 旧 price_end 且 <= today 的未复权收盘价（排除未来函数）；
+    - 只接受 date > 旧 price_end 且 <= max_date 的未复权收盘价（排除未来函数）；
+    - 盘中（北京时间 < 15:00）拒绝当日未收盘价，杜绝残缺横截面污染回测与候补池；
     - 至少 min_coverage 比例的候选股成功取到新价才推进 price_end，否则 fail-closed；
     - 原子写盘，失败不改旧缓存。
     返回 dict(price_end, updated, added, coverage, stale)；异常时向上抛，由后台线程记录。
     """
     today = today or today_cn()
+    n_cn = now_cn()
+    if accept_today is None:
+        accept_today = ((n_cn.hour > 15 or (n_cn.hour == 15 and n_cn.minute >= 0))
+                        and today_cn() == today)
     disk = _read_cache_disk()
     if not isinstance(disk, dict) or not isinstance(disk.get("prices"), dict):
         raise RuntimeError("增量更新失败：磁盘缓存无有效 prices")
     old_pe = str(disk.get("price_end") or "")[:10]
     if len(old_pe) != 10:
         raise RuntimeError("增量更新失败：磁盘缓存无有效 price_end")
-    today_s = today.isoformat() if hasattr(today, "isoformat") else str(today)[:10]
-    if old_pe >= today_s:
+    if accept_today:
+        max_date = today.isoformat() if hasattr(today, "isoformat") else str(today)[:10]
+    else:
+        prev = (today - datetime.timedelta(days=1)) if hasattr(today, "isoformat") else today
+        max_date = prev.isoformat() if hasattr(prev, "isoformat") else str(prev)[:10]
+    if old_pe >= max_date:
         return {"price_end": old_pe, "updated": 0, "added": 0, "coverage": 1.0, "stale": False}
 
     fetch = delta_fetcher or _fetch_kline_delta
@@ -602,7 +612,7 @@ def incremental_update(today=None, delta_fetcher=None, min_coverage=0.90, max_wo
                 if not isinstance(delta, dict):
                     continue
                 accepted = {d: v for d, v in delta.items()
-                            if old_pe < d <= today_s and isinstance(v, (int, float)) and v > 0}
+                            if old_pe < d <= max_date and isinstance(v, (int, float)) and v > 0}
                 if not accepted:
                     continue
                 series = prices.get(c)
@@ -894,8 +904,17 @@ def trigger_async_refresh(reason="stale", force=False, runner=None, timeout=None
 
     返回 True 表示本次成功拉起线程；False 表示已在运行或处于冷却期。
     """
+    fn = runner or incremental_update
+    budget = float(timeout) if timeout else _BG_TIMEOUT_SEC
     now = time.time()
     with _BG_LOCK:
+        # 僵尸占位自愈：running 超过预算仍未释放，说明在途线程已卡死/失联，强制复位重入。
+        if (_BG_STATE["running"] and _BG_STATE["last_start"] > 0
+                and (now - _BG_STATE["last_start"]) > budget):
+            _BG_STATE["running"] = False
+            _BG_STATE["last_error"] = "上次刷新超过 {}s 未释放占位，已自愈重启".format(int(budget))
+            _BG_STATE["timed_out"] = True
+            _bg_save_state()
         if _BG_STATE["running"]:
             return False
         if (not force) and _BG_STATE["last_end"] > 0 and (now - _BG_STATE["last_end"]) < _BG_COOLDOWN_SEC:
@@ -906,9 +925,6 @@ def trigger_async_refresh(reason="stale", force=False, runner=None, timeout=None
         _BG_STATE["last_error"] = ""
         _BG_STATE["timed_out"] = False
         _bg_save_state()
-
-    fn = runner or incremental_update
-    budget = float(timeout) if timeout else _BG_TIMEOUT_SEC
 
     def _worker():
         ok = False

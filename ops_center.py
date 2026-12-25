@@ -520,13 +520,10 @@ def _eval_permanent(perm, iv_series=None):
 def _eval_dividend(div):
     items = []
     hist = []
+    # 首页极速首屏（include_slow=False）只 peek 进程内缓存；未计算≠数据不可用，
+    # 不得把渲染加速策略暴露为「数据暂不可用」告警。真实故障由 /dividend 与 healthz fail-closed 表达。
     if not div:
-        return [{
-            "key": "dividend", "cat": "dividend", "module": "股息率策略", "link": "/dividend",
-            "level": "warn", "date": "",
-            "title": "股息率策略数据暂不可用",
-            "detail": "本地缓存缺失或已过期，可进入「股息率策略」页查看。",
-        }], hist
+        return [], hist
 
     as_of = div.get("end") or ""
     trades = div.get("trades") or []
@@ -601,6 +598,11 @@ def _eval_dividend(div):
                     float(sm.get("invested_pct") or 0),
                     float(sm.get("avg_yield") or 0)),
             })
+    if div.get("data_stale") and items:
+        it = items[0]
+        it["level"] = "watch"
+        it["title"] += "（行情滞后 {} 个交易日）".format(int(div.get("data_age_days") or 0))
+        it["detail"] += " " + str(div.get("data_stale_reason") or "")
     return items, hist
 
 

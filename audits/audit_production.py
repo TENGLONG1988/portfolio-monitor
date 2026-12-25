@@ -166,7 +166,7 @@ def test_delisted_parsers():
 
 
 def test_dividend_daily_update():
-    today = datetime.date.today()
+    today = dd.today_cn()  # 全站统一北京时间基准，避免跨 UTC/北京时间午夜假红
     yest = (today - datetime.timedelta(days=1)).isoformat()
     stale = (today - datetime.timedelta(days=3)).isoformat()
     # 1. CACHE_MAX_AGE_DAYS == 1 & _is_fresh 按 price_end 校验（工作日口径：周末不计滞后）

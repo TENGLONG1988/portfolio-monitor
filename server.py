@@ -947,6 +947,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "application/json; charset=utf-8",
                        json.dumps({
                            "ok": True, "page": "dividend",
+                           "stale": bool(d.get("data_stale")),
+                           "age_days": int(d.get("data_age_days") or 0),
+                           "stale_reason": d.get("data_stale_reason", ""),
                            "start": d["start"], "end": d["end"],
                            "points": len(d["dates"]),
                            "ret": round(d["stats"].get("ret", 0), 2),
