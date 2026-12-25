@@ -10,15 +10,20 @@ TARGET = ROOT / "dividend_core.py"
 def main():
     src = TARGET.read_text(encoding="utf-8")
     changed = False
-    a1 = '    out["candidate_total"] = uni.get("candidate_total", len(uni["stocks"]))\n    return out'
+    a1 = (
+        '        out["data_stale"] = False\n'
+        '        out["data_age_days"] = 0\n'
+        '    return out'
+    )
     b1 = (
-        '    out["candidate_total"] = uni.get("candidate_total", len(uni["stocks"]))\n'
+        '        out["data_stale"] = False\n'
+        '        out["data_age_days"] = 0\n'
         '    if params is None:\n'
         '        import dividend_d9v as _d9v\n'
         '        _d9v.attach_d9v(out, data, uni, st_events)\n'
         '    return out'
     )
-    if "dividend_d9v" not in src and a1 in src:
+    if "attach_d9v" not in src and a1 in src:
         src = src.replace(a1, b1, 1)
         changed = True
 

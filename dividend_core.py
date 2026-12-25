@@ -990,6 +990,9 @@ def _compute_uncached(force=False, params=None, allow_network=False):
     else:
         out["data_stale"] = False
         out["data_age_days"] = 0
+    if params is None:
+        import dividend_d9v as _d9v
+        _d9v.attach_d9v(out, data, uni, st_events)
     return out
 
 
@@ -1329,7 +1332,7 @@ def render_block(r):
         + _esc(r.get("data_stale_reason", "")) +
         '。以下为最近一次完整有效快照的回测结果，非当日收盘口径。</div>'
     ) if r.get("data_stale") else ""
-    return (
+    html = (
         '<div class="dv-panel">'
         + stale_banner +
         '<div class="dv-kpis">' + kpi_html + '</div>'
@@ -1380,3 +1383,5 @@ def render_block(r):
         '<script>' + CHART_JS + '</script>'
         '</div>'
     )
+    import dividend_d9v as _d9v
+    return _d9v.render_d9v_overlay(r, html)

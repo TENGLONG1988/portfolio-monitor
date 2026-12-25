@@ -17,6 +17,7 @@ SCRIPTS = [
     "audit_consistency.py",
     "audit_usd_bond.py",
     "audit_dividend.py",
+    "audit_d9v.py",
     "audit_iv_momentum.py",
     "audit_ops_center.py",
     "audit_dual_pool.py",
