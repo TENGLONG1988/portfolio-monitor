@@ -477,7 +477,7 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
     holdings.sort(key=lambda x: (-x["weight"], -x["yield"]))
     tot_w = sum(h["weight"] for h in holdings) or 1.0
     return {
-        "name": "D9-V 优选版（剔北交所）",
+        "name": "红利 3.0（价值精选 · 沪深）",
         "start": dates_out[0], "end": end_day,
         "dates": dates_out,
         "values": [round(v / dc.INITIAL * 100.0, 4) for v in values_out],
@@ -531,9 +531,9 @@ def render_d9v_overlay(r, html):
         '.dv-cmp b{color:#b45309;font-weight:700}.dv-cmp-m{display:flex;gap:14px;flex-wrap:wrap}</style>'
     )
     cmp_strip = cmp_css + (
-        '<div class="dv-cmp"><div><b>D9-V 对比曲线（剔北交所 · 12 槽）</b> · Clean TTM EY + 派息率&lt;=90% + 3.5% 止盈</div>'
+        '<div class="dv-cmp"><div><b>红利 3.0（价值精选 · 12 槽）</b> · Clean TTM EY + 派息率&lt;=90% + 3.5% 止盈 · 剔北交所</div>'
         '<div class="dv-cmp-m">'
-        '<span>年化 <b>{:+.2f}%</b>（较D8 {:+.2f}%）</span>'
+        '<span>年化 <b>{:+.2f}%</b>（较红利2.0 {:+.2f}%）</span>'
         '<span>回撤 <b>{:.2f}%</b></span>'
         '<span>夏普 <b>{:.2f}</b></span>'
         '<span>Calmar <b>{:.2f}</b></span>'
@@ -558,7 +558,7 @@ def render_d9v_overlay(r, html):
         )
     hold_card = (
         '<div class="dv-card"><details><summary style="cursor:pointer;font-weight:680;color:var(--ink)">'
-        'D9-V 优选版 · 当前 12 只实盘持仓对照（剔北交所 · 建议叠加 20 日均成交额 &gt;= 2000 万）</summary>'
+        '红利 3.0（价值精选） · 当前 12 只实盘持仓对照（沪深主板/双创 · 建议叠加 20 日均成交额 &gt;= 2000 万）</summary>'
         '<div class="dv-tbl-wrap" style="margin-top:10px"><table class="dv-tbl"><thead><tr>'
         '<th>代码 / 名称</th><th>一级行业</th><th>权重</th><th>现价</th>'
         '<th>股息率</th><th>盈利收益率EY</th><th>连续分红</th><th>建仓浮盈</th>'
@@ -568,7 +568,7 @@ def render_d9v_overlay(r, html):
     html = html.replace('<div class="dv-ctrl">', cmp_strip + '<div class="dv-ctrl">', 1)
     html = html.replace(
         '<span><i></i>含息再投资净值（Total Return）</span>',
-        '<span><i></i>D8 含息再投资净值</span><span><i class="d9v"></i>D9-V 优选版（剔北交所）</span>',
+        '<span><i></i>红利 2.0（均衡基准）</span><span><i class="d9v"></i>红利 3.0（价值精选）</span>',
         1,
     )
     html = html.replace('<div class="dv-cols">', hold_card + '<div class="dv-cols">', 1)
@@ -593,7 +593,7 @@ def render_d9v_overlay(r, html):
     )
     html = html.replace(
         "pxLine;",
-        "pxLine + (d9v.length === n ? ('<div>D9-V 优选版 <em style=\"font-style:normal;font-weight:700;margin-left:8px;color:#d97706\">' + d9v[hover].toFixed(2) + ' (' + (d9v[hover]-100>=0?'+':'') + (d9v[hover]-100).toFixed(2) + '%)</em></div>') : '');",
+        "pxLine + (d9v.length === n ? ('<div>红利 3.0（价值精选） <em style=\"font-style:normal;font-weight:700;margin-left:8px;color:#d97706\">' + d9v[hover].toFixed(2) + ' (' + (d9v[hover]-100>=0?'+':'') + (d9v[hover]-100).toFixed(2) + '%)</em></div>') : '');",
         1,
     )
     return html

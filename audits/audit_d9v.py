@@ -61,7 +61,7 @@ def test_align_series_and_overlay():
         'if (ppts.length) C.strokePts(ctx, ppts, pxCol, 1.7, [5, 4]);pxLine;</script>'
     )
     out_html = d9v.render_d9v_overlay(mock_r, mock_html)
-    assert "D9-V 对比曲线" in out_html and '"d9v":[100.0,100.0,110.0]' in out_html and "#d97706" in out_html
+    assert "红利 3.0（价值精选" in out_html and '"d9v":[100.0,100.0,110.0]' in out_html and "#d97706" in out_html
     assert "江苏银行" in out_html
 
 
