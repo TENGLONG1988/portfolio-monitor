@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""股息率模式 2.0 量化增强版（D8：红利低波质量）引擎与自动量化组合。
+"""A 股红利策略 · 红利 2.0（均衡基准）引擎与自动量化组合。
 
 规范源（Google Drive AI 可读版规范文档）：
 https://docs.google.com/document/d/1aZjELwCMaf7Lwxt88a09Obt95dJZx5duGlYl-YJZO_M/edit?usp=drivesdk
 
 核心口诀：持股守息，等待过激；若无过激，持股守息。
-核心机制（D8 增强版）：
+核心机制（红利 2.0 均衡基准）：
 - 2.0 买卖闭环：>= 4.0% 买入 / < 3.0% 过激止盈 / 扣非 EPS 同比 <= -10% 止损。
 - 质量与防陷阱：剔除 ST/*ST/退、僵尸断档分红、>15% 或 3x 异常特别分红、非金融资产负债率 > 65%。
 - 右侧防飞刀与风险平价：含息复权价 TR >= TR-MA60 才允许建仓；按 Yield/Vol120 排序；
@@ -72,6 +72,10 @@ DEFAULTS = {
     "use_deduct": True,
     "inv_vol_rebal": True,
     "rebal_qtr": True,
+    "waterfill": True,
+    "monthly_sweep": True,
+    "sweep_thresh": 0.03,
+    "tax_aware_rebal": True,
     "rank_mode": "yield_vol",
 }
 
@@ -85,9 +89,9 @@ PRINCIPLES = (
 )
 
 NOTES = [
-    "买卖规则（D8 红利低波版）：股息率 >= 4% 且含息价 >= 60 日均线买入；股息率 < 3% 或季报扣非 EPS 同比 <= -10%（缺扣非看归母同比）卖出。",
+    "买卖规则（红利 2.0 均衡基准）：股息率 >= 4% 且含息价 >= 60 日均线买入；股息率 < 3% 或季报扣非 EPS 同比 <= -10%（缺扣非看归母同比）卖出。",
     "准入排雷：连续现金分红 >= 5 年（仅计已完结财年），剔除 ST/退市、股息率 > 15%、3 倍异常特别分红及非金融资产负债率 > 65% 的标的。",
-    "仓位与再平衡：按「股息率 / 120日波动率」降序选满 25 只，单股 <= 4%、一级行业 <= 20%；每季初用分红现金按低波权重（1/Vol120）再平衡（偏离 > 1.5% 触发）。",
+    "仓位与再平衡：按「股息率 / 120日波动率」降序选满 25 只，单股 <= 4%、一级行业 <= 20%；采用水桶注水（Water-filling）逆波动率配权、月初闲置现金 >= 3% 自动清扫加仓及免税期不减仓的税敏季度再平衡（偏离 > 1.5% 触发）。",
     "执行与税费：信号日盘后判定、严格次日执行（含涨跌停不可成交保护与单边 0.15% 滑点）；财报严格取公告次日可见（零盘后前视）；计双边万 2.5 佣金、卖出万 5 印花税及卖出时结算的差异化红利税（≤30天20% / 31~365天10% / >1年免税）。",
     "数据边界：回测已纳入全部历史 ST 股前期数据，并按官方风险警示公告日（notice < day）做 Point-in-Time 戴帽清仓与 5% 跌停板约束（消除 ST 前视偏差）；已纳入北交所 920xxx 与历史高息退市 A 股（退市末日若跌停封死按 50% 折价强平、未跌停按末日收盘价强平，不留僵尸持仓），幸存者偏差已消除，回测仅供参考。",
 ]
@@ -404,8 +408,77 @@ def _qtr_state(q_c, day):
     return bool(qbad_v[i]), qyoy_v[i]
 
 
+def _waterfill_targets(tradable, raw_w, avail, total, stock_cap, industry_cap, info, ind_frozen):
+    """水桶注水迭代配权：逆波动率权重触及单股/行业上限时将剩余权重再分配至未触顶标的，消除闲置现金漏损。"""
+    tgt = {c: 0.0 for c in tradable}
+    active = list(tradable)
+    rem = avail
+    cap_stock = total * stock_cap
+    ind_cap_avail = {}
+    for c in tradable:
+        ic = info[c]["ind1"]
+        if ic not in ind_cap_avail:
+            ind_cap_avail[ic] = max(0.0, total * industry_cap - ind_frozen.get(ic, 0.0))
+
+    for _ in range(12):
+        if rem <= 1e-6 or not active:
+            break
+        sw = sum(raw_w[c] for c in active)
+        if sw <= 1e-12:
+            break
+        prop = {c: tgt[c] + rem * (raw_w[c] / sw) for c in active}
+        capped_any = False
+        new_active = []
+        used = 0.0
+        for c in active:
+            if prop[c] >= cap_stock - 1e-9:
+                used += cap_stock - tgt[c]
+                tgt[c] = cap_stock
+                capped_any = True
+            else:
+                new_active.append(c)
+        if capped_any:
+            rem = max(0.0, rem - used)
+            active = new_active
+            continue
+
+        by_ind = {}
+        for c in tradable:
+            by_ind.setdefault(info[c]["ind1"], []).append(c)
+        ind_over = set()
+        for ic, cs in by_ind.items():
+            ic_sum = sum(prop[c] if c in prop else tgt[c] for c in cs)
+            if ic_sum > ind_cap_avail[ic] + 1e-9:
+                ind_over.add(ic)
+        if ind_over:
+            used = 0.0
+            new_active = []
+            for ic in ind_over:
+                cs_all = by_ind[ic]
+                fixed_sum = sum(tgt[c] for c in cs_all if c not in prop)
+                act_cs = [c for c in cs_all if c in prop]
+                room = max(0.0, ind_cap_avail[ic] - fixed_sum)
+                sw_ic = sum(raw_w[c] for c in act_cs)
+                for c in act_cs:
+                    add_c = min(cap_stock - tgt[c], room * (raw_w[c] / sw_ic) if sw_ic > 0 else 0.0)
+                    tgt[c] += add_c
+                    used += add_c
+            for c in active:
+                if info[c]["ind1"] not in ind_over:
+                    new_active.append(c)
+            rem = max(0.0, rem - used)
+            active = new_active
+            continue
+
+        for c in active:
+            tgt[c] = prop[c]
+        rem = 0.0
+        break
+    return tgt
+
+
 def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
-    """按 D8（2.0 红利低波质量增强）规则跑通全市场自动量化组合（含 Point-in-Time ST 历史纳入）。"""
+    """按红利 2.0（均衡基准）规则跑通全市场自动量化组合（含注水配权、月度清扫、税敏再平衡与 Point-in-Time ST 历史纳入）。"""
     p = dict(DEFAULTS)
     p.update(params or {})
     debt = debt or {}
@@ -453,12 +526,14 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
     rebal_count = 0
     rebal_events = []
     last_q = ""
+    last_m = ""
 
     next_day_exec = bool(p.get("next_day_exec", True))
     slip = float(p.get("slippage", 0.0))
     pending_sells = {}       # {code: (reason, sig_yield)}
     pending_buys = []        # [(code, sig_yield)]
     pending_rebal = False
+    pending_sweep = False
 
     def _is_limit_down(code, cur_p, prev_p, day=None):
         if not prev_p or prev_p <= 0:
@@ -496,7 +571,13 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
             rate = 0.0
         return portion * rate
 
-    def _exec_rebal(d, px, prev_px_map, total):
+    def _held_days(code, day):
+        bdate = buy_meta.get(code, {}).get("date")
+        if not bdate:
+            return 9999
+        return (datetime.date.fromisoformat(day) - datetime.date.fromisoformat(bdate)).days
+
+    def _exec_rebal(d, px, prev_px_map, total, add_only=False):
         nonlocal cash, rebal_count
         tradable = [c for c in shares if c in px]
         if not tradable:
@@ -511,41 +592,49 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
             }
         else:
             raw_w = {c: 1.0 for c in tradable}
-        sw = sum(raw_w.values())
-        tgt_mv = {c: min(avail * (raw_w[c] / sw), total * p["stock_cap"]) for c in tradable}
         ind_frozen = {}
         for c in shares:
             if c not in px and c in last_px:
                 ind_c = info[c]["ind1"]
                 ind_frozen[ind_c] = ind_frozen.get(ind_c, 0.0) + shares[c] * last_px[c]
-        by_ind = {}
-        for c in tradable:
-            by_ind.setdefault(info[c]["ind1"], []).append(c)
-        for ind_c, cs in by_ind.items():
-            ind_cap_mv = max(0.0, total * p["industry_cap"] - ind_frozen.get(ind_c, 0.0))
-            ind_sum = sum(tgt_mv[c] for c in cs)
-            if ind_sum > ind_cap_mv and ind_sum > 1e-9:
-                scale = ind_cap_mv / ind_sum
-                for c in cs:
-                    tgt_mv[c] *= scale
+        if p.get("waterfill", True):
+            tgt_mv = _waterfill_targets(
+                tradable, raw_w, avail, total, p["stock_cap"], p["industry_cap"], info, ind_frozen
+            )
+        else:
+            sw = sum(raw_w.values())
+            tgt_mv = {c: min(avail * (raw_w[c] / sw), total * p["stock_cap"]) for c in tradable}
+            by_ind = {}
+            for c in tradable:
+                by_ind.setdefault(info[c]["ind1"], []).append(c)
+            for ind_c, cs in by_ind.items():
+                ind_cap_mv = max(0.0, total * p["industry_cap"] - ind_frozen.get(ind_c, 0.0))
+                ind_sum = sum(tgt_mv[c] for c in cs)
+                if ind_sum > ind_cap_mv and ind_sum > 1e-9:
+                    scale = ind_cap_mv / ind_sum
+                    for c in cs:
+                        tgt_mv[c] *= scale
         sell_cost = p["fee_rate"] + p.get("stamp_tax", 0.0)
-        band_mv = total * p["rebal_band"]
+        band_mv = total * (0.003 if add_only else p["rebal_band"])
         q_trims, q_adds = [], []
-        for c in tradable:
-            if next_day_exec and _is_limit_down(c, px[c], prev_px_map.get(c), d):
-                continue
-            cur_mv = shares[c] * px[c]
-            diff = cur_mv - tgt_mv[c]
-            if diff > band_mv and cur_mv > 0:
-                frac = min(1.0, diff / cur_mv)
-                exec_p = px[c] * (1.0 - slip)
-                sold_q = shares[c] * frac
-                proceeds = sold_q * exec_p
-                div_tax = _settle_div_tax(c, d, frac)
-                shares[c] -= sold_q
-                cash += proceeds * (1.0 - sell_cost) - div_tax
-                rebal_count += 1
-                q_trims.append("{} {}".format(c, info[c]["name"]))
+        if not add_only:
+            for c in tradable:
+                if next_day_exec and _is_limit_down(c, px[c], prev_px_map.get(c), d):
+                    continue
+                if p.get("tax_aware_rebal", True) and unsettled_divs.get(c, 0.0) > 0 and _held_days(c, d) <= 365:
+                    continue
+                cur_mv = shares[c] * px[c]
+                diff = cur_mv - tgt_mv[c]
+                if diff > band_mv and cur_mv > 0:
+                    frac = min(1.0, diff / cur_mv)
+                    exec_p = px[c] * (1.0 - slip)
+                    sold_q = shares[c] * frac
+                    proceeds = sold_q * exec_p
+                    div_tax = _settle_div_tax(c, d, frac)
+                    shares[c] -= sold_q
+                    cash += proceeds * (1.0 - sell_cost) - div_tax
+                    rebal_count += 1
+                    q_trims.append("{} {}".format(c, info[c]["name"]))
         for c in tradable:
             if next_day_exec and _is_limit_up(c, px[c], prev_px_map.get(c), d):
                 continue
@@ -616,7 +705,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
             "action": "买入", "price": round(exec_p, 3),
             "shares": round(qty, 2), "amount": round(spend, 2),
             "fee": round(fee, 2), "yield": round(sig_y, 2),
-            "reason": "D8达标（TR>=MA60/低杠杆/高Yield/Vol）",
+            "reason": "红利2.0达标（TR>=MA60/低杠杆/高Yield/Vol）",
         })
         return True
 
@@ -659,8 +748,13 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
 
             cur_total_pre = cash + sum(shares[c] * last_px[c] for c in shares if c in last_px)
             if pending_rebal and started and len(shares) >= 5:
-                _exec_rebal(d, px, prev_px_map, cur_total_pre)
+                _exec_rebal(d, px, prev_px_map, cur_total_pre, add_only=False)
                 pending_rebal = False
+                pending_sweep = False
+            elif pending_sweep and started and len(shares) >= 5:
+                if cash / max(1e-9, cur_total_pre) >= float(p.get("sweep_thresh", 0.03)):
+                    _exec_rebal(d, px, prev_px_map, cur_total_pre, add_only=True)
+                pending_sweep = False
 
             if pending_buys:
                 cur_total_buy = cash + sum(shares[c] * last_px[c] for c in shares if c in last_px)
@@ -688,15 +782,26 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
             price_values_out.append(total)
             prev_total = total
             last_q = d[:4] + "-" + str((int(d[5:7]) - 1) // 3)
+            last_m = d[:7]
 
         # 盘后信号判定
         cur_q = d[:4] + "-" + str((int(d[5:7]) - 1) // 3)
-        if p["rebal_qtr"] and started and cur_q != last_q and len(shares) >= 5:
+        cur_m = d[:7]
+        if started and cur_q != last_q:
             last_q = cur_q
-            if next_day_exec:
-                pending_rebal = True
-            else:
-                _exec_rebal(d, px, prev_px_map, total)
+            if p["rebal_qtr"] and len(shares) >= 5:
+                if next_day_exec:
+                    pending_rebal = True
+                else:
+                    _exec_rebal(d, px, prev_px_map, total, add_only=False)
+        if started and cur_m != last_m:
+            last_m = cur_m
+            if p.get("monthly_sweep", True) and not pending_rebal and len(shares) >= 5:
+                if cash / max(1e-9, total) >= float(p.get("sweep_thresh", 0.03)):
+                    if next_day_exec:
+                        pending_sweep = True
+                    else:
+                        _exec_rebal(d, px, prev_px_map, total, add_only=True)
 
         sold_today = False
         # 退市股在最后交易日强制结算清仓，避免已退市标的永久占用槽位与僵尸估值；
@@ -783,6 +888,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
                 price_values_out.append(INITIAL)
                 prev_total = INITIAL
                 last_q = cur_q
+                last_m = cur_m
 
     if not started or len(dates_out) < 2:
         return None
@@ -832,7 +938,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
         key=lambda x: -x["weight"],
     )
 
-    # 全市场实时候补池（最新交易日满足 D8 全部准入条件的非持仓标的）
+    # 全市场实时候补池（最新交易日满足红利 2.0 全部准入条件的非持仓标的）
     wl_all = []
     ma_days = int(p["entry_ma_days"])
     for code in codes:
@@ -971,7 +1077,7 @@ def _compute_uncached(force=False, params=None, allow_network=False):
         return None
     out["source"] = uni["source"]
     out["spec_url"] = SPEC_URL
-    out["strategy"] = "A 股红利低波质量增强策略（D8）"
+    out["strategy"] = "A 股红利策略 · 红利 2.0（均衡基准）"
     out["universe_note"] = uni["note"]
     out["survivorship_audit"] = survivorship_audit(uni, st_events=st_events)
     out["price_end"] = data.get("price_end", "")
@@ -1226,7 +1332,7 @@ def render_block(r):
         '<div class="dv-spec">'
         '<div class="dv-spec-head">'
         '<div class="dv-mantra">核心纪律：持股守息，等待过激；若无过激，持股守息'
-        '<span>A 股红利低波质量增强策略（D8）· 60 日均线过滤 · 季度低波再平衡</span></div>'
+        '<span>A 股红利策略 · 红利 2.0（均衡基准）· 60 日均线过滤 · 注水配权与月度清扫</span></div>'
         '</div>'
         '<div class="dv-pills">'
         '<span>买入门槛 <b>&gt;= {buy:.1f}% · TR&gt;=MA{ma}</b></span>'
@@ -1237,8 +1343,8 @@ def render_block(r):
         '<span>排序 <b>Yield/Vol120 · 剔ST/僵尸/&gt;{my:.0f}%</b></span>'
         '</div>'
         '<div class="dv-prins">{prins}</div>'
-        '<div class="dv-ver"><b>D8 策略要点：</b>在 4% 买入、3% 止盈基础上，叠加扣非 EPS 同比 &gt; -10%、'
-        '非金融负债率 &lt;= 65%、60 日均线趋势过滤与季度低波再平衡，严控基本面踩雷与极端回撤。</div>'
+        '<div class="dv-ver"><b>红利 2.0（均衡基准）要点：</b>在 4% 买入、3% 止盈基础上，叠加扣非 EPS 同比 &gt; -10%、'
+        '非金融负债率 &lt;= 65%、60 日均线趋势过滤，以及水桶注水配权、月度分红清扫与税敏再平衡，消除闲置现金漏损并严控回撤。</div>'
         '</div>'
     ).format(
         spec=_esc(r.get("spec_url", SPEC_URL)), src=_esc(r.get("source", "")),
@@ -1353,7 +1459,7 @@ def render_block(r):
         '<div class="dv-hint">滚轮缩放 · 双击复位 · 悬停对比含息与纯价格净值 · 区间 '
         + _esc(r["start"]) + ' 至 ' + _esc(r["end"]) + ' · 建仓/清仓 ' + str(r["trade_count"])
         + ' 次（季度逆波再平衡 ' + str(sm.get("rebal_count", 0)) + ' 笔）</div>'
-        '<div class="dv-card"><h3>股息率自动量化组合 · 当前持仓（D8 增强版）'
+        '<div class="dv-card"><h3>股息率自动量化组合 · 当前持仓（红利 2.0 均衡基准）'
         '<span class="sub">目标 {slots} 只 · 季度 1/Vol120 再平衡 · 一级行业 &lt;= {ic:.0f}% · 非金融负债 &lt;= {debt:.0f}%</span></h3>'.format(
             slots=p["slots"], ic=p["industry_cap"] * 100, debt=p["max_debt"]) +
         '<div class="dv-inds">' + ind_bars + '</div>'

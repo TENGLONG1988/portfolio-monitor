@@ -801,7 +801,7 @@ def audit(r, data, uni, html, st_events=None):
     if not r.get("market_scan"):
         fails.append("UNIVERSE: 结果未标记全市场扫描")
 
-    for token in ("dvCanvas", "dvData", "dv-tip", "持股守息，等待过激", "D8",
+    for token in ("dvCanvas", "dvData", "dv-tip", "持股守息，等待过激", "红利 2.0",
                   "含息再投资净值", "纯价格净值", "股息率自动量化组合",
                   "全市场合格候补池", "最近调仓流水", "规则与口径", "一级行业", "负债率"):
         if token not in html:
