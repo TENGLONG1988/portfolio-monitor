@@ -705,6 +705,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
             "action": "买入", "price": round(exec_p, 3),
             "shares": round(qty, 2), "amount": round(spend, 2),
             "fee": round(fee, 2), "yield": round(sig_y, 2),
+            "total_at_exec": round(total, 2),
             "reason": "红利2.0达标（TR>=MA60/低杠杆/高Yield/Vol）",
         })
         return True

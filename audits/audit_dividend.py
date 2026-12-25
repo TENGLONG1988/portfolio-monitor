@@ -711,7 +711,11 @@ def audit(r, data, uni, html, st_events=None):
                         c, t["date"], dar, max_debt))
             if ma_days > 0 and not indep_tr_ma_ok(px_all, data["divs"], c, sig_d, ma_days):
                 fails.append("MA60-BUY: {} {} 未站上含息 MA{}".format(c, t["date"], ma_days))
-            if t["amount"] > vals[i] * prm["stock_cap"] + 0.02:
+            # 单股上限作用于决策时总资产（_exec_buy 的 total），收盘净值 vals[i] 含同日
+            # 价格变动与交易费用，用它校验盘中委托金额会产生口径错位；缺失该字段时
+            # 回退 vals[i] 保持严格，不放宽比例阈值。
+            cap_base = float(t.get("total_at_exec") or vals[i])
+            if t["amount"] > cap_base * prm["stock_cap"] + 0.02:
                 fails.append("CAP: {} {} 单股建仓超 {:.0f}%".format(
                     c, t["date"], prm["stock_cap"] * 100))
             if c in shares:
@@ -802,7 +806,7 @@ def audit(r, data, uni, html, st_events=None):
         fails.append("UNIVERSE: 结果未标记全市场扫描")
 
     for token in ("dvCanvas", "dvData", "dv-tip", "持股守息，等待过激", "红利 2.0",
-                  "含息再投资净值", "纯价格净值", "股息率自动量化组合",
+                  "红利 3.0（价值精选）", "纯价格净值", "股息率自动量化组合",
                   "全市场合格候补池", "最近调仓流水", "规则与口径", "一级行业", "负债率"):
         if token not in html:
             fails.append("PAGE: 缺 {} 标记".format(token))
