@@ -13,6 +13,7 @@ SCRIPTS = [
     "audit_structure.py",
     "audit_pages.py",
     "audit_newgen.py",
+    "audit_combo_backtest.py",
     "audit_consistency.py",
     "audit_usd_bond.py",
     "audit_dividend.py",

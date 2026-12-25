@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import basis_core
 import chart_core
+import combo_backtest_core
 import iv_momentum_core
 import manager_watch
 import monitor_core as core
@@ -561,9 +562,9 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
     )
 
 
-def render_html(results, store, mgr=None, active="/", stale=None, ng=None, ops=None):
-    """组合监控页（纯内存渲染）：全站操作指令汇总 + 组合偏离排行 + 底部新生代三方案回测。"""
-    html = core._gen_html(results, store, THRESHOLD, write_file=False)
+def render_html(results, store, mgr=None, active="/", stale=None, ng=None, ops=None, combo_bt=None):
+    """组合监控页（纯内存渲染）：全站操作指令汇总 + 组合偏离排行（含各组合净值曲线与调仓记录）+ 底部新生代三方案回测。"""
+    html = core._gen_html(results, store, THRESHOLD, write_file=False, combo_bt=combo_bt)
     banners = []
     extra_tail = []
     if stale:
@@ -589,9 +590,10 @@ def render_html(results, store, mgr=None, active="/", stale=None, ng=None, ops=N
         ng_block = newgen_core.render_block(ng)
         if ng_block:
             html = html.replace("</head>", "<style>" + newgen_core.CSS + "</style></head>", 1)
+            chart_tag = "" if "window.PMChart" in html else ('<script>' + chart_core.CHART_CORE_JS + '</script>')
             html = html.replace(
                 '<div class="foot">',
-                '<script>' + chart_core.CHART_CORE_JS + '</script>'
+                chart_tag +
                 '<div id="newgen" style="margin-top:20px">' + ng_block + '</div>'
                 '<div class="foot">',
                 1,
@@ -683,21 +685,25 @@ def _render_page_bytes(path, fast_boot=False, include_slow=True):
             mgr = _mgr_snapshot(cached_only=True)
             ops = _collect_ops(results, mgr, cached_only=True, include_slow=False)
             ng = newgen_core._CACHE.peek() if hasattr(newgen_core, "_CACHE") else None
+            combo_bt = combo_backtest_core._CACHE.peek() if hasattr(combo_backtest_core, "_CACHE") else None
         elif SNAP is not None:
-            with ThreadPoolExecutor(max_workers=3) as ex:
+            with ThreadPoolExecutor(max_workers=4) as ex:
                 f_combo = ex.submit(compute_once)
                 f_mgr = ex.submit(_safe_call, _mgr_snapshot)
                 f_ng = ex.submit(_safe_call, newgen_core.compute)
+                f_bt = ex.submit(_safe_call, combo_backtest_core.compute)
                 results, store, stale = f_combo.result()
                 mgr = f_mgr.result()
                 ng = f_ng.result()
+                combo_bt = f_bt.result()
             ops = _collect_ops(results, mgr, cached_only=False, include_slow=include_slow)
         else:
             results, store, stale = [], {"combos": {}, "updated_at": ""}, []
             mgr = _mgr_snapshot(cached_only=False)
             ops = _collect_ops(results, mgr, cached_only=False, include_slow=include_slow)
             ng = _safe_call(newgen_core.compute)
-        html = render_html(results, store, mgr=mgr, active="/", stale=stale, ng=ng, ops=ops)
+            combo_bt = None
+        html = render_html(results, store, mgr=mgr, active="/", stale=stale, ng=ng, ops=ops, combo_bt=combo_bt)
     elif path == "/permanent":
         perm = permanent_core.compute()
         if not perm:
