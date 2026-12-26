@@ -327,7 +327,7 @@ _MGR_SCRIPT = """
   var KEY='fund-drift-mgr-alert';
   var state={};
   try{ state=JSON.parse(localStorage.getItem(KEY)||'{}'); }catch(e){ state={}; }
-  function save(){ try{ localStorage.setItem(KEY,JSON.stringify(state)); }catch(e){} }
+  function save(){ try{ localStorage.setItem(KEY,JSON.stringify(state)); }catch(e){ void e; } }
   window.mgrAck=function(code){
     state[code]=state[code]||{}; state[code].ack=true; save();
     var row=document.querySelector('.mgr-row[data-code="'+code+'"]');
@@ -460,7 +460,7 @@ text-decoration:none;padding:15px 13px;transition:color .18s var(--ease);font-we
 @media(max-width:960px){.pnav{display:flex;width:100%;order:3;border-top:1px solid var(--line);overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
 .pnav::-webkit-scrollbar{display:none}.pnav a{flex:0 0 auto;padding:11px 12px;font-size:var(--text-sm)}.pnav a.on::after{left:10px;right:10px}}
 </style>
-<script>(function(){if(!window.fetch)return;var seen={},cur=location.pathname||'/';function pre(u){if(!u||u===cur||seen[u])return;seen[u]=1;try{fetch(u,{credentials:'same-origin',priority:'low'}).catch(function(){});}catch(e){}}var links=document.querySelectorAll('.pnav a[href]');Array.prototype.forEach.call(links,function(a){var u=a.getAttribute('href');a.addEventListener('pointerenter',function(){pre(u);},{once:true,passive:true});a.addEventListener('touchstart',function(){pre(u);},{once:true,passive:true});});var idle=window.requestIdleCallback||function(cb){return setTimeout(cb,900);};idle(function(){var i=0;(function step(){if(i>=links.length)return;pre(links[i++].getAttribute('href'));setTimeout(step,260);})();});})();</script>
+<script>(function(){if(!window.fetch)return;var seen={},cur=location.pathname||'/';function pre(u){if(!u||u===cur||seen[u])return;seen[u]=1;try{fetch(u,{credentials:'same-origin',priority:'low'}).catch(function(e){void e;});}catch(e){void e;}}var links=document.querySelectorAll('.pnav a[href]');Array.prototype.forEach.call(links,function(a){var u=a.getAttribute('href');a.addEventListener('pointerenter',function(){pre(u);},{once:true,passive:true});a.addEventListener('touchstart',function(){pre(u);},{once:true,passive:true});});var idle=window.requestIdleCallback||function(cb){return setTimeout(cb,900);};idle(function(){var i=0;(function step(){if(i>=links.length)return;pre(links[i++].getAttribute('href'));setTimeout(step,260);})();});})();</script>
 """
 
 
