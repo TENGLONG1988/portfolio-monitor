@@ -1682,7 +1682,7 @@ def render_block(r):
         '<div class="dv-hint">滚轮缩放 · 双击复位 · 悬停对比红利 2.0、红利 3.0 与 2.0 纯价格净值</div></div>'
         + period_card +
         '<div class="dv-card">'
-        '<h3><span>股息率自动量化组合 · 当前持仓对照</span>'
+        '<h3><span>红利自动量化组合 · 当前持仓对照</span>'
         '<div class="dv-tabs" data-group="hold">'
         '<button type="button" class="dv-tab on" data-target="h2">红利 2.0（' + str(len(r["holdings"])) + ' 只）</button>'
         '<button type="button" class="dv-tab v3" data-target="h3">红利 3.0（' + str(len(d9v.get("holdings") or [])) + ' 只）</button>'
