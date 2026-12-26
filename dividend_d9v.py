@@ -112,50 +112,7 @@ def ttm_deps_at(ttm_c, day):
     return val
 
 
-def waterfill_targets(tradable, raw_w, avail, total, stock_cap, ind_cap, info, ind_frozen):
-    """水漫金山配权：在单股上限与行业上限下，将触顶溢出额度迭代重分配给未触顶标的。"""
-    cap_per = {c: total * stock_cap for c in tradable}
-    ind_rem = {}
-    for c in tradable:
-        ic = info[c]["ind1"]
-        if ic not in ind_rem:
-            ind_rem[ic] = max(0.0, total * ind_cap - ind_frozen.get(ic, 0.0))
-    alloc = {c: 0.0 for c in tradable}
-    rem = avail
-    active = list(tradable)
-    for _ in range(12):
-        if rem <= 1e-4 or not active:
-            break
-        sw = sum(raw_w[c] for c in active)
-        if sw <= 1e-12:
-            break
-        by_ind = {}
-        for c in active:
-            by_ind.setdefault(info[c]["ind1"], []).append(c)
-        prop = {c: rem * (raw_w[c] / sw) for c in active}
-        step_used = 0.0
-        next_active = []
-        for ic, cs in by_ind.items():
-            ic_room = max(0.0, ind_rem[ic])
-            if ic_room <= 1e-6:
-                continue
-            want_c = {c: min(prop[c], max(0.0, cap_per[c] - alloc[c])) for c in cs}
-            s_ic = sum(want_c.values())
-            if s_ic <= 1e-9:
-                continue
-            scale = min(1.0, ic_room / s_ic)
-            for c in cs:
-                add = want_c[c] * scale
-                alloc[c] += add
-                step_used += add
-                ind_rem[ic] -= add
-                if (cap_per[c] - alloc[c] > 1e-4) and (ind_rem[ic] > 1e-4):
-                    next_active.append(c)
-        if step_used <= 1e-4:
-            break
-        rem = max(0.0, rem - step_used)
-        active = next_active
-    return alloc
+waterfill_targets = dc._waterfill_targets
 
 
 def align_series(ref_dates, cmp_dates, cmp_values):
@@ -204,9 +161,13 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
     ma_ok, vol_map = dc._build_tr_signals(codes, prices, evs, int(p["entry_ma_days"]), int(p["vol_window"]))
 
     ex_by_date = {}
+    ex_cd = {}
     for c in codes:
         for e in evs[c]:
             ex_by_date.setdefault(e["ex_date"], []).append((c, e["cash_ps_raw"], e["ratio"]))
+            k_ex = (c, e["ex_date"])
+            pc, pr = ex_cd.get(k_ex, (0.0, 0.0))
+            ex_cd[k_ex] = (pc + e["cash_ps_raw"], pr + e["ratio"])
 
     prices_by_date = {}
     for c in codes:
@@ -220,29 +181,42 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
 
     cash = dc.INITIAL
     shares, buy_meta, unsettled_divs, last_px = {}, {}, {}, {}
-    dates_out, values_out = [], []
+    dates_out, values_out, price_values_out, trades = [], [], [], []
     started = False
-    trade_count = 0
+    px_nav = dc.INITIAL
+    prev_total = dc.INITIAL
     last_q = last_m = ""
     slip = float(p.get("slippage", 0.0015))
     pending_sells, pending_buys = {}, []
     pending_rebal = pending_sweep = False
 
+    def _ex_ref_p(c, pp, d):
+        if not d or not pp or pp <= 0:
+            return pp
+        ex_c, ex_r = ex_cd.get((c, d), (0.0, 0.0))
+        if ex_c > 0.0 or ex_r > 0.0:
+            adj = (pp - ex_c) / (1.0 + ex_r)
+            if adj > 0:
+                return adj
+        return pp
+
     def _is_ld(c, cp, pp, d):
-        if not pp or pp <= 0:
+        rp = _ex_ref_p(c, pp, d)
+        if not rp or rp <= 0:
             return False
         sf = dc._is_st_on(st_tl[c], d)
         lim = dc._board_limit(c, is_st=sf)
         g = (lim - 0.008) if sf and lim < 0.1 else (lim - 0.015)
-        return (cp / pp - 1.0) <= -g
+        return (cp / rp - 1.0) <= -g
 
     def _is_lu(c, cp, pp, d):
-        if not pp or pp <= 0:
+        rp = _ex_ref_p(c, pp, d)
+        if not rp or rp <= 0:
             return False
         sf = dc._is_st_on(st_tl[c], d)
         lim = dc._board_limit(c, is_st=sf)
         g = (lim - 0.008) if sf and lim < 0.1 else (lim - 0.015)
-        return (cp / pp - 1.0) >= g
+        return (cp / rp - 1.0) >= g
 
     def _held_days(c, d):
         bd = buy_meta.get(c, {}).get("date")
@@ -312,11 +286,13 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
         prev_px = dict(last_px)
         px = prices_by_date[d]
         last_px.update(px)
+        div_today = 0.0
         for c, cps, rat in ex_by_date.get(d, []):
             if c in shares:
                 if cps > 0:
                     dcash = shares[c] * cps
                     cash += dcash
+                    div_today += dcash
                     unsettled_divs[c] = unsettled_divs.get(c, 0.0) + dcash
                 if rat:
                     shares[c] *= (1.0 + rat)
@@ -331,9 +307,17 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
                 if c not in px or _is_ld(c, px[c], prev_px.get(c), d):
                     still[c] = (rs, sy)
                     continue
-                amt = shares[c] * px[c] * (1.0 - slip)
-                cash += amt * (1.0 - p["fee_rate"] - p.get("stamp_tax", 0.0)) - _settle_tax(c, d, 1.0)
-                trade_count += 1
+                ep = px[c] * (1.0 - slip)
+                qty = shares[c]
+                amt = qty * ep
+                cost = amt * (p["fee_rate"] + p.get("stamp_tax", 0.0))
+                div_tax = _settle_tax(c, d, 1.0)
+                cash += amt - cost - div_tax
+                trades.append({
+                    "date": d, "code": c, "name": info[c]["name"], "action": "卖出",
+                    "price": round(ep, 3), "shares": round(qty, 2), "amount": round(amt, 2),
+                    "fee": round(cost + div_tax, 2), "yield": round(sy, 2), "reason": rs,
+                })
                 del shares[c]
                 buy_meta.pop(c, None)
                 unsettled_divs.pop(c, None)
@@ -362,21 +346,33 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
                 if spend <= 1e-6:
                     continue
                 ep = px[c] * (1.0 + slip)
-                shares[c] = spend / ep
-                cash -= spend * (1.0 + p["fee_rate"])
+                qty = spend / ep
+                fee = spend * p["fee_rate"]
+                shares[c] = qty
+                cash -= spend + fee
                 buy_meta[c] = {"date": d, "price": ep}
-                trade_count += 1
+                trades.append({
+                    "date": d, "code": c, "name": info[c]["name"], "action": "买入",
+                    "price": round(ep, 3), "shares": round(qty, 2), "amount": round(spend, 2),
+                    "fee": round(fee, 2), "yield": round(sy, 2),
+                    "reason": "红利3.0达标（Clean TTM EY/派息率<=90%/TR>=MA60）",
+                })
                 bought_any = True
             pending_buys = []
 
         tot = cash + sum(shares[c] * last_px[c] for c in shares if c in last_px)
         if started:
+            px_nav *= max(0.0, (tot - div_today) / max(1e-9, prev_total))
             dates_out.append(d)
             values_out.append(tot)
+            price_values_out.append(px_nav)
+            prev_total = tot
         elif bought_any:
             started = True
             dates_out.append(d)
             values_out.append(tot)
+            price_values_out.append(tot)
+            prev_total = tot
             last_q = d[:4] + "-" + str((int(d[5:7]) - 1) // 3)
             last_m = d[:7]
 
@@ -396,10 +392,20 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
         for c in list(shares):
             if c in delisted_set and d == last_trade_day.get(c) and c in px:
                 pending_sells.pop(c, None)
-                ep = px[c] * (1.0 - dc.DELIST_LIMIT_DOWN_HAIRCUT) if _is_ld(c, px[c], prev_px.get(c), d) else px[c]
-                amt = shares[c] * ep * (1.0 - slip)
-                cash += amt * (1.0 - p["fee_rate"] - p.get("stamp_tax", 0.0)) - _settle_tax(c, d, 1.0)
-                trade_count += 1
+                is_ld_dl = _is_ld(c, px[c], prev_px.get(c), d)
+                ep = (px[c] * (1.0 - dc.DELIST_LIMIT_DOWN_HAIRCUT) if is_ld_dl else px[c]) * (1.0 - slip)
+                qty = shares[c]
+                amt = qty * ep
+                cost = amt * (p["fee_rate"] + p.get("stamp_tax", 0.0))
+                div_tax = _settle_tax(c, d, 1.0)
+                cash += amt - cost - div_tax
+                y_dl, _, _, _ = dc._eval_div_state(vis_tl[c], d, px[c], p["max_yield"], p["spike_ratio"])
+                trades.append({
+                    "date": d, "code": c, "name": info[c]["name"], "action": "卖出",
+                    "price": round(ep, 3), "shares": round(qty, 2), "amount": round(amt, 2),
+                    "fee": round(cost + div_tax, 2), "yield": round(y_dl, 2),
+                    "reason": "退市末日跌停折价强平" if is_ld_dl else "退市末日强制清仓",
+                })
                 del shares[c]
                 buy_meta.pop(c, None)
                 unsettled_divs.pop(c, None)
@@ -409,8 +415,14 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
                 continue
             y, _, _, _ = dc._eval_div_state(vis_tl[c], d, px[c], p["max_yield"], p["spike_ratio"])
             qbad, _ = dc._qtr_state(q_tl[c], d)
-            if dc._is_st_on(st_tl[c], d) or y < p["sell_yield"] or qbad:
-                pending_sells[c] = ("sell", y)
+            if dc._is_st_on(st_tl[c], d):
+                pending_sells[c] = ("戴帽ST/风险警示清仓", y)
+                sold_today = True
+            elif y < p["sell_yield"]:
+                pending_sells[c] = ("股息率跌破 {:.1f}% 止盈".format(p["sell_yield"]), y)
+                sold_today = True
+            elif qbad:
+                pending_sells[c] = ("季报扣非同比恶化止损", y)
                 sold_today = True
         if (len(shares) - len(pending_sells)) >= p["slots"] and not sold_today:
             continue
@@ -434,9 +446,11 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
             y, yrs, unsust, _ = dc._eval_div_state(vis_tl[c], d, px[c], p["max_yield"], p["spike_ratio"])
             if yrs < p["min_years"] or unsust or y < p["buy_yield"]:
                 continue
-            if not ma_ok.get(c, {}).get(d, False):
+            if p.get("entry_ma_days", 0) > 0 and not ma_ok.get(c, {}).get(d, False):
                 continue
             ttm = ttm_deps_at(ttm_tl[c], d)
+            # 注：2007 新会计准则前（2006-2008）A 股财报普遍缺扣非 EPS（deps）；
+            # ttm 为 None 时仅退化为 ey=0.0（不给 EY 加分，排序天然劣后于有 deps 标的），避免 2006-2008 整段空仓。
             ey = 0.0
             if ttm is not None and px[c] > 0:
                 ey_raw = ttm / px[c] * 100.0
@@ -481,14 +495,17 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
         "start": dates_out[0], "end": end_day,
         "dates": dates_out,
         "values": [round(v / dc.INITIAL * 100.0, 4) for v in values_out],
+        "price_values": [round(v / dc.INITIAL * 100.0, 4) for v in price_values_out],
         "stats": dc.nav_stats(values_out, dates_out),
+        "price_stats": dc.nav_stats(price_values_out, dates_out),
         "holdings": holdings,
         "summary": {
             "avg_yield": round(sum(h["weight"] * h["yield"] for h in holdings) / tot_w, 2) if holdings else 0.0,
             "holding_count": len(holdings),
             "invested_pct": round(sum(h["weight"] for h in holdings), 1),
         },
-        "trade_count": trade_count,
+        "trades": trades,
+        "trade_count": len(trades),
         "stocks": len(codes),
     }
 
@@ -502,11 +519,19 @@ def attach_d9v(out, data, uni, st_events):
         uni["stocks"], debt=data.get("debt", {}), st_events=st_events,
     )
     if d9v and d9v.get("values"):
+        aligned_vals = align_series(out["dates"], d9v["dates"], d9v["values"])
+        aligned_pvals = align_series(out["dates"], d9v["dates"], d9v.get("price_values") or [])
         out["d9v"] = {
-            "name": d9v["name"], "start": d9v["start"], "end": d9v["end"],
-            "values": align_series(out["dates"], d9v["dates"], d9v["values"]),
-            "stats": d9v["stats"], "holdings": d9v["holdings"],
-            "summary": d9v["summary"], "trade_count": d9v["trade_count"],
+            "name": d9v["name"], "start": out["dates"][0], "end": out["dates"][-1],
+            "raw_start": d9v["start"],
+            "values": aligned_vals,
+            "price_values": aligned_pvals,
+            "stats": dc.nav_stats(aligned_vals, out["dates"]),
+            "raw_stats": d9v["stats"],
+            "holdings": d9v["holdings"],
+            "summary": d9v["summary"],
+            "trades": d9v.get("trades", []),
+            "trade_count": d9v["trade_count"],
             "stocks": d9v["stocks"],
         }
     return out
@@ -531,7 +556,7 @@ def render_d9v_overlay(r, html):
         '.dv-cmp b{color:#b45309;font-weight:700}.dv-cmp-m{display:flex;gap:14px;flex-wrap:wrap}</style>'
     )
     cmp_strip = cmp_css + (
-        '<div class="dv-cmp"><div><b>红利 3.0（价值精选 · 12 槽）</b> · Clean TTM EY + 派息率&lt;=90% + 3.5% 止盈 · 剔北交所</div>'
+        '<div class="dv-cmp"><div><b>红利 3.0（价值精选 · 12 槽）</b> · Clean TTM EY + 派息率&lt;=90% + 3.5% 止盈 · 剔北交所 · 同起对齐轴</div>'
         '<div class="dv-cmp-m">'
         '<span>年化 <b>{:+.2f}%</b>（较红利2.0 {:+.2f}%）</span>'
         '<span>回撤 <b>{:.2f}%</b></span>'
@@ -558,7 +583,7 @@ def render_d9v_overlay(r, html):
         )
     hold_card = (
         '<div class="dv-card"><details><summary style="cursor:pointer;font-weight:680;color:var(--ink)">'
-        '红利 3.0（价值精选） · 当前 12 只实盘持仓对照（沪深主板/双创 · 建议叠加 20 日均成交额 &gt;= 2000 万）</summary>'
+        '红利 3.0（价值精选） · 当前 12 只持仓对照（沪深主板/双创 · 历史回测未扣成交额，实盘建议叠加 20 日均成交额 &gt;= 2000 万）</summary>'
         '<div class="dv-tbl-wrap" style="margin-top:10px"><table class="dv-tbl"><thead><tr>'
         '<th>代码 / 名称</th><th>一级行业</th><th>权重</th><th>现价</th>'
         '<th>股息率</th><th>盈利收益率EY</th><th>连续分红</th><th>建仓浮盈</th>'
