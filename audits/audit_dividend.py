@@ -553,6 +553,36 @@ def run_first_principle_unit_checks():
         and ust.sanitize_timeline([], is_currently_st=True, is_delisted=True) == [],
     )
 
+    # 13. 除权日未复权价不得误判伪跌停：10送10派5元（10.0 -> 4.75）当日卖单必须正常成交
+    ex_stocks = [{"code": "600002", "name": "除权测试", "industry": "金融-银行"}]
+    ex_prices = {"600002": {
+        "2024-06-03": 10.00,  # 股息率 5% 盘后触发买入
+        "2024-06-04": 10.00,  # T+1 买入成交；同日盘后改用 2024-06-05 触发卖单
+        "2024-06-05": 20.00,  # 股息率跌破 3% 盘后触发卖出
+        "2024-06-06": 9.75,   # 10送10派5元理论除权价 (20.0 - 0.5) / 2 = 9.75，未复权跌 51.25% 但真实涨跌幅 0%
+        "2024-06-07": 9.75,
+    }}
+    ex_divs = {"600002": [
+        {"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-15",
+         "cash10": 5.0, "bonus10": 0.0} for y in range(2019, 2024)
+    ] + [
+        {"year": 2024, "notice": "2024-05-20", "ex_date": "2024-06-06",
+         "cash10": 5.0, "bonus10": 10.0}
+    ]}
+    ex_fin = {"600002": [{"report": "2024-03-31", "notice": "2024-04-20", "sjltz": 5.0, "deps": 1.0}]}
+    res_ex = dc.simulate(ex_prices, ex_divs, ex_fin, ex_stocks, params={
+        "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
+        "fee_rate": 0.0, "stamp_tax": 0.0, "slippage": 0.0,
+        "div_tax_ultra_short": 0.0, "div_tax_short": 0.0,
+        "entry_ma_days": 0, "rebal_qtr": False, "next_day_exec": True,
+    })
+    ex_sells = [t for t in (res_ex or {}).get("trades", []) if t["action"] == "卖出"]
+    expect(
+        "UNIT-EXDIV-NO-FALSE-LIMITDOWN",
+        bool(res_ex) and len(ex_sells) == 1 and ex_sells[0]["date"] == "2024-06-06",
+        "sells={}".format(ex_sells),
+    )
+
 
 def _prev_raw_day(pm, day):
     """原始行情中严格早于 day 的最近交易日。"""
@@ -561,7 +591,7 @@ def _prev_raw_day(pm, day):
     return ds[k] if k >= 0 else None
 
 
-def sig_day_for(code, action, i, dates, prices, triggered=None):
+def sig_day_for(code, action, i, dates, prices, triggered=None, divs=None):
     """反推信号日：引擎 T+1 成交。
 
     - 买入：涨停当日作废重排（pending_buys 每日清空），信号日恒为成交前最近的停牌后交易日；
@@ -572,6 +602,13 @@ def sig_day_for(code, action, i, dates, prices, triggered=None):
     """
     pm = prices.get(code, {})
     guard = dc._board_limit(code) - 0.015
+    ex_map = {}
+    for rec in (divs or {}).get(code, []):
+        ex_d = rec.get("ex_date")
+        if ex_d:
+            pc, pr = ex_map.get(ex_d, (0.0, 0.0))
+            ex_map[ex_d] = (pc + float(rec.get("cash10") or 0.0) / 10.0,
+                            pr + float(rec.get("bonus10") or 0.0) / 10.0)
 
     def untradable(d):
         cur = pm.get(d)
@@ -580,7 +617,11 @@ def sig_day_for(code, action, i, dates, prices, triggered=None):
         prev = pm.get(_prev_raw_day(pm, d))
         if not prev or prev <= 0:
             return False
-        r = cur / prev - 1.0
+        ex_c, ex_r = ex_map.get(d, (0.0, 0.0))
+        ref_p = (prev - ex_c) / (1.0 + ex_r) if (ex_c > 0.0 or ex_r > 0.0) else prev
+        if ref_p <= 0:
+            ref_p = prev
+        r = cur / ref_p - 1.0
         return (r <= -guard) if action == "卖出" else (r >= guard)
 
     if action != "卖出":
@@ -680,7 +721,8 @@ def audit(r, data, uni, html, st_events=None):
 
         sig_d = t["date"] if not prm.get("next_day_exec", True) else sig_day_for(
             c, t["action"], i, dates, px_all,
-            triggered=_sell_triggered if t["action"] == "卖出" else None)
+            triggered=_sell_triggered if t["action"] == "卖出" else None,
+            divs=data.get("divs"))
         sig_known = bool(sig_d)
         sig_d = sig_d or t["date"]
         sig_p = px_all[c].get(sig_d) or p
