@@ -608,6 +608,7 @@ background:var(--surface);border:1px solid var(--line);border-radius:7px;padding
 .ub-sort{font-size:var(--text-sm);color:var(--muted);margin:-4px 0 12px}
 .ub-risk{font-size:var(--text-sm);color:var(--strong);line-height:1.68;margin-top:10px;
 background:var(--surface);border:1px solid var(--line);border-left:3.5px solid var(--accent);border-radius:7px;padding:11px 14px}
+.ub-ctrl{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:10px 0 8px}.ub-ctrl .ub-toggle{margin:0}.ub-range{display:flex;gap:4px;flex-wrap:wrap}.ub-range button{border:1px solid var(--line);background:var(--card);color:var(--muted);font-size:11px;padding:4px 9px;border-radius:6px;cursor:pointer}.ub-range button.on{border-color:var(--accent);color:var(--accent);background:var(--accent-bg);font-weight:600}.ub-spec{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}.ub-spec-card{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--card)}.ub-spec-card b{display:block;font-size:12px;color:var(--ink);margin-bottom:4px}.ub-spec-card p{margin:0;font-size:11.5px;color:var(--muted);line-height:1.55}@media(max-width:900px){.ub-spec{grid-template-columns:repeat(2,1fr)}}@media(max-width:560px){.ub-spec{grid-template-columns:1fr}}
 @media(max-width:720px){.ub-panel{padding:14px 12px}.ub-grid{grid-template-columns:1fr}
 .ub-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.ub-kpis>div{border-bottom:1px solid var(--line)}
 .ub-chart canvas{height:240px}.ub-kpis b{font-size:18px}}
@@ -622,8 +623,20 @@ UB_JS = r"""
   if (!el || !cvEl || !window.CanvasRenderingContext2D) return;
   var D;
   try { D = JSON.parse(el.textContent); } catch (e) { return; }
-  var periods = D.p || [], series = D.s || [], n = periods.length;
-  if (!n || !series.length) return;
+  var allPeriods = D.p || [], allSeries = D.s || [];
+  if (!allPeriods.length || !allSeries.length) return;
+  var spanCount = 0;
+  function activeSlice() {
+    var total = allPeriods.length;
+    var start = (spanCount > 0 && spanCount < total) ? (total - spanCount) : 0;
+    return {
+      start: start,
+      periods: allPeriods.slice(start),
+      series: allSeries.map(function (s) {
+        return { key: s.key, label: s.label, color: s.color, v: s.v.slice(start) };
+      })
+    };
+  }
   var tip = document.getElementById('ubTip');
   var panel = cvEl.closest('.ub-panel') || document.documentElement;
   function cv(name) {
@@ -634,6 +647,8 @@ UB_JS = r"""
   }
   var hover = -1;
   function draw() {
+    var sl = activeSlice(), periods = sl.periods, series = sl.series, n = periods.length;
+    if (!n) return;
     var w = cvEl.clientWidth, h = cvEl.clientHeight;
     if (!w || !h) return;
     var dpr = window.devicePixelRatio || 1;
@@ -697,6 +712,7 @@ UB_JS = r"""
     } else if (tip) { tip.hidden = true; }
   }
   cvEl.addEventListener('mousemove', function (e) {
+    var n = activeSlice().periods.length;
     var r = cvEl.getBoundingClientRect();
     hover = Math.max(0, Math.min(n - 1, Math.round((e.clientX - r.left - 44) / Math.max(1, r.width - 56) * (n - 1))));
     draw();
@@ -713,6 +729,16 @@ UB_JS = r"""
       wrap.style.display = isTable ? 'none' : 'block';
       table.style.display = isTable ? 'block' : 'none';
       if (!isTable) draw();
+    });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('#ubRange button'), function (b) {
+    b.addEventListener('click', function () {
+      Array.prototype.forEach.call(document.querySelectorAll('#ubRange button'), function (x) { x.classList.remove('on'); });
+      b.classList.add('on');
+      var sp = b.getAttribute('data-span');
+      spanCount = sp === '4q' ? 4 : (sp === '8q' ? 8 : 0);
+      hover = -1;
+      draw();
     });
   });
   draw();
@@ -759,9 +785,14 @@ def render_block(data):
              s["lengthen"], s["shorten"], s["explicit"], s["aligned"])
 
     chart_table = (
+        '<div class="ub-ctrl">'
         '<div class="ub-toggle" role="group" aria-label="趋势图或数据表切换">'
         '<button type="button" class="on" data-mode="chart">久期趋势图</button>'
         '<button type="button" data-mode="table">精确数据表</button></div>'
+        '<div class="ub-range" id="ubRange" role="group" aria-label="报告期窗口">'
+        '<button type="button" data-span="4q">近4季</button>'
+        '<button type="button" data-span="8q">近8季</button>'
+        '<button type="button" data-span="all" class="on">全部</button></div></div>'
         '<div class="ub-chart" id="ubChartWrap">'
         '<canvas id="ubCanvas" role="img" aria-label="各基金重仓券近似修正久期趋势"></canvas>'
         '<div class="ub-tip" id="ubTip" hidden></div></div>'
@@ -923,6 +954,7 @@ def render_block(data):
         '<div class="ub-grid">' + "".join(cards) + '</div>'
         '<div class="ub-risk"><b>本季调仓摘要（按权重变化绝对值）</b>' + change_list + '</div>'
         + method +
+        '<div class="ub-spec">''<div class="ub-spec-card"><b>① 第一性原理</b><p>美元债基金的收益弹性与利率风险主要由组合久期驱动；将基金经理口头观点与重仓券隐含久期交叉核对，识别“言行一致”与“风格漂移”。</p></div>''<div class="ub-spec-card"><b>② 久期代理算法</b><p>解析季报前五大重仓债券到期日、票息与浮息条款，在统一基准收益率下计算麦考利/修正久期代理，并剔除净值覆盖率不足的低置信样本。</p></div>''<div class="ub-spec-card"><b>③ 主动调仓识别</b><p>对比本期久期与上期持仓自然时间衰减后的久期；剔除到期缩短效应后，变动超阈值才判定为主动拉长或缩短。</p></div>''<div class="ub-spec-card"><b>④ 风险与边界</b><p>季报滞后且仅含重仓券，不含现金、杠杆与利率期货对冲；适合跨基金横向追踪与趋势对比，不等同于基金精确修正久期。</p></div>''</div>'
         '<div class="ub-note">' + note + '</div>'
         '<div class="ub-risk"><b>风险与免责声明</b>：美元债基金同时承担利率风险、信用风险与人民币汇率风险；'
         '久期代理仅基于季报重仓，基金经理观点为历史陈述，以上数据仅供参考，不构成投资建议。</div>'
