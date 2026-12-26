@@ -92,7 +92,7 @@ NOTES = [
     "买卖规则（红利 2.0 均衡基准）：股息率 >= 4% 且含息价 >= 60 日均线买入；股息率 < 3% 或季报扣非 EPS 同比 <= -10%（缺扣非看归母同比）卖出。",
     "准入排雷：连续现金分红 >= 5 年（仅计已完结财年），剔除 ST/退市、股息率 > 15%、3 倍异常特别分红及非金融资产负债率 > 65% 的标的。",
     "仓位与再平衡：按「股息率 / 120日波动率」降序选满 25 只，单股 <= 4%、一级行业 <= 20%；采用水桶注水（Water-filling）逆波动率配权、月初闲置现金 >= 3% 自动清扫加仓及免税期不减仓的税敏季度再平衡（偏离 > 1.5% 触发）。",
-    "执行与税费：信号日盘后判定、严格次日执行（含涨跌停不可成交保护与单边 0.15% 滑点）；财报严格取公告次日可见（零盘后前视）；计双边万 2.5 佣金、卖出万 5 印花税及卖出时结算的差异化红利税（≤30天20% / 31~365天10% / >1年免税）。",
+    "执行与税费：信号日盘后判定、严格次日收盘价执行（按除权参考价判涨跌停保护，计单边 0.15% 滑点，未建模 100 股整手、成交额过滤与配股）；财报严格取公告次日可见（零盘后前视）；计双边万 2.5 佣金、卖出万 5 印花税及卖出时结算的差异化红利税（≤30天20% / 31~365天10% / >1年免税）。",
     "数据边界：回测已纳入全部历史 ST 股前期数据，并按官方风险警示公告日（notice < day）做 Point-in-Time 戴帽清仓与 5% 跌停板约束（消除 ST 前视偏差）；已纳入北交所 920xxx 与历史高息退市 A 股（退市末日若跌停封死按 50% 折价强平、未跌停按末日收盘价强平，不留僵尸持仓），幸存者偏差已消除，回测仅供参考。",
 ]
 
@@ -505,9 +505,13 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
         codes, prices, evs, int(p["entry_ma_days"]), int(p["vol_window"]))
 
     ex_by_date = {}
+    ex_cd = {}
     for c in codes:
         for e in evs[c]:
             ex_by_date.setdefault(e["ex_date"], []).append((c, e["cash_ps_raw"], e["ratio"]))
+            k_ex = (c, e["ex_date"])
+            pc, pr = ex_cd.get(k_ex, (0.0, 0.0))
+            ex_cd[k_ex] = (pc + e["cash_ps_raw"], pr + e["ratio"])
 
     # 全市场高息策略从 2006 年股改后连续派息数据完备期起算
     dates = sorted({d for c in codes for d in prices.get(c, {}) if d >= "2006-01-01"})
@@ -535,21 +539,33 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
     pending_rebal = False
     pending_sweep = False
 
+    def _ex_ref_price(code, prev_p, day):
+        if not day or not prev_p or prev_p <= 0:
+            return prev_p
+        ex_c, ex_r = ex_cd.get((code, day), (0.0, 0.0))
+        if ex_c > 0.0 or ex_r > 0.0:
+            adj = (prev_p - ex_c) / (1.0 + ex_r)
+            if adj > 0:
+                return adj
+        return prev_p
+
     def _is_limit_down(code, cur_p, prev_p, day=None):
-        if not prev_p or prev_p <= 0:
+        ref_p = _ex_ref_price(code, prev_p, day)
+        if not ref_p or ref_p <= 0:
             return False
         st_flag = _is_st_on(st_tl[code], day) if day else False
         lim = _board_limit(code, is_st=st_flag)
         guard = (lim - 0.008) if st_flag and lim < 0.1 else (lim - 0.015)
-        return (cur_p / prev_p - 1.0) <= -guard
+        return (cur_p / ref_p - 1.0) <= -guard
 
     def _is_limit_up(code, cur_p, prev_p, day=None):
-        if not prev_p or prev_p <= 0:
+        ref_p = _ex_ref_price(code, prev_p, day)
+        if not ref_p or ref_p <= 0:
             return False
         st_flag = _is_st_on(st_tl[code], day) if day else False
         lim = _board_limit(code, is_st=st_flag)
         guard = (lim - 0.008) if st_flag and lim < 0.1 else (lim - 0.015)
-        return (cur_p / prev_p - 1.0) >= guard
+        return (cur_p / ref_p - 1.0) >= guard
 
     def _settle_div_tax(code, sell_day, frac=1.0):
         """A 股真实差异化红利税：卖出时按持股自然日补扣（≤30天20% / 31~365天10% / >365天免税）。"""
