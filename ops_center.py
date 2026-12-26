@@ -1102,7 +1102,7 @@ OPS_JS = """
   var KEY='fund-drift-mgr-alert';
   var state={};
   try{ state=JSON.parse(localStorage.getItem(KEY)||'{}'); }catch(e){ state={}; }
-  function save(){ try{ localStorage.setItem(KEY,JSON.stringify(state)); }catch(e){} }
+  function save(){ try{ localStorage.setItem(KEY,JSON.stringify(state)); }catch(e){ void e; } }
   window.mgrAck=function(code){
     state[code]=state[code]||{}; state[code].ack=true; save();
     var row=document.querySelector('.ops-row[data-mgr-code="'+code+'"]');
