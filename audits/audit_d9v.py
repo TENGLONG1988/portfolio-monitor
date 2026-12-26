@@ -65,8 +65,43 @@ def test_align_series_and_overlay():
     assert "江苏银行" in out_html
 
 
+def test_unified_waterfill_and_trades_output():
+    import dividend_core as dc
+    assert d9v.waterfill_targets is dc._waterfill_targets
+    stocks = [{"code": "600002", "name": "除权测试", "industry": "金融-银行"}]
+    prices = {"600002": {
+        "2024-06-03": 10.00,
+        "2024-06-04": 10.00,
+        "2024-06-05": 20.00,  # 股息率跌破 3.5% 触发卖出
+        "2024-06-06": 9.75,   # 10送10派5元理论除权价，不得误判跌停
+        "2024-06-07": 9.75,
+    }}
+    divs = {"600002": [
+        {"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-15",
+         "cash10": 5.0, "bonus10": 0.0} for y in range(2019, 2024)
+    ] + [
+        {"year": 2024, "notice": "2024-05-20", "ex_date": "2024-06-06",
+         "cash10": 5.0, "bonus10": 10.0}
+    ]}
+    fin = {"600002": [
+        {"report": "2023-12-31", "notice": "2024-03-20", "sjltz": 8.0, "deps": 1.20},
+        {"report": "2024-03-31", "notice": "2024-04-20", "sjltz": 5.0, "deps": 0.35},
+    ]}
+    res = d9v.simulate_d9v(prices, divs, fin, stocks, params={
+        "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
+        "entry_ma_days": 0, "rebal_qtr": False, "monthly_sweep": False,
+        "fee_rate": 0.0, "stamp_tax": 0.0, "slippage": 0.0,
+        "div_tax_ultra_short": 0.0, "div_tax_short": 0.0,
+    })
+    assert res and len(res["trades"]) == res["trade_count"] >= 2
+    assert len(res["price_values"]) == len(res["values"])
+    sells = [t for t in res["trades"] if t["action"] == "卖出"]
+    assert len(sells) == 1 and sells[0]["date"] == "2024-06-06"
+
+
 if __name__ == "__main__":
     test_clean_ttm_no_q1x4()
     test_waterfill_conservation()
     test_align_series_and_overlay()
+    test_unified_waterfill_and_trades_output()
     print("ALL D9-V UNIT TESTS PASS!")
