@@ -526,8 +526,8 @@ STRUCT_JS = r"""
   var host = canvas.closest('.st-panel') || document.documentElement;
 
   var CT = {}, SE = {};
-  try { CT = JSON.parse(document.getElementById('stContracts').textContent); } catch (e) {}
-  try { SE = JSON.parse(document.getElementById('stSpreadStats').textContent); } catch (e) {}
+  try { CT = JSON.parse(document.getElementById('stContracts').textContent); } catch (e) { CT = {}; }
+  try { SE = JSON.parse(document.getElementById('stSpreadStats').textContent); } catch (e) { SE = {}; }
   var mode = 'spread', legA = '', legB = '', SD = [];
   var view = { a: 0, b: 0 }, MINSPAN = 1, hover = -1, pinned = -1, g1 = null, g2 = null;
 
