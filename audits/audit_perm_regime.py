@@ -319,6 +319,58 @@ def test_panic_guard_real_trigger_and_falsifiability():
     print("  [PASS] UNIT-PERM-REGIME-PANIC-GUARD-REAL-TRIGGER")
 
 
+def test_reality_gate_mdd_and_liq_falsification():
+    """验证永久增强现实放行门强制校验 MDD >= -35% 与零强平。"""
+    dates = _make_dates(80)
+    sp = [100.0] * 25 + [70.0] * 15 + [110.0] * 40
+    spot_map = dict(zip(dates, sp))
+    perm_map = {d: 100.0 for d in dates}
+    kw = dict(
+        ic_ann_disc_map={d: 10.0 for d in dates},
+        pct_win=40, ma_win=5, basis_med_win=3, min_warmup=15,
+        enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+        exit_arm_pct=0.95, min_hold_days=5, cooldown_days=5, ma_confirm_days=5,
+    )
+    def _deep_dd_leg(d0, d1, lev, open_fee_scale=1.0):
+        sub = [d for d in dates if d0 <= d <= d1]
+        nav = [100.0]
+        for k in range(1, len(sub)):
+            nav.append(58.0 if k == 2 else (140.0 if k >= 5 else 100.0))
+        return {"nav": nav, "max_risk_deg": 45.0, "l1_draws": 0, "min_perm_ratio": 50.0, "liquidated": False}
+
+    r_mdd = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_deep_dd_leg, **kw)
+    assert r_mdd["reality_gate"]["mdd"] < -35.0
+    assert r_mdd["reality_gate"]["mdd_ok"] is False
+    assert r_mdd["reality_gate"]["pass"] is False, f"perm_regime MDD<-35% must fail gate: {r_mdd['reality_gate']}"
+
+    def _liq_leg(d0, d1, lev, open_fee_scale=1.0):
+        sub = [d for d in dates if d0 <= d <= d1]
+        nav = [100.0 + k * 0.5 for k in range(len(sub))]
+        return {"nav": nav, "max_risk_deg": 99.0, "l1_draws": 0, "min_perm_ratio": 50.0, "liquidated": True}
+
+    r_liq = prc.simulate_perm_regime_v2(dates, spot_map, perm_map, leg_runner=_liq_leg, **kw)
+    assert r_liq["reality_gate"]["any_liq"] is True
+    assert r_liq["reality_gate"]["pass"] is False, f"perm_regime liquidated must fail gate: {r_liq['reality_gate']}"
+    print("  [PASS] UNIT-PERM-REGIME-REALITY-GATE-MDD-AND-LIQ")
+
+
+def run_real_cache_e2e_audit():
+    """本地存在真实缓存时执行端到端 real leg_runner 核验；离线 CI 无缓存时跳过。"""
+    import os
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rf_cache = os.path.join(root_dir, ".roll_futures_cache.json")
+    if not os.path.exists(rf_cache):
+        print("  [SKIP] REAL-CACHE-E2E-PERM-REGIME (本地缺少 .roll_futures_cache.json)")
+        return
+    res = prc.compute(allow_network=False)
+    assert res and res.get("dates") and res.get("rot_nav"), "真实缓存计算失败"
+    rg = res["reality_gate"]
+    assert "mdd_ok" in rg and "any_liq" in rg, f"perm_regime gate 缺字段: {rg}"
+    assert rg["mdd_ok"] == (res["rot_stats"]["mdd"] >= prc.GATE_MAX_MDD)
+    print("  [PASS] REAL-CACHE-E2E-PERM-REGIME (n={}, ann={}%, mdd={}%)".format(
+        len(res["dates"]), res["rot_stats"]["ann"], res["rot_stats"]["mdd"]))
+
+
 if __name__ == "__main__":
     print("=== 永久增强两档策略（v2：1.7× 实盘主线 + 急跌阀）第一性原理单元测试 ===")
     test_two_stage_symmetric_5d_and_priority()
@@ -329,4 +381,6 @@ if __name__ == "__main__":
     test_ext_spot_fail_closed_and_render_guard()
     test_first_lot_tolerance_and_strict_floor()
     test_panic_guard_real_trigger_and_falsifiability()
+    test_reality_gate_mdd_and_liq_falsification()
+    run_real_cache_e2e_audit()
     print("=== 闸门结论 === PASS")

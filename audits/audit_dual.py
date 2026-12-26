@@ -3,14 +3,14 @@
 """滚期指页面（顶部 IC 贴水超额与最小保证金策略 + 下方四品种对比）一致性闸门：python3 audits/audit_dual.py
 
 验证项（独立复算，不复用被审计回测函数）：
-1. 顶部 icTopData（CSI500 / IC_1X / IC_MIN，IC 全历史 >= 2019-07-01，位于页面最上部）与下方 rfData（四品种互异色、统一图表内核 PMChart）；
+1. 顶部 icTopData（CSI500 / IC_1X / IC_MIN / IC_MIN_VAL，IC 全历史 >= 2019-07-01，位于页面最上部）与下方 rfData（四品种互异色、统一图表内核 PMChart）；
 2. 独立复算「各品种起点 1.0× 全额本金（物理 1 手）+ 提前 3 自然日收盘同步平旧开新 + 期限结构斜率择时」
-   及顶部「最小保证金策略（50% 本金 + 双速急跌/年线防线 + 动态水位线 + 18% 提保校验 + 不含利息）」
+   及顶部「最小保证金策略（50% 本金 + 双速急跌/年线防线 + 动态水位线 + 18% 提保校验 + 不含利息）」与「估值共振版（IC_MIN_VAL）」
    的逐日盯市、手续费、累计收益、CAGR、最大回撤、固定初始本金波动率与夏普、卡玛比率，与页面逐点逐指标核对；
 3. 无未来函数验证：截断历史至前 600 个交易日，前 600 日的净值/信号必须逐点完全一致；
 4. 活跃/远月季月合约保鲜检查：确认远月（> 30 天）合约已进入缓存；
 5. 等杠杆与零强平风控校验：四品种起点杠杆必须为 1.0× 且零强平，最小保证金策略在全历史同样零强平；
-6. 16 组故障注入全报红（验证器可证伪）。
+6. 17 组故障注入全报红（验证器可证伪）。
 """
 import copy
 import datetime
@@ -265,6 +265,126 @@ def _indep_ic_min(cache, ic_dates):
     return vals
 
 
+def _indep_ic_min_val(cache, ic_dates):
+    """独立复算顶部「最小保证金 · 估值共振版 (IC_MIN_VAL)」逐日净值（零前视独立实现）。"""
+    fut, spot = cache["IC"]["fut"], cache["IC"]["spot"]
+    spot_ext = dict(cache.get("ic_spot_ext") or {})
+    spot_ext.update(spot)
+    ext_dates = [d for d in sorted(spot_ext.keys()) if d <= ic_dates[-1]]
+    sp_l, ret_l, vol_map = [], [], {}
+    for i, d in enumerate(ext_dates):
+        sp = float(spot_ext[d])
+        sp_l.append(sp)
+        ret_l.append((sp / sp_l[-2] - 1.0) if i > 0 else 0.0)
+        vol_map[d] = (statistics.stdev(ret_l[i - 19:i + 1]) * math.sqrt(252.0)) if i >= 20 else 0.28
+
+    ext5 = dict(cache.get("ic_spot_ext_5y") or cache.get("ic_spot_ext") or {})
+    ext5.update(spot)
+    e5_dates = [d for d in sorted(ext5.keys()) if d <= ic_dates[-1]]
+    h5, pct5, ma60 = [], {}, {}
+    for i, d in enumerate(e5_dates):
+        v = float(ext5[d])
+        h5.append(v)
+        w = h5[max(0, i - rfc.VAL_PCT_WIN + 1):i + 1]
+        pct5[d] = sum(1 for x in w if x <= v) / float(len(w))
+        mw = h5[max(0, i - rfc.VAL_MA_WIN + 1):i + 1]
+        ma60[d] = sum(mw) / float(len(mw))
+
+    meta = fe.build_meta("IC", fut)
+    near_v, far_v, _, _ = fe.gap_signals(fut, spot, meta, ic_dates, fe.WINDOW)
+    dh, b3 = [], {}
+    for d in ic_dates:
+        fc = far_v.get(d) or near_v.get(d)
+        fp = fe._close_of(fut.get(fc, {}).get(d)) if fc else None
+        sp = spot.get(d)
+        dl = (meta[fc] - datetime.date.fromisoformat(d)).days if fc in meta else 0
+        dh.append(fe.ann_discount(sp, fp, dl) if (fp and sp and dl > 0) else None)
+        tail = [x for x in dh[-rfc.VAL_BASIS_MED_WIN:] if x is not None]
+        b3[d] = statistics.median(tail) if tail else None
+
+    st, pend, hold, armed, cool = 0, None, 0, False, 0
+    on_arr = []
+    for d in ic_dates:
+        if pend is not None:
+            st = pend
+            hold = 0
+            armed = False
+            if st == 0:
+                cool = rfc.VAL_COOLDOWN_DAYS
+            pend = None
+        on_arr.append(st)
+        sp, p5, m60, bv = float(spot[d]), pct5[d], ma60[d], b3[d]
+        if st == 0:
+            if cool > 0:
+                cool -= 1
+            elif ((p5 <= rfc.VAL_ENTER_PCT) and (bv is not None and bv >= rfc.VAL_ENTER_BASIS_ANN)) or (p5 <= rfc.VAL_EXTREME_PCT):
+                pend = 1
+        else:
+            hold += 1
+            if hold >= rfc.VAL_MIN_HOLD_DAYS and p5 >= rfc.VAL_EXIT_ARM_PCT:
+                armed = True
+            if armed and sp < m60:
+                pend = 0
+
+    mult = 200.0
+    d0 = ic_dates[0]
+    dd0 = datetime.date.fromisoformat(d0)
+    s0 = fe.pick_term_slope(fut, spot, meta, d0, dd0, cur_code=None, slope_thresh=rfc.SLOPE_THRESH)
+    tot0 = fe._close_of(fut[s0["pick"]][d0]) * mult * 0.50
+    in_pos, pos, cur_exp, prev_px = 0, None, None, None
+    fut_eq, res = 0.0, tot0
+    vals = [100.0]
+    for idx, d in enumerate(ic_dates[1:], 1):
+        dd = datetime.date.fromisoformat(d)
+        if in_pos:
+            px = fe._close_of(fut.get(pos, {}).get(d)) or prev_px
+            cnot = px * mult
+            fut_eq += (px - prev_px) * mult
+            prev_px = px
+            if (cur_exp - dd).days <= rfc.EARLY_DAYS:
+                ns = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=pos, slope_thresh=rfc.SLOPE_THRESH)
+                nxt = ns["pick"] if ns else None
+                npx = fe._close_of(fut.get(nxt, {}).get(d)) if nxt else None
+                if nxt and nxt != pos and npx:
+                    fut_eq -= (px + npx) * mult * FEE + 2.0 * fe.SLIPPAGE_PTS * mult
+                    pos, cur_exp, prev_px = nxt, meta[nxt], npx
+                    cnot = npx * mult
+        else:
+            sp_sig = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=None, slope_thresh=rfc.SLOPE_THRESH)
+            cnot = (fe._close_of(fut[sp_sig["pick"]][d]) if sp_sig else spot[d]) * mult
+        t_on = on_arr[idx]
+        vol20 = vol_map[d]
+        if in_pos and not t_on:
+            fut_eq -= prev_px * mult * FEE + fe.SLIPPAGE_PTS * mult
+            res += fut_eq
+            fut_eq = 0.0
+            pos, cur_exp, prev_px, in_pos = None, None, None, 0
+        elif (not in_pos) and t_on:
+            sp_sig = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=None, slope_thresh=rfc.SLOPE_THRESH)
+            if sp_sig:
+                npx = fe._close_of(fut[sp_sig["pick"]][d])
+                cnot = npx * mult
+                if (fut_eq + res) > cnot * 0.30:
+                    tgt = cnot * (0.18 + max(0.13, 4.5 * vol20 / math.sqrt(252.0)))
+                    xf = min(tgt, res)
+                    fut_eq = xf - (cnot * FEE + fe.SLIPPAGE_PTS * mult)
+                    res -= xf
+                    pos, cur_exp, prev_px, in_pos = sp_sig["pick"], meta[sp_sig["pick"]], npx, 1
+        elif in_pos:
+            tr = 0.18 + max(0.13, 4.5 * vol20 / math.sqrt(252.0))
+            tgt, lo, hi = cnot * tr, cnot * (tr - 0.03), cnot * (tr + 0.05)
+            if fut_eq < lo:
+                xf = min(tgt - fut_eq, max(0.0, res))
+                fut_eq += xf
+                res -= xf
+            elif fut_eq > hi:
+                dr = fut_eq - tgt
+                fut_eq -= dr
+                res += dr
+        vals.append((fut_eq + res) / tot0 * 100.0)
+    return vals
+
+
 def build():
     d = rfc.compute(force=True)
     block = rfc.render_block(d)
@@ -392,6 +512,15 @@ def _audit_independent(d):
         indep_cut = _indep_ic_min(cache, ic_dates[:cut_ic])
         if max(abs(indep_cut[i] - page_min[i]) for i in range(cut_ic)) > 1e-6:
             bad("TOPCAUSAL", "IC_MIN 截断 %d 点出现未来函数漂移" % cut_ic)
+        indep_val = _indep_ic_min_val(cache, ic_dates)
+        page_val = ic_top["lines"]["IC_MIN_VAL"]["v"]
+        w_val = max(range(len(ic_dates)), key=lambda i: abs(indep_val[i] - page_val[i]))
+        if abs(indep_val[w_val] - page_val[w_val]) > 0.02:
+            bad("TOPVALRECALC", "IC_MIN_VAL 独立复算与页面最大差 %.3f%% @ %s" %
+                (abs(indep_val[w_val] - page_val[w_val]), ic_dates[w_val]))
+        indep_val_cut = _indep_ic_min_val(cache, ic_dates[:cut_ic])
+        if max(abs(indep_val_cut[i] - page_val[i]) for i in range(cut_ic)) > 1e-6:
+            bad("TOPVALCAUSAL", "IC_MIN_VAL 截断 %d 点出现未来函数漂移" % cut_ic)
 
     for k in ORDER:
         fut = cache[k]["fut"]
@@ -489,6 +618,8 @@ if __name__ == "__main__":
     ok &= expect("TOPDATA", audit(d, h15, deep=False))
     h16 = html.replace('id="icTopPanel"', 'id="movedTopPanel"')
     ok &= expect("TOPORDER", audit(d, h16, deep=False))
+    d17 = copy.deepcopy(d); d17["ic_top"]["lines"]["IC_MIN_VAL"]["v"][-1] += 20
+    ok &= expect("TOPVALRECALC", audit(d17, html))
 
     print("=== 验证器自证 ===", "PASS" if ok and not F else "FAIL")
     sys.exit(0 if ok and not F else 1)
