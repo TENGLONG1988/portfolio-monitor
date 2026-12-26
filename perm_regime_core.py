@@ -79,7 +79,7 @@ OFFENSE_PERM_WEIGHTS = {
 
 # 直接复用 regime_switch_core 的样式与交互图表引擎，零重复代码
 PR_CSS = rs.RS_CSS
-PR_CHART_JS = rs.RS_CHART_JS.replace("股息率D8", "纯永久组合")
+PR_CHART_JS = rs.RS_CHART_JS
 
 
 def _esc(s):
@@ -765,12 +765,13 @@ def render_block(series):
         '<div class="{cls}">'
         '<span><b>{lbl}</b> · 相对纯永久组合年化净超额 '
         '<span class="{ac}">{aa:+.2f}%</span>（门槛 ≥ +1.50%）</span>'
-        '<span>夏普差值 <span class="{sc}">{sd:+.2f}</span> · 逐轮胜率 <b>{w}/{t}</b> · 扣 {fp:.2f}% 摩擦</span>'
+        '<span>夏普差值 <span class="{sc}">{sd:+.2f}</span> · MDD <b>{mdd:.1f}%</b>（≥-35%）· 逐轮胜率 <b>{w}/{t}</b> · 扣 {fp:.2f}% 摩擦</span>'
         '</div>'
     ).format(
         cls=gate_cls, lbl=gate_lbl,
         ac="up" if rg["ann_alpha"] >= 0 else "down", aa=rg["ann_alpha"],
         sc="up" if rg["sharpe_diff"] >= 0 else "down", sd=rg["sharpe_diff"],
+        mdd=rg.get("mdd") if rg.get("mdd") is not None else 0.0,
         w=rg["wins"], t=rg["total"], fp=fric_pct,
     )
 
@@ -785,6 +786,7 @@ def render_block(series):
     payload = {
         "d": series["dates"],
         "reg": [0 if x == "PERMANENT" else 1 for x in series["regime_path"]],
+        "def_lbl": "纯永久组合",
         "lines": [
             {"key": k, "label": lbl, "color": col, "width": w, "v": [round(x, 3) for x in v]}
             for k, lbl, col, w, v, _ in lines_cfg
@@ -916,7 +918,7 @@ def render_block(series):
         '<div class="rs-chart" id="rsChart">'
         '<canvas id="rsCanvas" role="img" aria-label="永久增强两档策略 1.7x 净值对比"></canvas>'
         '<div class="pf-tip" id="rsTip"></div></div>'
-        '<div class="rs-hint">浅红底色 = 低谷进攻态（左侧 1.0× 底仓 / 右侧 1.7× 满载 · 18% 提保 + 4.5σ + 急跌阀）· 已移除不可执行的 2.5× 锚点· 滚轮缩放 · 点击锁定读数 · 点击空白全屏</div>'
+        '<div class="rs-hint">浅红底色 = 低谷进攻态（左侧 1.0× 底仓 / 右侧 1.7× 满载 · 18% 提保 + 4.5σ + 急跌阀）· 滚轮缩放 · 点击锁定读数 · 点击空白全屏</div>'
         '<div class="rs-fs" id="rsFs" hidden>'
         '<div class="rs-fs-bar"><span>永久增强策略走势 · 全屏</span>'
         '<button type="button" id="rsFsReset">复位</button>'
@@ -928,6 +930,7 @@ def render_block(series):
         '<div class="rs-metrics">{cards}</div>'
         '{cyc_table}'
         '{ev_table}'
+        '<div class="rs-spec"><div class="rs-spec-h">第一性原理策略框架 · 永久增强（全天候底仓 + 两档 IC 进攻）<span>常态用 4 资产永久组合稳态复利，低谷分两档叠加 IC 期指贴水，严守 18% 提保与 4.5σ 零强平底线</span></div><div class="rs-spec-grid"><div class="rs-spec-item"><b>01 常态全天候防守</b><small>满仓持有 4 资产永久组合（25% 等权），穿越通胀、通缩、繁荣与衰退四象限。</small></div><div class="rs-spec-item"><b>02 左侧 1.0× 底仓</b><small>中证 500 落入真 5 年低谷分位区时，切入 1.0× IC + 65% 去短债 3 资产永久双池。</small></div><div class="rs-spec-item"><b>03 右侧 1.7× 满载</b><small>连续 5 日站上 MA60 升档至 1.7×，连续 5 日破 MA60 或急跌阀触发时对称降回 1.0×。</small></div><div class="rs-spec-item"><b>04 止盈与风控底线</b><small>满 20 日且分位 ≥ 65% 后破 MA60 全退回永久；18% 提保 + 4.5σ 水线保 ≥10% ETF 余粮，实盘 floor() 定仓。</small></div></div></div>'
         '<div class="rs-note"><b>策略口径、红蓝审计风控底线与整数手实盘纪律：</b>{note}</div>'
         '</section>'
     ).format(
