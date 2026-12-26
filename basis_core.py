@@ -1113,6 +1113,7 @@ transition:color .16s var(--ease),border-color .16s var(--ease),background-color
 .bs-snap-hd{color:var(--faint2);font-size:12px;border-bottom:1px solid var(--line);padding-bottom:4px;margin-bottom:4px}
 .bs-snap-hd span:nth-child(2),.bs-snap-row span:nth-child(2){width:64px;text-align:right;font-family:var(--num)}
 .bs-snap-hd span:nth-child(3),.bs-snap-row span:nth-child(3){width:72px;text-align:right;font-weight:650;font-family:var(--num)}
+.bs-spec{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}.bs-spec-card{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--card)}.bs-spec-card b{display:block;font-size:12px;color:var(--ink);margin-bottom:4px}.bs-spec-card p{margin:0;font-size:11.5px;color:var(--muted);line-height:1.55}@media(max-width:900px){.bs-spec{grid-template-columns:repeat(2,1fr)}}@media(max-width:560px){.bs-spec{grid-template-columns:1fr}}
 @media(max-width:900px){.st-snap-grid{grid-template-columns:1fr}}
 @media(max-width:760px){.st-panel,.bs-panel{padding:14px 12px}.st-stats,.bs-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.st-kpi,.bs-kpi{border-bottom:1px solid var(--line)}.st-kpi b,.bs-kpi b{font-size:18px}.st-chart canvas,.bs-chart canvas{height:240px}.st-fs,.bs-fs{padding:12px}.pm-range{margin-left:0}}
 </style>
@@ -1317,6 +1318,7 @@ def render_basis_block(st):
         '<div class="bs-kpi"><span>当月展期次数</span><b>{nr} 次</b><small>点击圆点看跨期价差</small></div>'
         '</div>'
         '{chart}'
+        '<div class="bs-spec">''<div class="bs-spec-card"><b>① 第一性原理</b><p>IC 期货长期相对中证 500 现货存在贴水，本质上是空头对冲需求与分红折价向多头让渡的风险溢价；持续滚期指即可将贴水转化为超额收益。</p></div>''<div class="bs-spec-card"><b>② 跨期曲线结构</b><p>同时跟踪当月、下月、下季、隔季四个真实合约的年化贴水率与价差斜率，判断市场情绪是深度贴水（高补偿）还是升水过热（低补偿）。</p></div>''<div class="bs-spec-card"><b>③ 真实换月口径</b><p>严格按每个月度合约到期前换月计算跨期价差与展期收益，不使用连续主力拼接合约，避免换月跳空污染历史基差统计。</p></div>''<div class="bs-spec-card"><b>④ 临期与风险边界</b><p>临近交割窗口期剩余天数极短，折算年化会被放大失真，因此到期前窗口内不折算年化；深度升水阶段滚多策略面临负展期损耗。</p></div>''</div>'
         '<div class="bs-note"><b>口径说明：</b>基差 = 现货 − 当月期货（正为贴水、负为升水）；年化贴水 = 基差 / 现货 × 365 / 剩余天数（到期前 ≤{rw} 天不折算，避免临期尖峰失真）。'
         '圆点为真实月合约到期换月，不使用连续主力合约。</div>'
         '</section>'
