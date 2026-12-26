@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""「股息增强」策略引擎（/regime）：常态持有股息率策略 D8，中证 500 进入低谷区切换至「滚 IC + 去短债 3 资产永久双池」。
+"""「红利增强」策略引擎（/regime）：常态持有红利 2.0，中证 500 进入低谷区切换至「滚 IC + 去短债 3 资产永久双池」。
 
 经全周期消融对比（V0 → V1 → V2 → V2b → V3 → V4）+ 18% 提保压测 + 整数手定仓 + 红蓝对抗门禁审计定稿
 （详见 docs/strategies/dividend_enhance_v2_research.md）：
 1. 实盘主线（V2b · 单档 1.0×，适配 150–250 万及稳健优先资金）：
-   - 防守态（DIVIDEND，常态）：满仓执行股息率策略 D8（高股息防守复利）。
+   - 防守态（DIVIDEND，常态）：满仓执行红利 2.0 策略（高股息防守复利）。
    - 进攻态（IC_DUAL，低谷）：按当期总资金独立复位 1.0× 名义切入「IC（term_slope + 提前 3 日换月）+ 去短债 3 资产永久底仓」
      （35% 期货保证金现金垫常驻期货户 + 65% 去短债 3 资产 ETF：513500 1/6、513100 1/6、511260 1/3、518880 1/3，511010 = 0%）。
 2. 两档弹性对照（V4 · 对称 5 日 MA60 两档 1.0× → STAGE2_LEV（当前 1.7×），适配 ≥ 300 万高弹性资金）：
@@ -16,7 +16,7 @@
    - 扩展拉取自 2014-07-01 起的中证 500 现货计算真 5 年滚动分位（PCT_WIN=1260），拉取失败或缺失锚点即 fail-closed 拒出；
    - t 日收盘触发信号，严格于次一交易日 t+1 收盘执行换仓（零同日收盘前视）；
    - 防守⇄进攻完整切换扣 0.50% 双边摩擦，进攻态内 1.0×⇄STAGE2_LEV 扣 0.20% 摩擦；
-   - 页面同步展示「1.0× 主线」与「STAGE2_LEV 两档对照」相对真实股息率 D8 的独立现实放行门，由实盘 D8 净值直接裁决。
+   - 页面同步展示「1.0× 主线」与「STAGE2_LEV 两档对照」相对真实红利 2.0 的独立现实放行门，由实盘 D8 净值直接裁决。
 """
 import datetime
 import math
@@ -150,6 +150,15 @@ border-radius:7px;padding:12px 16px;font-size:var(--text-sm);color:var(--strong)
 border-radius:6px;padding:5px 12px;font-size:var(--text-sm);font-weight:580;cursor:pointer;margin-left:8px}
 .rs-fs-body{flex:1;position:relative;min-height:320px}
 .rs-fs-body canvas{width:100%;height:100%;display:block;touch-action:none}
+.rs-spec{background:var(--surface);border:1px solid var(--line);border-left:3.5px solid var(--futu);border-radius:8px;padding:14px 16px;margin-top:16px}
+.rs-spec-h{font-size:14px;font-weight:700;color:var(--ink);margin:0 0 10px}
+.rs-spec-h span{display:block;font-size:11.5px;font-weight:500;color:var(--muted);margin-top:2px}
+.rs-spec-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.rs-spec-item{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:10px 12px}
+.rs-spec-item b{display:block;font-size:12px;color:var(--ink);margin-bottom:3px}
+.rs-spec-item small{display:block;font-size:11px;color:var(--muted);line-height:1.5}
+@media(max-width:900px){.rs-spec-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.rs-spec-grid{grid-template-columns:1fr}}
 @media(max-width:960px){.rs-hero{grid-template-columns:repeat(2,1fr)}.rs-metrics{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:640px){.rs-panel{padding:14px 12px}.rs-hero,.rs-metrics{grid-template-columns:1fr}.rs-kpi{padding-left:0;border-left:0;border-top:1px solid var(--line);padding-top:6px}.rs-chart canvas{height:240px}}
 </style>
@@ -289,7 +298,7 @@ def compute_regime_signals(spot_map, dates, ic_ann_disc_map=None, ext_spot_map=N
 def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
                            ic_ann_disc_map=None, switch_friction=SWITCH_FRICTION,
                            dual_leg_runner=None, ext_spot_map=None, **signal_kwargs):
-    """严格 T+1 执行的「股息增强 1.0× 主线」回测内核（零未来函数 + 0.50% 双边摩擦 + 每轮独立 1.0× 复位）。"""
+    """严格 T+1 执行的「红利增强 1.0× 主线」回测内核（零未来函数 + 0.50% 双边摩擦 + 每轮独立 1.0× 复位）。"""
     ic_ann_disc_map = ic_ann_disc_map or {}
     daily_meta, sig_events = compute_regime_signals(
         spot_map, dates, ic_ann_disc_map=ic_ann_disc_map,
@@ -487,7 +496,7 @@ def simulate_dividend_enhance_2x(
     ma200_win=PANIC_MA200_WIN,
     first_lot_max_lev=FIRST_LOT_MAX_LEV,
 ):
-    """「股息增强 · 对称 5 日 MA60 两档 1.7× 实盘引擎（含急跌阀门 + 0→1 首手容差）」（严格 T+1 零未来函数 + 区分防守/档内双摩擦）。"""
+    """「红利增强 · 对称 5 日 MA60 两档 1.7× 实盘引擎（含急跌阀门 + 0→1 首手容差）」（严格 T+1 零未来函数 + 区分防守/档内双摩擦）。"""
     n = len(dates)
     if n < 2:
         return None
@@ -881,7 +890,7 @@ def _compute_uncached():
             "ready": False,
             "ext_spot_ready": True,
             "end": lt["date"],
-            "reason": "股息率策略（/dividend）底层缓存尚未就绪，暂不生成股息增强净值（请先访问「股息率策略」页完成预热）。",
+            "reason": "红利（/dividend）底层缓存尚未就绪，暂不生成红利增强净值（请先访问「红利」页完成预热）。",
             "latest": {
                 "date": lt["date"],
                 "active_regime": lt["target_regime"],
@@ -972,7 +981,7 @@ def _compute_uncached():
 
 
 def compute(force=False):
-    """产出「股息增强」策略回测与当日信号（线程安全 TTL 缓存）。"""
+    """产出「红利增强」策略回测与当日信号（线程安全 TTL 缓存）。"""
     return _CACHE.get_or_compute(_compute_uncached, force=force)
 
 
@@ -1043,7 +1052,7 @@ RS_CHART_JS = r"""
       var hx = X(ai);
       C.drawCrosshair(ctx, host, hx, padT, ph, dates[ai], w, h, padB, padL, padR);
       vis.forEach(function (L) { C.drawFocusDot(ctx, host, hx, Y(L.v[ai]), C.cv(host, L.color), 3.3); });
-      var stLbl = reg[ai] === 1 ? '低谷进攻态 · 滚IC+3资产永久双池' : '常态防守态 · 股息率D8';
+      var stLbl = reg[ai] === 1 ? '低谷进攻态 · 滚IC+3资产永久双池' : '常态防守态 · ' + (D.def_lbl || '红利 2.0');
       var rows = ['<div class="pf-tip-d">' + dates[ai] + ' · ' + stLbl + '</div>'];
       vis.forEach(function (L) {
         rows.push('<div><i style="background:' + C.cv(host, L.color) + '"></i>' + L.label +
@@ -1097,7 +1106,7 @@ def _fmt_ratio(v):
 
 
 def render_block(series):
-    """渲染「股息增强」完整网页板块（温度计 + 1.0×/STAGE2_LEV 双现实放行门 + 交互曲线 + 指标卡 + 逐轮超额表 + 切换流水）。"""
+    """渲染「红利增强」完整网页板块（温度计 + 1.0×/STAGE2_LEV 双现实放行门 + 交互曲线 + 指标卡 + 逐轮超额表 + 切换流水）。"""
     if not series:
         return ""
     lt = series["latest"]
@@ -1108,7 +1117,7 @@ def render_block(series):
     elif is_off:
         state_txt = "A 股低谷进攻态 · 滚 IC + 3 资产永久双池"
     else:
-        state_txt = "常态防守态 · 股息率策略 D8"
+        state_txt = "常态防守态 · 红利 2.0（均衡基准）"
 
     disc_txt = "{:+.1f}%".format(lt["basis_med3"]) if lt.get("basis_med3") is not None else "—"
     ma_diff = ((lt["spot"] / lt["ma60"] - 1.0) * 100.0) if lt.get("ma60") else 0.0
@@ -1130,7 +1139,7 @@ def render_block(series):
     if not series.get("ready"):
         return (
             '<section class="rs-panel">'
-            '<div class="rs-head"><b>股息增强 · 股息率 D8 + IC 进攻策略</b><span>数据截至 {dt}</span></div>'
+            '<div class="rs-head"><b>红利增强 · 红利 2.0 + IC 进攻策略</b><span>数据截至 {dt}</span></div>'
             '{hero}'
             '<div class="rs-warn"><b>回测暂未就绪：</b>{msg}</div>'
             '</section>'
@@ -1146,17 +1155,18 @@ def render_block(series):
 
     rg = series["reality_gate"]
     gate_cls = "rs-gate pass" if rg["pass"] else "rs-gate fail"
-    gate_lbl = "✓ 1.0× 主线现实放行门通过" if rg["pass"] else "⚠ 1.0× 主线现实放行门未通过（建议死守纯股息率 D8）"
+    gate_lbl = "✓ 1.0× 主线现实放行门通过" if rg["pass"] else "⚠ 1.0× 主线现实放行门未通过（建议死守红利 2.0）"
     gate_bar = (
         '<div class="{cls}">'
-        '<span><b>{lbl}</b> · 相对纯股息率 D8 年化净超额 '
+        '<span><b>{lbl}</b> · 相对红利 2.0 年化净超额 '
         '<span class="{ac}">{aa:+.2f}%</span>（门槛 ≥ +1.50%）</span>'
-        '<span>夏普差值 <span class="{sc}">{sd:+.2f}</span> · 逐轮胜率 <b>{w}/{t}</b>（防守切换 0.50% 摩擦）</span>'
+        '<span>夏普差值 <span class="{sc}">{sd:+.2f}</span> · MDD <b>{mdd:.1f}%</b>（≥-35%）· 逐轮胜率 <b>{w}/{t}</b>（防守切换 0.50% 摩擦）</span>'
         '</div>'
     ).format(
         cls=gate_cls, lbl=gate_lbl,
         ac="up" if rg["ann_alpha"] >= 0 else "down", aa=rg["ann_alpha"],
         sc="up" if rg["sharpe_diff"] >= 0 else "down", sd=rg["sharpe_diff"],
+        mdd=rg.get("mdd") if rg.get("mdd") is not None else 0.0,
         w=rg["wins"], t=rg["total"],
     )
 
@@ -1166,26 +1176,27 @@ def render_block(series):
         g2_lbl = "✓ 1.7× 两档方案放行门通过" if rg2["pass"] else "⚠ 1.7× 两档方案未过放行门（建议锁定 1.0× 主线）"
         gate_bar += (
             '<div class="{cls}">'
-            '<span><b>{lbl}</b> · 对称 5 日 MA60 两档相对纯 D8 年化净超额 '
+            '<span><b>{lbl}</b> · 对称 5 日 MA60 两档相对红利 2.0 年化净超额 '
             '<span class="{ac}">{aa:+.2f}%</span></span>'
-            '<span>夏普差值 <span class="{sc}">{sd:+.2f}</span> · 逐轮胜率 <b>{w}/{t}</b>（18%提保+4.5σ+急跌阀 · 常规多手建议≥250万）</span>'
+            '<span>夏普差值 <span class="{sc}">{sd:+.2f}</span> · MDD <b>{mdd:.1f}%</b>（≥-35%）· 逐轮胜率 <b>{w}/{t}</b>（18%提保+4.5σ+急跌阀 · 常规多手建议≥250万）</span>'
             '</div>'
         ).format(
             cls=g2_cls, lbl=g2_lbl,
             ac="up" if rg2["ann_alpha"] >= 0 else "down", aa=rg2["ann_alpha"],
             sc="up" if rg2["sharpe_diff"] >= 0 else "down", sd=rg2["sharpe_diff"],
+            mdd=rg2.get("mdd") if rg2.get("mdd") is not None else 0.0,
             w=rg2["wins"], t=rg2["total"],
         )
 
     lines_cfg = [
-        ("rot", "股息增强 1.0×（主线）", "var(--rs-main)", 2.4, series["rot_nav"], series["rot_stats"]),
+        ("rot", "红利增强 1.0×（主线）", "var(--rs-main)", 2.4, series["rot_nav"], series["rot_stats"]),
     ]
     if series.get("ref2x_nav") and series.get("ref2x_stats"):
         lines_cfg.append(
-            ("ref2x", "股息增强 1.7×（两档方案）", "var(--rs-ref2)", 2.0, series["ref2x_nav"], series["ref2x_stats"])
+            ("ref2x", "红利增强 1.7×（两档方案）", "var(--rs-ref2)", 2.0, series["ref2x_nav"], series["ref2x_stats"])
         )
     lines_cfg.extend([
-        ("div", "纯股息率 D8", "var(--rs-div)", 1.7, series["div_nav"], series["div_stats"]),
+        ("div", "纯红利 2.0", "var(--rs-div)", 1.7, series["div_nav"], series["div_stats"]),
         ("dual", "纯 IC+3资产双池", "var(--rs-dual)", 1.6, series["dual_nav"], series["dual_stats"]),
     ])
     if len(lines_cfg) < 4 and series.get("perm_nav") and series.get("perm_stats"):
@@ -1196,6 +1207,7 @@ def render_block(series):
     payload = {
         "d": series["dates"],
         "reg": [1 if x == "IC_DUAL" else 0 for x in series["regime_path"]],
+        "def_lbl": "红利 2.0",
         "lines": [
             {"key": k, "label": lbl, "color": col, "width": w, "v": [round(x, 3) for x in v]}
             for k, lbl, col, w, v, _ in lines_cfg
@@ -1259,10 +1271,10 @@ def render_block(series):
             )
         )
     cyc_table = (
-        '<div class="rs-sec-title">逐轮进攻窗口净超额核验（1.0× 主线 / 1.7× 两档方案 vs 同期股息率 D8）</div>'
+        '<div class="rs-sec-title">逐轮进攻窗口净超额核验（1.0× 主线 / 1.7× 两档方案 vs 同期红利 2.0）</div>'
         '<div class="rs-tbl-wrap"><table class="rs-tbl">'
         '<thead><tr><th>轮次</th><th>T+1 执行区间</th><th>入场触发依据</th>'
-        '<th>1.0× 收益</th><th>1.7× 方案</th><th>同期股息率D8</th><th>1.0× 净超额</th>'
+        '<th>1.0× 收益</th><th>1.7× 方案</th><th>同期红利 2.0</th><th>1.0× 净超额</th>'
         '<th>1.0× 回撤</th><th>抽血次数</th><th>5Y实看样本</th></tr></thead>'
         '<tbody>{}</tbody></table></div>'
     ).format("".join(cyc_rows) if cyc_rows else '<tr><td colspan="10">共同窗口内尚未触发进攻轮次</td></tr>')
@@ -1272,7 +1284,7 @@ def render_block(series):
         to_off = (e["to"] == "IC_DUAL")
         tag = '<span class="rs-tag {}">{}</span>'.format(
             "to-offense" if to_off else "to-defense",
-            "切入 IC+3资产双池" if to_off else "切回 股息率 D8",
+            "切入 IC+3资产双池" if to_off else "切回 红利 2.0",
         )
         b_txt = "{:+.1f}%".format(e["basis_med3"]) if e.get("basis_med3") is not None else "—"
         ev_rows.append(
@@ -1300,12 +1312,12 @@ def render_block(series):
         "当前 5Y 分位处于扩展历史未就绪的短窗口回退状态"
     )
     note = (
-        "共同窗口 {start} → {end}（{pts} 个交易日）。常态持有<b>股息率策略 D8</b>（占比 {dp:.1f}%）；"
+        "共同窗口 {start} → {end}（{pts} 个交易日）。常态持有<b>红利 2.0</b>（占比 {dp:.1f}%）；"
         "满足冷却期（退出后 ≥60 交易日）且中证 500 触发<b>「真 5 年分位 ≤ 25% 且 近 3 日 IC 季月年化贴水中位数 ≥ +8.0%」</b>"
         "或极端深坑兜底<b>「真 5 年分位 ≤ 10%」</b>时，次一交易日（T+1）收盘切入"
         "<b>IC（term_slope + 提前 3 日换月）+ 去短债 3 资产永久底仓</b>（35% 期货户现金垫 + 65% 3 资产 ETF，511010=0%，"
         "18% 公司保证金 + 4.5σ 动态水线，全周期最大风险度 {mrd:.1f}%，零强平、换月断档 {st} 天）；"
-        "持有满 20 日后若真 5 年分位站上 <b>≥ 65%</b> 则开启右侧止盈开关，此后收盘跌破 <b>MA60</b> 切回股息率 D8。"
+        "持有满 20 日后若真 5 年分位站上 <b>≥ 65%</b> 则开启右侧止盈开关，此后收盘跌破 <b>MA60</b> 切回红利 2.0。"
         "防守⇄进攻扣 <b>0.50%</b> 双边摩擦，<b>1.7× 两档方案</b>在进攻态内按连续 5 日站上/跌破 MA60 对称升降档（档内摩擦 0.20%，并绑定偏离 MA200 ≥+30% 武装后破 MA20 急跌阀门）。"
         "资金分层与整数手铁律：按 <code>floor(实时总权益 × 目标杠杆 / 单手IC)</code> 定仓；<b>0→1 首手容差</b>：当 <code>floor=0</code> 但 <code>单手IC / 总权益 ≤ 1.5×</code>（多手带降档上限 1.7×，单手无降档留 0.2× 缓冲；如 70–100 万低谷遇 100–135 万/手 IC）允许开 <b>1 手</b>，≥1 手后严格 floor 绝不超配；"
         "常规多手 1.0× 建议 ≥150 万，1.7× 两档建议 ≥250 万且顶部放行门通过（含 MDD ≥ -35% 与零强平）后启用。注：网页曲线为连续杠杆与收盘盯市口径（盘中瞬时插针未建模），实盘由作战中心按 floor() 输出整数手指令。{wn}。"
@@ -1317,7 +1329,7 @@ def render_block(series):
 
     return (
         '<section class="rs-panel">'
-        '<div class="rs-head"><b>股息增强 · 股息率 D8 + IC 进攻策略（1.0× 主线 · 1.7× 两档方案）</b>'
+        '<div class="rs-head"><b>红利增强 · 红利 2.0 + IC 进攻策略（1.0× 主线 · 1.7× 两档方案）</b>'
         '<span>共同窗口 {start} → {end} · 浅红底色为低谷进攻区间</span></div>'
         '{hero}'
         '{ext_warn}'
@@ -1330,11 +1342,11 @@ def render_block(series):
         '<button type="button" data-span="all" class="on">全部</button></div>'
         '</div>'
         '<div class="rs-chart" id="rsChart">'
-        '<canvas id="rsCanvas" role="img" aria-label="股息增强策略与基准净值对比"></canvas>'
+        '<canvas id="rsCanvas" role="img" aria-label="红利增强策略与基准净值对比"></canvas>'
         '<div class="pf-tip" id="rsTip"></div></div>'
         '<div class="rs-hint">浅红底色区间 = 滚 IC+3资产永久双池进攻态（term_slope 提前3日换月）· 滚轮/双指缩放 · 点击曲线锁定当日读数 · 点击空白全屏</div>'
         '<div class="rs-fs" id="rsFs" hidden>'
-        '<div class="rs-fs-bar"><span>股息增强策略走势 · 全屏</span>'
+        '<div class="rs-fs-bar"><span>红利增强策略走势 · 全屏</span>'
         '<button type="button" id="rsFsReset">复位</button>'
         '<button type="button" id="rsFsClose">关闭 ✕</button></div>'
         '<div class="rs-fs-body"><canvas id="rsFsCanvas"></canvas><div class="pf-tip" id="rsFsTip"></div></div>'
@@ -1344,6 +1356,7 @@ def render_block(series):
         '<div class="rs-metrics">{cards}</div>'
         '{cyc_table}'
         '{ev_table}'
+        '<div class="rs-spec"><div class="rs-spec-h">第一性原理策略框架 · 红利增强（红利 2.0 + IC 进攻双池）<span>常态用高股息复利防守，仅在中证 500 估值低谷切入贴水期指 + 3 资产永久双池获取赔率</span></div><div class="rs-spec-grid"><div class="rs-spec-item"><b>01 常态防守底仓</b><small>满仓执行「红利 2.0（均衡基准）」，用高股息现金流与低波分散打底，不预测短期涨跌。</small></div><div class="rs-spec-item"><b>02 低谷切入进攻</b><small>中证 500 真 5 年分位 ≤ 25% 且 3 日中位贴水 ≥ +8%（或 ≤ 10% 深坑兜底）且无冷却期时，T+1 切入「滚 IC + 去短债 3 资产永久」双池。</small></div><div class="rs-spec-item"><b>03 右侧止盈退防</b><small>持仓满 20 日且真 5 年分位 ≥ 65% 开启止盈开关，此后任意 1 日收盘跌破 MA60 即 T+1 全退回红利 2.0（冷却 60 日）。</small></div><div class="rs-spec-item"><b>04 放行门与整数手</b><small>1.0× 为主线，1.7× 两档需过现实放行门（超额、夏普、MDD ≥ -35% 与零强平）；实盘按 floor() 输出整数手。</small></div></div></div>'
         '<div class="rs-note"><b>策略口径、风控纪律与资金分层：</b>{note}</div>'
         '</section>'
     ).format(
