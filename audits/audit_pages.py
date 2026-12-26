@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""五页拆分、HTTP 语义与按需隔离闸门：python3 audits/audit_pages.py
+"""八页拆分、HTTP 语义与按需隔离闸门：python3 audits/audit_pages.py
 
 检查项：
 - 五个现网页面（/、/permanent、/newgen、/basis、/dual）板块隔离、导航高亮、统一外壳、PMChart 共用内核；
@@ -45,6 +45,8 @@ EXPECTED_NAV = [
     ("/basis", "IC 价差"),
     ("/dual", "滚期指"),
     ("/dividend", "红利"),
+    ("/regime", "红利增强"),
+    ("/perm-regime", "永久增强"),
 ]
 
 
