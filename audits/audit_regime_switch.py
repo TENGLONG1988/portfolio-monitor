@@ -317,6 +317,81 @@ def test_17x_panic_guard_and_first_lot_tolerance():
     print("  [PASS] UNIT-REGIME-17X-PANIC-GUARD-AND-FIRST-LOT")
 
 
+def test_reality_gate_mdd_and_liq_falsification():
+    """验证 1.0× 主线与 1.7× 两档现实放行门均强制校验 MDD >= -35% 与零强平。"""
+    dates = _make_dates(90)
+    sp = [100.0] * 25 + [70.0] * 15 + [110.0] * 50
+    spot_map = dict(zip(dates, sp))
+    div_map = {d: 100.0 for d in dates}
+    kw1 = dict(
+        ic_ann_disc_map={d: 10.0 for d in dates},
+        pct_win=40, ma_win=5, basis_med_win=3, min_warmup=15,
+        enter_pct=0.25, enter_basis_ann=8.0, extreme_pct=0.10,
+        exit_arm_pct=0.95, min_hold_days=5, cooldown_days=5,
+    )
+    # 1) 1.0× 主线：构造腿内 -42% 回撤 -> 必须触发 mdd_ok=False 且 reality_gate.pass=False
+    def _deep_dd_leg_1x(d0, d1):
+        sub = [d for d in dates if d0 <= d <= d1]
+        nav = [100.0]
+        for k in range(1, len(sub)):
+            nav.append(58.0 if k == 2 else (130.0 if k >= 5 else 100.0))
+        return {"nav": nav, "stats": {"mdd": -42.0}, "l1_draws": 0, "max_risk_deg": 40.0, "liquidated": False}
+
+    r1_mdd = rs.simulate_regime_switch(dates, spot_map, div_map, {d: 100.0 for d in dates},
+                                       dual_leg_runner=_deep_dd_leg_1x, **kw1)
+    assert r1_mdd["reality_gate"]["mdd"] < -35.0
+    assert r1_mdd["reality_gate"]["mdd_ok"] is False
+    assert r1_mdd["reality_gate"]["pass"] is False, f"1.0x MDD<-35% must fail gate: {r1_mdd['reality_gate']}"
+
+    # 2) 1.0× 主线：腿内强平 liquidated=True -> 必须触发 any_liq=True 且 pass=False
+    def _liq_leg_1x(d0, d1):
+        sub = [d for d in dates if d0 <= d <= d1]
+        nav = [100.0 + k * 0.5 for k in range(len(sub))]
+        return {"nav": nav, "stats": {"mdd": -5.0}, "l1_draws": 0, "max_risk_deg": 99.0, "liquidated": True}
+
+    r1_liq = rs.simulate_regime_switch(dates, spot_map, div_map, {d: 100.0 for d in dates},
+                                       dual_leg_runner=_liq_leg_1x, **kw1)
+    assert r1_liq["reality_gate"]["any_liq"] is True
+    assert r1_liq["reality_gate"]["pass"] is False, f"1.0x liquidated must fail gate: {r1_liq['reality_gate']}"
+
+    # 3) 1.7× 两档：构造腿内 -42% 回撤 -> 必须触发 mdd_ok=False 且 pass=False
+    def _deep_dd_leg_2x(d0, d1, lev, open_fee_scale=1.0):
+        sub = [d for d in dates if d0 <= d <= d1]
+        nav = [100.0]
+        for k in range(1, len(sub)):
+            nav.append(58.0 if k == 2 else (140.0 if k >= 5 else 100.0))
+        return {"nav": nav, "max_risk_deg": 45.0, "l1_draws": 0, "min_perm_ratio": 50.0, "liquidated": False}
+
+    r2_mdd = rs.simulate_dividend_enhance_2x(
+        dates, spot_map, div_map, leg_runner=_deep_dd_leg_2x, ma_confirm_days=5, **kw1
+    )
+    assert r2_mdd["reality_gate"]["mdd"] < -35.0
+    assert r2_mdd["reality_gate"]["mdd_ok"] is False
+    assert r2_mdd["reality_gate"]["pass"] is False, f"1.7x MDD<-35% must fail gate: {r2_mdd['reality_gate']}"
+    print("  [PASS] UNIT-REGIME-REALITY-GATE-MDD-AND-LIQ")
+
+
+def run_real_cache_e2e_audit():
+    """本地存在真实缓存时执行端到端 real leg_runner 与截断因果复算；离线 CI 无缓存时跳过。"""
+    import os
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rf_cache = os.path.join(root_dir, ".roll_futures_cache.json")
+    div_cache = os.path.join(root_dir, ".dividend_cache.json")
+    if not (os.path.exists(rf_cache) and os.path.exists(div_cache)):
+        print("  [SKIP] REAL-CACHE-E2E-REGIME (本地缺少 .roll_futures_cache.json 或 .dividend_cache.json)")
+        return
+    res = rs.compute(allow_network=False)
+    assert res and res.get("dates") and res.get("rot_nav") and res.get("ref2x_nav"), "真实缓存计算失败"
+    rg1 = res["reality_gate"]
+    rg2 = res["ref2x_reality_gate"]
+    assert "mdd_ok" in rg1 and "any_liq" in rg1, f"1.0x gate 缺字段: {rg1}"
+    assert "mdd_ok" in rg2 and "any_liq" in rg2, f"1.7x gate 缺字段: {rg2}"
+    assert rg1["mdd_ok"] == (res["rot_stats"]["mdd"] >= rs.GATE_MAX_MDD)
+    assert rg2["mdd_ok"] == (res["ref2x_stats"]["mdd"] >= rs.GATE_MAX_MDD)
+    print("  [PASS] REAL-CACHE-E2E-REGIME (n={}, 1.0x={}%, 1.7x={}%)".format(
+        len(res["dates"]), res["rot_stats"]["ann"], res["ref2x_stats"]["ann"]))
+
+
 if __name__ == "__main__":
     print("=== 股息增强策略（v2：1.0× 主线 / 1.7× 两档对照）第一性原理单元测试 ===")
     test_entry_basis_median_and_extreme()
@@ -328,4 +403,6 @@ if __name__ == "__main__":
     test_dual_pool_term_slope_roll()
     test_render_and_server_registration()
     test_17x_panic_guard_and_first_lot_tolerance()
+    test_reality_gate_mdd_and_liq_falsification()
+    run_real_cache_e2e_audit()
     print("=== 闸门结论 === PASS")

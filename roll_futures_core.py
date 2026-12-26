@@ -691,7 +691,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
             "liquidated": liq_min, "liquidated_date": liq_date_min, "ever_negative": st_min["ever_negative"],
             "sub": "物理 1 手 · 50% 总本金 ¥{:,.0f} · 均占 {:.1f}%".format(tot0, avg_occ),
             "badge_cls": "is-blow" if liq_min else "is-safe",
-            "badge_txt": "已强平" if liq_min else "20年零强平 · 50%本金",
+            "badge_txt": "已强平" if liq_min else "{:.1f}年零强平(收盘口径) · 50%本金".format(len(ic_dates) / 243.0),
             "extra_label": "对比指数超额", "extra_val": "{:+.1f}pp".format(excess_min),
             "extra2_label": "展期/启停/费", "extra2_val": "{}/{}次 / ¥{:,.0f}".format(n_rolls_min, n_switches, fee_min),
         },
@@ -1123,13 +1123,13 @@ def _render_top_section(ic_top):
     val_b3 = "{:+.1f}%".format(lv["basis_med3"]) if lv.get("basis_med3") is not None else "—"
     arm_txt = "已武装（偏离曾≥30%，破MA20次日撤离）" if live["bubble_armed"] else "待命（正常MA200 5日防线）"
     risk = (
-        '<b>最小保证金策略实时状态与 20 年零强平验证（截至 {d}）</b>'
+        '<b>最小保证金策略实时状态与收盘口径零强平验证（截至 {d}）</b>'
         '<div>当前信号：<b>{pos}</b> · 急跌防线：<b>{arm}</b> · '
         '中证500 {sp:,.1f}（MA20 {ma20:,.1f} / MA200 {ma200:,.1f} / 偏离 {bias:+.1f}%）· '
         '动态期货水位线：<b>{wl:.1f}%</b>（20日年化波动 {vol:.1f}%）</div>'
         '<div>对照「估值共振版」：<b>{vpos}</b> · 真5Y分位 <b>{vpct:.1f}%</b> · ' 
         '季月3日中位贴水 <b>{vb3}</b> · MA60 {vma:,.1f}（进 ≤25%+贴水≥8% 或 ≤10% / 满20日≥65%破MA60退，冷却60日）</div>'
-        '<div class="warn">2007–2026 中证 500 全历史 329 个滚动入场日（18% 提保 + 盘中最低价）实测：'
+        '<div class="warn">离线 2007–2026 中证 500 指数 329 个滚动入场日压测底线 42% 本金；本页 2019 起 IC 合约曲线按收盘盯市口径（18% 提保，不含盘中瞬时插针）验证：'
         '绝对零强平底线 42% 本金，本页采用 50% 稳健上限（留 8pp 缓冲）、全周期期货平均占用仅 {occ:.1f}%、不含闲置现金利息。'
         '注：2015 年千股跌停流动性冻结等极端情形仍存在次日成交滑点扩大的残余风险。</div>'
     ).format(

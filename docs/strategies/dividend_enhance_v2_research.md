@@ -1,6 +1,8 @@
 # 股息增强策略（v2）研发决策档案与红蓝对抗审计报告
 
 > **留存形态说明**：本档案与 `docs/strategies/perm_regime_v2_research.md` 保持同构，以版本化 Markdown 研究决策记录（Strategy ADR + Red-Blue Audit Log）随代码沉淀于仓库 `docs/strategies/` 目录，与 `regime_switch_core.py`、`dual_pool_core.py`、`ops_center.py` 共享同一 Git 提交历史，便于后续迭代复盘与实盘证伪。
+>
+> **现行生产口径与独立审计校准（2026-12-25）**：下文保留原始 `2.0×` 与 512890 代理研发记录供溯源；现行生产代码（`regime_switch_core.py`）已升级为 **真实红利 2.0（原 D8）底仓 + `1.0×` 主线 / `STAGE2_LEV = 1.7×` 两档对照**，且已在代码层强制落地 `MDD >= -35%` 与零强平现实放行门（主线与两档对照口径完全对称）。同时明确：① 线上强平校验为 **收盘盯市口径**（不含盘中最低价）；② 网页曲线为连续杠杆（`integer_lots=False`），实盘由 `ops_center.py` 按 `floor()` 输出整数手指令；③ 急跌阀真实历史上 `panic_triggers=0`。
 
 ## 1. 策略章程与核心定位
 

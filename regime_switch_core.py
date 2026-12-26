@@ -52,6 +52,7 @@ SWITCH_FRICTION = 0.0050       # 防守⇄进攻完整切换保守双边摩擦�
 STAGE_SWITCH_FRICTION = 0.0020 # 进攻态内 1.0×⇄1.7× 升降档双边摩擦（0.20%，仅 ETF+IC）
 STAGE1_LEV = 1.0
 STAGE2_LEV = 1.7               # 18% 提保 + 4.5σ 动态水线 + 急跌阀压测下守住 >=10% ETF 余粮的实盘两档上限
+GATE_MAX_MDD = -35.0           # 现实放行门最大回撤底线（跌破 -35% 即一票否决）
 FIRST_LOT_MAX_LEV = 1.5        # 0→1 首手容差：多手带降档上限 1.7×，单手无降档上限 1.5×（>=1手仍严格 floor）
 PANIC_MA_WIN = 20              # 急跌阀门短均线窗口
 PANIC_MA200_WIN = 200          # 偏离度锚定均线窗口
@@ -343,6 +344,7 @@ def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
 
     span_leg_navs = {}
     cycle_reports = []
+    any_liq = False
     for sp_idx, (i_ent, i_ext, closed, ent_ev, ext_ev) in enumerate(offense_spans):
         d_ent, d_ext = dates[i_ent], dates[i_ext]
         leg_mdd = None
@@ -357,6 +359,8 @@ def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
                 leg_mdd = round(leg_res["stats"]["mdd"], 1)
                 leg_draws = leg_res["l1_draws"]
                 leg_max_risk = round(leg_res["max_risk_deg"], 1)
+                if leg_res.get("liquidated"):
+                    any_liq = True
         if sp_idx not in span_leg_navs:
             leg_dates = dates[i_ent: i_ext + 1]
             span_leg_navs[sp_idx] = {d: dual_nav_map[d] for d in leg_dates}
@@ -409,9 +413,13 @@ def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
     wins = sum(1 for c in cycle_reports if c["net_excess"] > 0)
     ann_alpha = round((rot_st["ann"] or 0.0) - (div_st["ann"] or 0.0), 2)
     sharpe_diff = round((rot_st["sharpe"] or 0.0) - (div_st["sharpe"] or 0.0), 2)
+    mdd_val = rot_st["mdd"]
+    mdd_ok = (mdd_val is not None) and (mdd_val >= GATE_MAX_MDD)
     gate_pass = (
         ann_alpha >= 1.5
         and sharpe_diff >= 0.0
+        and mdd_ok
+        and (not any_liq)
         and (len(cycle_reports) == 0 or wins * 2 > len(cycle_reports))
     )
 
@@ -434,6 +442,9 @@ def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
             "pass": gate_pass,
             "ann_alpha": ann_alpha,
             "sharpe_diff": sharpe_diff,
+            "mdd": mdd_val,
+            "mdd_ok": mdd_ok,
+            "any_liq": any_liq,
             "wins": wins,
             "total": len(cycle_reports),
         },
@@ -764,9 +775,12 @@ def simulate_dividend_enhance_2x(
     wins = sum(1 for c in cycles if c["net_excess"] > 0)
     ann_alpha = round((rot_st["ann"] or 0.0) - (div_st["ann"] or 0.0), 2)
     sharpe_diff = round((rot_st["sharpe"] or 0.0) - (div_st["sharpe"] or 0.0), 2)
+    mdd_val = rot_st["mdd"]
+    mdd_ok = (mdd_val is not None) and (mdd_val >= GATE_MAX_MDD)
     gate_pass = (
         ann_alpha >= 1.5
         and sharpe_diff >= 0.0
+        and mdd_ok
         and (not any_liq)
         and (len(cycles) == 0 or wins * 2 > len(cycles))
     )
@@ -781,6 +795,9 @@ def simulate_dividend_enhance_2x(
             "pass": gate_pass,
             "ann_alpha": ann_alpha,
             "sharpe_diff": sharpe_diff,
+            "mdd": mdd_val,
+            "mdd_ok": mdd_ok,
+            "any_liq": any_liq,
             "wins": wins,
             "total": len(cycles),
         },
@@ -1291,7 +1308,7 @@ def render_block(series):
         "持有满 20 日后若真 5 年分位站上 <b>≥ 65%</b> 则开启右侧止盈开关，此后收盘跌破 <b>MA60</b> 切回股息率 D8。"
         "防守⇄进攻扣 <b>0.50%</b> 双边摩擦，<b>1.7× 两档方案</b>在进攻态内按连续 5 日站上/跌破 MA60 对称升降档（档内摩擦 0.20%，并绑定偏离 MA200 ≥+30% 武装后破 MA20 急跌阀门）。"
         "资金分层与整数手铁律：按 <code>floor(实时总权益 × 目标杠杆 / 单手IC)</code> 定仓；<b>0→1 首手容差</b>：当 <code>floor=0</code> 但 <code>单手IC / 总权益 ≤ 1.5×</code>（多手带降档上限 1.7×，单手无降档留 0.2× 缓冲；如 70–100 万低谷遇 100–135 万/手 IC）允许开 <b>1 手</b>，≥1 手后严格 floor 绝不超配；"
-        "常规多手 1.0× 建议 ≥150 万，1.7× 两档建议 ≥250 万且顶部放行门通过后启用。{wn}。"
+        "常规多手 1.0× 建议 ≥150 万，1.7× 两档建议 ≥250 万且顶部放行门通过（含 MDD ≥ -35% 与零强平）后启用。注：网页曲线为连续杠杆与收盘盯市口径（盘中瞬时插针未建模），实盘由作战中心按 floor() 输出整数手指令。{wn}。"
     ).format(
         start=series["start"], end=series["end"], pts=series["points"],
         dp=series["defense_pct"], mrd=dm["max_risk_deg"], st=dm.get("stale_pos_days", 0),

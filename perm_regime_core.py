@@ -48,6 +48,7 @@ SWITCH_FRICTION = 0.0020
 # 两档杠杆与对称趋势确认参数（经 15 年全网格与样本外实证锁定）
 STAGE1_LEV = 1.0
 STAGE2_LIVE_LEV = 1.7        # 18% 提保 + 4.5σ 压测下守住 >=10% ETF 余粮的实盘主线
+GATE_MAX_MDD = -35.0         # 现实放行门最大回撤底线（跌破 -35% 即一票否决）
 FIRST_LOT_MAX_LEV = 1.5      # 0→1 首手容差：多手带降档上限 1.7×，单手无降档上限 1.5×（≥1手仍严格 floor）
 PANIC_MA_WIN = 20            # 急跌阀门短均线窗口
 PANIC_MA200_WIN = 200        # 偏离度锚定均线窗口
@@ -530,7 +531,9 @@ def simulate_perm_regime_v2(
     if sharpe_diff == 0.0:
         sharpe_diff = 0.0
     wins = sum(1 for c in cycles if c["net_excess"] > 0)
-    gate_pass = (ann_alpha >= 1.5) and (not any_liq) and (len(cycles) == 0 or wins * 2 >= len(cycles))
+    mdd_val = rot_stats["mdd"]
+    mdd_ok = (mdd_val is not None) and (mdd_val >= GATE_MAX_MDD)
+    gate_pass = (ann_alpha >= 1.5) and mdd_ok and (not any_liq) and (len(cycles) == 0 or wins * 2 >= len(cycles))
 
     def_days = sum(1 for x in regime_path if x == "PERMANENT")
     s1_days = sum(1 for x in regime_path if x == "IC_1X")
@@ -570,6 +573,9 @@ def simulate_perm_regime_v2(
             "pass": gate_pass,
             "ann_alpha": ann_alpha,
             "sharpe_diff": sharpe_diff,
+            "mdd": mdd_val,
+            "mdd_ok": mdd_ok,
+            "any_liq": any_liq,
             "wins": wins,
             "total": len(cycles),
         },
@@ -886,7 +892,7 @@ def render_block(series):
         "<b>红蓝审计实测风控底线</b>：① 18% 公司保证金 + 4.5σ 动态水线压测下，1.7× 主线全周期最低 ETF 余粮 {mp:.1f}%（严守 ≥10% 底线），2.0× 会跌穿至 ~3.8%；"
         "② 整数手定仓铁律：<code>手数 = floor(实时总权益 × 目标杠杆 / 单手IC名义)</code>；<b>0→1 首手容差</b>：当 <code>floor=0</code> 但 <code>单手名义 / 总权益 ≤ 1.5×</code>（多手带降档上限 1.7×，单手无降档留 0.2× 缓冲；如 70–100 万低谷遇 100–135 万/手 IC）允许开 <b>1 手</b>，≥1 手后严格 floor 绝不超配；建议常规多手资金 ≥ {mc:.0f} 万；"
         "③ 样本局限：2019–2026 真 5 年分位仅触发 N = {cyc_n} 轮，长期收益预期按 13%–19% 中性看待。"
-        "（1.7× 主线全周期峰值风险度 {mrd:.1f}%，抽血 {dr} 次，最低 ETF 余粮 {mp:.1f}%，急跌阀触发 {pt} 次）。"
+        "（1.7× 主线全周期峰值风险度 {mrd:.1f}%，抽血 {dr} 次，最低 ETF 余粮 {mp:.1f}%，急跌阀历史触发 {pt} 次；网页曲线为连续杠杆与收盘盯市口径，实盘由作战中心按 floor() 输出整数手指令）。"
     ).format(
         start=series["start"], end=series["end"], pts=series["points"], win_desc=win_desc,
         mc=MIN_CAPITAL_WAN, cyc_n=len(series["cycles"]),
