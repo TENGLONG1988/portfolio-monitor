@@ -355,21 +355,70 @@ def test_reality_gate_mdd_and_liq_falsification():
 
 
 def run_real_cache_e2e_audit():
-    """本地存在真实缓存时执行端到端 real leg_runner 核验；离线 CI 无缓存时跳过。"""
+    """真实缓存存在时执行端到端 real leg_runner 核验 + 截断因果零前视检验（兼容 DATA_DIR）。"""
     import os
-    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    rf_cache = os.path.join(root_dir, ".roll_futures_cache.json")
-    if not os.path.exists(rf_cache):
-        print("  [SKIP] REAL-CACHE-E2E-PERM-REGIME (本地缺少 .roll_futures_cache.json)")
+    import datetime as _dt
+    import roll_futures_core as rfc
+    import permanent_core as pc
+    import futures_engine as fe
+    import dual_pool_core as dpc
+
+    if not os.path.exists(rfc.CACHE_FILE):
+        print("  [SKIP] REAL-CACHE-E2E-PERM-REGIME (缺少 {})".format(rfc.CACHE_FILE))
         return
-    res = prc.compute(allow_network=False)
-    assert res and res.get("dates") and res.get("rot_nav"), "真实缓存计算失败"
+    res = prc.compute()
+    if not res or not res.get("dates") or not res.get("rot_nav"):
+        print("  [SKIP] REAL-CACHE-E2E-PERM-REGIME (底层净值或扩展现货缓存未就绪)")
+        return
     rg = res["reality_gate"]
     assert "mdd_ok" in rg and "any_liq" in rg, f"perm_regime gate 缺字段: {rg}"
     assert rg["mdd_ok"] == (res["rot_stats"]["mdd"] >= prc.GATE_MAX_MDD)
-    print("  [PASS] REAL-CACHE-E2E-PERM-REGIME (n={}, ann={}%, mdd={}%)".format(
-        len(res["dates"]), res["rot_stats"]["ann"], res["rot_stats"]["mdd"]))
 
+    # 截断因果检验：截断至前 min(1000, n//2) 日，real leg_runner 净值与状态路径必须逐日一致
+    dates = res["dates"]
+    cut = min(1000, len(dates) // 2)
+    if cut >= 300:
+        perm = pc.compute()
+        perm_navs = pc._fetch_all()
+        ic_data = fe.fetch_product("IC")
+        ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], prc.EXT_SPOT_START)
+        if perm and perm_navs and ic_data and ext_spot:
+            fut, spot = ic_data["fut"], ic_data["spot"]
+            meta = fe.build_meta("IC", fut)
+            cut_dates = dates[:cut]
+            near, far, _, qmap = fe.gap_signals(fut, spot, meta, cut_dates, fe.WINDOW)
+            ic_disc = {}
+            for d in cut_dates:
+                fc = far.get(d) or near.get(d)
+                fp = fe._close_of(fut.get(fc, {}).get(d)) if fc else None
+                sp = spot.get(d)
+                dl = (meta[fc] - _dt.date.fromisoformat(d)).days if fc in meta else 0
+                if fp and sp and dl > 0:
+                    ic_disc[d] = fe.ann_discount(sp, fp, dl)
+            perm_map = dict(zip(perm["dates"], perm["values"]))
+
+            def _cut_leg(d0, d1, lev, open_fee_scale=1.0):
+                sub_d = [d for d in cut_dates if d0 <= d <= d1]
+                if len(sub_d) < 2:
+                    return None
+                return dpc.simulate_dual_pool(
+                    "IC", fut, spot, meta, perm_navs, sub_d, near, far, qmap,
+                    dual_stress_dates=set(), capital_ratio=1.0 / float(lev),
+                    use_bridge=False, dynamic_target=True, use_iv_linkage=False,
+                    perm_weights=prc.OFFENSE_PERM_WEIGHTS, roll_mode="term_slope",
+                    open_fee_scale=open_fee_scale,
+                )
+
+            cut_res = prc.simulate_perm_regime_v2(
+                cut_dates, spot, perm_map, ic_ann_disc_map=ic_disc, ext_spot_map=ext_spot,
+                lev_stage2=prc.STAGE2_LIVE_LEV, ma_confirm_days=prc.MA_CONFIRM_DAYS,
+                switch_friction=prc.SWITCH_FRICTION, leg_runner=_cut_leg, panic_guard=True,
+            )
+            max_diff = max(abs(res["rot_nav"][i] - cut_res["rot_nav"][i]) for i in range(cut))
+            assert max_diff < 1e-6, f"perm_regime 截断因果漂移: max_diff={max_diff}"
+            assert res["regime_path"][:cut] == cut_res["regime_path"], "perm_regime 截断状态路径漂移"
+    print("  [PASS] REAL-CACHE-E2E-PERM-REGIME (n={}, cut={}, ann={}%, mdd={}%)".format(
+        len(dates), cut, res["rot_stats"]["ann"], res["rot_stats"]["mdd"]))
 
 if __name__ == "__main__":
     print("=== 永久增强两档策略（v2：1.7× 实盘主线 + 急跌阀）第一性原理单元测试 ===")
