@@ -510,6 +510,19 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
     }
 
 
+def _d9v_ind_exp(holdings):
+    """统计红利 3.0 持仓一级行业权重分布。"""
+    acc = {}
+    for h in holdings or []:
+        ind = h.get("industry") or "其他"
+        w, cnt = acc.get(ind, (0.0, 0))
+        acc[ind] = (w + float(h.get("weight") or 0.0), cnt + 1)
+    return [
+        {"industry": k, "weight": round(v[0], 1), "count": v[1]}
+        for k, v in sorted(acc.items(), key=lambda x: -x[1][0])
+    ]
+
+
 def attach_d9v(out, data, uni, st_events):
     """将 D9-V（剔北交所）对比曲线与实盘 12 只持仓挂载到 dividend_core.compute() 结果上。"""
     if not out or not out.get("dates"):
@@ -529,6 +542,7 @@ def attach_d9v(out, data, uni, st_events):
             "stats": dc.nav_stats(aligned_vals, out["dates"]),
             "raw_stats": d9v["stats"],
             "holdings": d9v["holdings"],
+            "industry_exposure": _d9v_ind_exp(d9v["holdings"]),
             "summary": d9v["summary"],
             "trades": d9v.get("trades", []),
             "trade_count": d9v["trade_count"],
@@ -541,7 +555,7 @@ def render_d9v_overlay(r, html):
     """在 dividend_core.render_block() 输出上无侵入叠加 D9-V 对比曲线、图例、指标条与 12 股持仓表。"""
     d9v = (r or {}).get("d9v") or {}
     d9v_vals = d9v.get("values") or []
-    if not html or not d9v_vals or len(d9v_vals) != len(r.get("dates") or []):
+    if not html or 'data-dv-native-v3="1"' in html or not d9v_vals or len(d9v_vals) != len(r.get("dates") or []):
         return html
     st = r.get("stats") or {}
     dst = d9v.get("stats") or {}

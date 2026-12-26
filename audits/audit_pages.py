@@ -44,7 +44,7 @@ EXPECTED_NAV = [
     ("/usd-bond", "美元债久期"),
     ("/basis", "IC 价差"),
     ("/dual", "滚期指"),
-    ("/dividend", "股息率策略"),
+    ("/dividend", "红利"),
 ]
 
 
