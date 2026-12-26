@@ -1137,53 +1137,57 @@ def compute(force=False, params=None, allow_network=False):
 
 DV_CSS = """
 .dv-panel{font-variant-numeric:tabular-nums}
-.dv-spec{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--futu);
-border-radius:10px;padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}
-.dv-spec-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
-.dv-mantra{font-size:16px;font-weight:720;color:var(--ink);letter-spacing:-.01em;margin:0}
-.dv-mantra span{display:block;font-size:var(--text-sm);font-weight:500;color:var(--muted);margin-top:4px}
-.dv-links{display:flex;gap:8px;flex-wrap:wrap}
-.dv-links a{font-size:var(--text-sm);color:var(--futu);text-decoration:none;font-weight:600;
-padding:4px 10px;border-radius:6px;background:var(--surface);border:1px solid var(--line)}
-.dv-links a:hover{border-color:var(--futu)}
-.dv-pills{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
-.dv-pills span{font-size:11.5px;padding:4px 10px;border-radius:20px;background:var(--surface);
-border:1px solid var(--line);color:var(--strong);font-weight:550}
-.dv-pills span b{color:var(--futu);font-weight:700}
-.dv-prins{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.dv-prin{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
-.dv-prin b{display:block;font-size:12px;color:var(--ink);margin-bottom:2px}
-.dv-prin em{display:block;font-style:normal;font-size:11px;color:var(--futu);font-weight:600;margin-bottom:3px}
-.dv-prin small{display:block;font-size:11px;color:var(--muted);line-height:1.45}
-.dv-ver{margin-top:10px;padding-top:9px;border-top:1px solid var(--line);font-size:11.5px;color:var(--muted);line-height:1.6}
-.dv-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:0;margin-bottom:16px;
-background:var(--card);border:1px solid var(--line);border-top:2.5px solid var(--futu);border-radius:8px;overflow:hidden;box-shadow:var(--shadow)}
-.dv-kpi{background:transparent;border:0;border-right:1px solid var(--line);padding:14px 16px;display:flex;flex-direction:column;gap:4px}
-.dv-kpi:last-child{border-right:0}
-.dv-kpi span{display:block;color:var(--muted);font-size:var(--text-sm);font-weight:500}
-.dv-kpi b{font:700 22px/1.18 var(--num);color:var(--ink);letter-spacing:-.02em}
-.dv-kpi small{font-size:11px;color:var(--faint2);font-weight:500}
-.dv-card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:18px 20px;margin-top:16px;box-shadow:var(--shadow)}
+.dv-tracks{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:16px}
+.dv-track{background:var(--card);border:1px solid var(--line);border-top:3px solid var(--futu);
+border-radius:10px;padding:16px 18px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:12px}
+.dv-track.v3{border-top-color:#d97706}
+.dv-track-hd{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.dv-track-title{font-size:15px;font-weight:720;color:var(--ink);letter-spacing:-.01em;margin:0}
+.dv-track-title small{display:block;font-size:11.5px;font-weight:500;color:var(--muted);margin-top:3px}
+.dv-badge{font-size:11px;font-weight:650;padding:3px 9px;border-radius:999px;white-space:nowrap;
+background:rgba(0,47,167,.08);color:var(--futu);border:1px solid rgba(0,47,167,.22)}
+.dv-track.v3 .dv-badge{background:rgba(217,119,6,.10);color:#b45309;border-color:rgba(217,119,6,.28)}
+.dv-grid6{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.dv-m{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:3px}
+.dv-m span{font-size:11.5px;color:var(--muted);font-weight:500}
+.dv-m b{font:700 19px/1.2 var(--num);color:var(--ink);letter-spacing:-.02em}
+.dv-m small{font-size:10.5px;color:var(--faint2);line-height:1.35}
+.dv-track-ft{font-size:11px;color:var(--muted);padding-top:8px;border-top:1px solid var(--line);line-height:1.55}
+.dv-card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin-top:16px;box-shadow:var(--shadow)}
 .dv-card h3{margin:0 0 12px;padding-bottom:10px;border-bottom:1px solid var(--line);font-size:var(--text-heading);font-weight:680;letter-spacing:-.015em;color:var(--ink);display:flex;align-items:center;justify-content:space-between;gap:9px;flex-wrap:wrap}
 .dv-card h3 span.sub{font-size:11.5px;font-weight:500;color:var(--muted)}
 .dv-ctrl{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
 .dv-legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:var(--text-sm)}
 .dv-legend i{display:inline-block;width:14px;height:2.5px;vertical-align:middle;margin-right:6px;background:var(--futu)}
+.dv-legend i.v3{background:#d97706}
 .dv-legend i.px{background:none;border-top:2px dashed var(--over)}
 .dv-legend i.dash{background:none;border-top:1.5px dotted var(--faint2)}
-.dv-chart{position:relative;height:340px;background:var(--surface);border:1px solid var(--line);border-radius:7px;overflow:hidden}
+.dv-chart{position:relative;height:350px;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .dv-chart canvas{width:100%;height:100%;display:block;touch-action:none}
 .dv-tip{display:none;position:absolute;z-index:5;pointer-events:none;background:var(--glass);border:1px solid var(--line-strong);
 border-top:2px solid var(--futu);border-radius:8px;padding:9px 12px;font-size:var(--text-sm);color:var(--strong);line-height:1.65;box-shadow:var(--shadow-lg)}
 .dv-hint{color:var(--faint2);font-size:var(--text-sm);margin:8px 2px 0}
+.dv-tabs{display:inline-flex;gap:4px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:3px}
+.dv-tab{border:0;background:transparent;color:var(--muted);font-size:12px;font-weight:600;padding:5px 12px;border-radius:6px;cursor:pointer;transition:all .15s}
+.dv-tab:hover{color:var(--ink)}
+.dv-tab.on{background:var(--card);color:var(--futu);box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.dv-tab.v3.on{color:#b45309}
+.dv-pane{display:none}
+.dv-pane.on{display:block}
 .dv-inds{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 .dv-ind{font-size:11px;padding:3px 9px;border-radius:6px;background:var(--surface);border:1px solid var(--line);color:var(--strong)}
 .dv-ind b{color:var(--futu)}
+.dv-ind.v3 b{color:#b45309}
+.dv-callout{margin:10px 0 0;padding:9px 12px;border-radius:7px;background:var(--surface);border:1px solid var(--line);
+border-left:3px solid #d97706;font-size:12px;color:var(--muted);line-height:1.55}
+.dv-callout b{color:var(--ink)}
 .dv-tbl-wrap{overflow-x:auto}
 .dv-tbl{width:100%;border-collapse:collapse;font-size:var(--text-sm)}
 .dv-tbl th{text-align:right;color:var(--muted);font-weight:600;padding:8px 9px;border-bottom:1px solid var(--line);white-space:nowrap;background:var(--surface)}
 .dv-tbl th:first-child,.dv-tbl td:first-child{text-align:left}
 .dv-tbl td{text-align:right;padding:8px 9px;border-bottom:1px solid var(--grid-line);color:var(--ink);white-space:nowrap}
+.dv-tbl.wrap td{white-space:normal;text-align:left;vertical-align:top;line-height:1.55}
+.dv-tbl.wrap th{text-align:left}
 .dv-tbl tbody tr:hover{background:var(--row-hover)}
 .dv-tbl tr:last-child td{border-bottom:0}
 .dv-tbl .buy{color:var(--over);font-weight:620}.dv-tbl .sell{color:var(--under);font-weight:620}
@@ -1191,12 +1195,19 @@ border-top:2px solid var(--futu);border-radius:8px;padding:9px 12px;font-size:va
 .dv-tag.ok{color:var(--over);border-color:rgba(22,163,74,.28);background:rgba(22,163,74,.08)}
 .dv-tag.warn{color:#b45309;border-color:rgba(180,83,9,.28);background:rgba(180,83,9,.08)}
 .dv-cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.dv-spec{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--futu);
+border-radius:10px;padding:18px 20px;margin-top:16px;box-shadow:var(--shadow)}
+.dv-mantra{font-size:15.5px;font-weight:720;color:var(--ink);letter-spacing:-.01em;margin:0 0 12px}
+.dv-mantra span{display:block;font-size:var(--text-sm);font-weight:500;color:var(--muted);margin-top:4px}
+.dv-prins{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px}
+.dv-prin{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.dv-prin b{display:block;font-size:12px;color:var(--ink);margin-bottom:2px}
+.dv-prin em{display:block;font-style:normal;font-size:11px;color:var(--futu);font-weight:600;margin-bottom:3px}
+.dv-prin small{display:block;font-size:11px;color:var(--muted);line-height:1.45}
 .dv-note{font-size:var(--text-sm);color:var(--muted);line-height:1.8;margin:0;padding-left:18px}
 .dv-note li{margin-bottom:4px}
-.dv-note a{color:var(--futu);text-decoration:none;font-weight:550}
-.dv-note a:hover{text-decoration:underline}
-@media(max-width:900px){.dv-prins{grid-template-columns:repeat(2,minmax(0,1fr))}.dv-cols{grid-template-columns:1fr}}
-@media(max-width:600px){.dv-prins{grid-template-columns:1fr}.dv-chart{height:260px}.dv-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.dv-kpi{border-bottom:1px solid var(--line)}.dv-kpi b{font-size:18px}.dv-card{padding:14px 12px}}
+@media(max-width:960px){.dv-tracks{grid-template-columns:1fr}.dv-prins{grid-template-columns:repeat(2,minmax(0,1fr))}.dv-cols{grid-template-columns:1fr}}
+@media(max-width:600px){.dv-grid6{grid-template-columns:repeat(2,minmax(0,1fr))}.dv-prins{grid-template-columns:1fr}.dv-chart{height:260px}.dv-m b{font-size:16px}.dv-card,.dv-track{padding:14px 12px}}
 """
 
 CHART_JS = r"""
@@ -1204,7 +1215,7 @@ CHART_JS = r"""
   var C = window.PMChart, el = document.getElementById('dvData');
   if (!C || !el || !window.CanvasRenderingContext2D) return;
   var D; try { D = JSON.parse(el.textContent); } catch (e) { return; }
-  var dates = D.d || [], vals = D.v || [], pvals = D.p || [], n = dates.length;
+  var dates = D.d || [], vals = D.v || [], pvals = D.p || [], d9v = D.d9v || [], n = dates.length;
   if (!n) return;
   var canvas = document.getElementById('dvCanvas'), tip = document.getElementById('dvTip');
   if (!canvas) return;
@@ -1215,10 +1226,12 @@ CHART_JS = r"""
   function draw() {
     var env = C.prepCanvas(canvas); if (!env) return;
     var ctx = env.ctx, w = env.w, h = env.h;
-    var padL = w < 420 ? 46 : 54, padR = 16, padT = 14, padB = 28;
+    var padL = w < 420 ? 46 : 56, padR = 16, padT = 14, padB = 28;
     var pw = w - padL - padR, ph = h - padT - padB;
     var i0 = Math.max(0, Math.floor(view.a)), i1 = Math.min(n - 1, Math.ceil(view.b));
-    var arrs = pvals.length === n ? [vals, pvals] : [vals];
+    var arrs = [vals];
+    if (pvals.length === n) arrs.push(pvals);
+    if (d9v.length === n) arrs.push(d9v);
     var bd = C.bounds(arrs, i0, i1, [100], 5);
     var X = function (i) { return padL + pw * (i - view.a) / Math.max(0.0001, view.b - view.a); };
     var Y = function (v) { return padT + ph * (1 - (v - bd.min) / Math.max(0.0001, bd.max - bd.min)); };
@@ -1234,36 +1247,52 @@ CHART_JS = r"""
     C.drawXAxis(ctx, host, function (i) { return dates[i]; }, view, i0, i1, w, h,
                 padL, padR, padT, padB, ph, X);
     var col = C.cv(host, '--futu') || '#002fa7';
+    var v3Col = '#d97706';
     var pxCol = C.cv(host, '--over') || '#16a34a';
-    var pts = [], ppts = [];
+    var pts = [], ppts = [], v3pts = [];
     for (var i = i0; i <= i1; i++) {
       pts.push({ x: X(i), y: Y(vals[i]) });
       if (pvals.length === n) ppts.push({ x: X(i), y: Y(pvals[i]) });
+      if (d9v.length === n) v3pts.push({ x: X(i), y: Y(d9v[i]) });
     }
-    C.fillArea(ctx, pts, padT + ph, padT, col, 0.12);
-    if (ppts.length) C.strokePts(ctx, ppts, pxCol, 1.7, [5, 4]);
+    C.fillArea(ctx, pts, padT + ph, padT, col, 0.10);
+    if (ppts.length) C.strokePts(ctx, ppts, pxCol, 1.6, [5, 4]);
     C.strokePts(ctx, pts, col, 2.2, null);
+    if (v3pts.length) C.strokePts(ctx, v3pts, v3Col, 2.2, null);
     if (i1 === n - 1 && pts.length) {
       var lp = pts[pts.length - 1];
       C.drawEndDot(ctx, host, lp.x, lp.y, col, 3.0);
+      if (v3pts.length) {
+        var lp3 = v3pts[v3pts.length - 1];
+        C.drawEndDot(ctx, host, lp3.x, lp3.y, v3Col, 3.0);
+      }
     }
     if (hover >= i0 && hover <= i1) {
       var hx = X(hover), hy = Y(vals[hover]), chg = vals[hover] - 100;
       C.drawCrosshair(ctx, host, hx, padT, ph, dates[hover], w, h, padB, padL, padR);
       C.drawFocusDot(ctx, host, hx, hy, col, 3.2);
+      if (d9v.length === n) C.drawFocusDot(ctx, host, hx, Y(d9v[hover]), v3Col, 3.2);
       if (tip) {
+        var v3Line = '';
+        if (d9v.length === n) {
+          var v3 = d9v[hover], v3c = v3 - 100, diff = v3 - vals[hover];
+          v3Line = '<div>红利 3.0（价值精选） <em style="font-style:normal;font-weight:700;margin-left:8px;color:#d97706">' +
+            v3.toFixed(2) + ' (' + (v3c >= 0 ? '+' : '') + v3c.toFixed(2) + '%)</em></div>' +
+            '<div>3.0 相对 2.0 净值差 <em style="font-style:normal;font-weight:700;margin-left:8px">' +
+            (diff >= 0 ? '+' : '') + diff.toFixed(2) + '</em></div>';
+        }
         var pxLine = '';
         if (pvals.length === n) {
           var pv = pvals[hover], pchg = pv - 100;
-          pxLine = '<div>纯价格净值 <em style="font-style:normal;font-weight:700;margin-left:8px;color:var(--over)">' +
+          pxLine = '<div>2.0 纯价格净值 <em style="font-style:normal;font-weight:700;margin-left:8px;color:var(--over)">' +
             pv.toFixed(2) + ' (' + (pchg >= 0 ? '+' : '') + pchg.toFixed(2) + '%)</em></div>' +
-            '<div>分红复利差 <em style="font-style:normal;font-weight:700;margin-left:8px">' +
+            '<div>2.0 分红复利差 <em style="font-style:normal;font-weight:700;margin-left:8px">' +
             '+' + (vals[hover] - pv).toFixed(2) + '</em></div>';
         }
         tip.innerHTML = '<div style="font-weight:700;color:var(--ink)">' + dates[hover] + '</div>' +
-          '<div>含息净值 <em style="font-style:normal;font-weight:700;margin-left:8px">' +
+          '<div>红利 2.0（均衡基准） <em style="font-style:normal;font-weight:700;margin-left:8px;color:var(--futu)">' +
           vals[hover].toFixed(2) + ' (' + (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%)</em></div>' +
-          pxLine;
+          v3Line + pxLine;
         C.placeTip(tip, tip.innerHTML, hx, w, padT);
       }
     } else if (tip) { tip.style.display = 'none'; }
@@ -1318,6 +1347,20 @@ CHART_JS = r"""
     new MutationObserver(draw).observe(document.documentElement,
       { attributes: true, attributeFilter: ['data-theme'] });
   }
+  Array.prototype.forEach.call(document.querySelectorAll('.dv-tabs[data-group]'), function (grp) {
+    var gname = grp.getAttribute('data-group');
+    Array.prototype.forEach.call(grp.querySelectorAll('.dv-tab[data-target]'), function (btn) {
+      btn.addEventListener('click', function () {
+        var tgt = btn.getAttribute('data-target');
+        Array.prototype.forEach.call(grp.querySelectorAll('.dv-tab'), function (b) {
+          b.classList.toggle('on', b === btn);
+        });
+        Array.prototype.forEach.call(document.querySelectorAll('.dv-pane[data-group="' + gname + '"]'), function (p) {
+          p.classList.toggle('on', p.getAttribute('data-pane') === tgt);
+        });
+      });
+    });
+  });
   draw();
 })();
 """
@@ -1331,84 +1374,184 @@ def _num(x, digits=2, sign=False):
     return ("+" if sign and v >= 0 else "") + ("{:." + str(digits) + "f}").format(v)
 
 
+def _period_compare(dates, v2, v3):
+    """按对齐轴动态分段重归 100，计算样本内/样本外/近5年 2.0 与 3.0 实证对照。"""
+    if not dates or len(v2) != len(dates) or len(v3) != len(dates) or len(dates) < 30:
+        return []
+    end_d = dates[-1]
+    try:
+        y5_start = "{:04d}{}".format(int(end_d[:4]) - 5, end_d[4:])
+    except ValueError:
+        y5_start = dates[0]
+    segs = [
+        ("2006–2015（样本内）", "2006-01-01", "2015-12-31"),
+        ("2016–今（样本外）", "2016-01-01", end_d),
+        ("近 5 年（{} 起）".format(y5_start[:7]), y5_start, end_d),
+    ]
+    rows = []
+    for label, d0, d1 in segs:
+        idxs = [i for i, d in enumerate(dates) if d0 <= d <= d1]
+        if len(idxs) < 20:
+            continue
+        sd = [dates[i] for i in idxs]
+        b2, b3 = v2[idxs[0]], v3[idxs[0]]
+        if b2 <= 0 or b3 <= 0:
+            continue
+        s2 = [v2[i] / b2 * 100.0 for i in idxs]
+        s3 = [v3[i] / b3 * 100.0 for i in idxs]
+        st2 = nav_stats(s2, sd)
+        st3 = nav_stats(s3, sd)
+        rows.append({
+            "label": label,
+            "s2": st2, "s3": st3,
+            "ann_diff": round((st3.get("ann") or 0.0) - (st2.get("ann") or 0.0), 2),
+            "mdd_diff": round((st3.get("mdd") or 0.0) - (st2.get("mdd") or 0.0), 2),
+        })
+    return rows
+
+
 def render_block(r):
-    """把回测与自动量化组合渲染为独立板块；数据缺失时返回空串，由上层 fail-closed。"""
+    """按第一性原理渲染「红利」双轨页面（红利 2.0 均衡基准 + 红利 3.0 价值精选）；数据缺失时返回空串。"""
     if not r or not r.get("values"):
         return ""
     st = r["stats"]
     pst = r.get("price_stats", {})
     sm = r.get("summary", {})
     p = r["params"]
+    d9v = r.get("d9v") or {}
+    d9v_vals = d9v.get("values") or []
+    has_v3 = bool(d9v_vals) and len(d9v_vals) == len(r["dates"])
+    dst = d9v.get("stats") or {}
+    dsm = d9v.get("summary") or {}
+    raw_st = d9v.get("raw_stats") or {}
 
-    prin_html = "".join(
-        '<div class="dv-prin"><b>{}</b><em>{}</em><small>{}</small></div>'.format(
-            _esc(t), _esc(sub), _esc(desc))
-        for t, sub, desc in PRINCIPLES
-    )
-    spec_card = (
-        '<div class="dv-spec">'
-        '<div class="dv-spec-head">'
-        '<div class="dv-mantra">核心纪律：持股守息，等待过激；若无过激，持股守息'
-        '<span>A 股红利策略 · 红利 2.0（均衡基准）· 60 日均线过滤 · 注水配权与月度清扫</span></div>'
+    # 1. 双轨核心绩效卡片（2.0 均衡基准 vs 3.0 价值精选）
+    v2_card = (
+        '<div class="dv-track">'
+        '<div class="dv-track-hd">'
+        '<div class="dv-track-title">红利 2.0（均衡基准）'
+        '<small>全市场 {uni} 只 · {slots} 槽逆波注水 · 单股 ≤ {sc:.0f}% · 行业 ≤ {ic:.0f}%</small></div>'
+        '<span class="dv-badge">主压舱基石</span></div>'
+        '<div class="dv-grid6">'
+        '<div class="dv-m"><span>含息累计收益</span><b style="color:var(--over)">{ret}%</b>'
+        '<small>纯价格 {pret}%</small></div>'
+        '<div class="dv-m"><span>含息年化 CAGR</span><b style="color:var(--over)">{ann}%</b>'
+        '<small>分红复利 {contrib}%/年</small></div>'
+        '<div class="dv-m"><span>最大回撤 MDD</span><b style="color:var(--under)">{mdd}%</b>'
+        '<small>年化波动 {vol}%</small></div>'
+        '<div class="dv-m"><span>夏普 / Calmar</span><b>{sh}</b>'
+        '<small>Calmar {cal}</small></div>'
+        '<div class="dv-m"><span>当前组合均息</span><b>{ay}%</b>'
+        '<small>{hc} 只 · 仓位 {inv:.1f}%</small></div>'
+        '<div class="dv-m"><span>建仓/清仓笔数</span><b>{tc}</b>'
+        '<small>季度再平衡 {rc} 笔</small></div>'
         '</div>'
-        '<div class="dv-pills">'
-        '<span>买入门槛 <b>&gt;= {buy:.1f}% · TR&gt;=MA{ma}</b></span>'
-        '<span>过激止盈 <b>&lt; {sell:.1f}%</b></span>'
-        '<span>连续分红 <b>&gt;= {yrs} 年</b></span>'
-        '<span>质量门禁 <b>扣非&gt;{qtr:.0f}% · 非金融负债&lt;={debt:.0f}%</b></span>'
-        '<span>配权分散 <b>{slots} 只 · 1/Vol季调 · 行业&lt;={ic:.0f}%</b></span>'
-        '<span>排序 <b>Yield/Vol120 · 剔ST/僵尸/&gt;{my:.0f}%</b></span>'
-        '</div>'
-        '<div class="dv-prins">{prins}</div>'
-        '<div class="dv-ver"><b>红利 2.0（均衡基准）要点：</b>在 4% 买入、3% 止盈基础上，叠加扣非 EPS 同比 &gt; -10%、'
-        '非金融负债率 &lt;= 65%、60 日均线趋势过滤，以及水桶注水配权、月度分红清扫与税敏再平衡，消除闲置现金漏损并严控回撤。</div>'
+        '<div class="dv-track-ft"><b>定位：</b>全市场无幸存者偏差（含北交所与历史退市股），按「股息率 / 120日波动率」均衡分散，'
+        '股息率 ≥ {buy:.0f}% 且 TR ≥ MA{ma} 买入，&lt; {sell:.1f}% 止盈，作为长期底仓锚。</div>'
         '</div>'
     ).format(
-        spec=_esc(r.get("spec_url", SPEC_URL)), src=_esc(r.get("source", "")),
-        buy=p["buy_yield"], ma=int(p["entry_ma_days"]), sell=p["sell_yield"],
-        yrs=p["min_years"], qtr=p["qtr_sell"], debt=p["max_debt"],
-        slots=p["slots"], ic=p["industry_cap"] * 100,
-        my=p["max_yield"], prins=prin_html,
+        uni=r.get("stocks", 0), slots=p["slots"], sc=p["stock_cap"] * 100, ic=p["industry_cap"] * 100,
+        ret=_num(st.get("ret"), 2, True), pret=_num(pst.get("ret"), 1, True),
+        ann=_num(st.get("ann"), 2, True), contrib=_num(r.get("div_cagr_contrib"), 2, True),
+        mdd=_num(st.get("mdd"), 2), vol=_num(st.get("vol"), 1),
+        sh=_num(st.get("sharpe"), 3), cal=_num(st.get("calmar"), 2),
+        ay=_num(sm.get("avg_yield")), hc=sm.get("holding_count", len(r["holdings"])),
+        inv=sm.get("invested_pct", 0.0), tc=r.get("trade_count", len(r.get("trades") or [])),
+        rc=sm.get("rebal_count", 0), buy=p["buy_yield"], ma=int(p["entry_ma_days"]), sell=p["sell_yield"],
     )
 
-    kpis = [
-        ("含息累计收益", _num(st.get("ret"), 2, True) + "%",
-         "纯价格 " + _num(pst.get("ret"), 1, True) + "%", st.get("ret", 0) >= 0),
-        ("含息年化收益", _num(st.get("ann"), 2, True) + "%",
-         "含息几何年化（CAGR）", st.get("ann", 0) >= 0),
-        ("分红复利贡献", _num(r.get("div_cagr_contrib"), 2, True) + "%/年",
-         "纯价格年化 " + _num(pst.get("ann"), 2, True) + "%", True),
-        ("最大回撤", _num(st.get("mdd"), 2) + "%",
-         "年化波动 " + _num(st.get("vol"), 1) + "%", False),
-        ("夏普比率", _num(st.get("sharpe"), 3),
-         "Calmar " + _num(st.get("calmar"), 2), None),
-        ("自动组合均息", _num(sm.get("avg_yield")) + "%",
-         "{} 只满仓 {:.1f}% · 均连续 {} 年".format(
-             sm.get("holding_count", len(r["holdings"])),
-             sm.get("invested_pct", 0.0),
-             _num(sm.get("avg_div_years"), 1)), None),
-    ]
-    kpi_html = "".join(
-        '<div class="dv-kpi"><span>{}</span><b style="{}">{}</b><small>{}</small></div>'.format(
-            _esc(label),
-            ("color:var(--over)" if good else "color:var(--under)") if good is not None else "",
-            _esc(val), _esc(sub))
-        for label, val, sub, good in kpis
-    )
+    if has_v3:
+        ann_d = (dst.get("ann") or 0.0) - (st.get("ann") or 0.0)
+        mdd_d = (dst.get("mdd") or 0.0) - (st.get("mdd") or 0.0)
+        raw_note = ""
+        if d9v.get("raw_start") and raw_st.get("ann") is not None and d9v.get("raw_start") != r["start"]:
+            raw_note = "；独立起点 {} 原始年化 {}%（仅作溯源附注，对照一律用同起对齐轴）".format(
+                _esc(d9v["raw_start"]), _num(raw_st.get("ann"), 2, True))
+        v3_card = (
+            '<div class="dv-track v3">'
+            '<div class="dv-track-hd">'
+            '<div class="dv-track-title">红利 3.0（价值精选）'
+            '<small>沪深主板/双创 {uni} 只（剔北交所）· 12 槽浓缩 · Clean TTM EY + 派息率 ≤ 90%</small></div>'
+            '<span class="dv-badge">高赔率卫星 · 同起对齐轴</span></div>'
+            '<div class="dv-grid6">'
+            '<div class="dv-m"><span>含息累计收益</span><b style="color:#b45309">{ret}%</b>'
+            '<small>同起 {st_d} 对齐</small></div>'
+            '<div class="dv-m"><span>含息年化 CAGR</span><b style="color:#b45309">{ann}%</b>'
+            '<small>较 2.0 {ad}pp</small></div>'
+            '<div class="dv-m"><span>最大回撤 MDD</span><b style="color:var(--under)">{mdd}%</b>'
+            '<small>较 2.0 {md}pp</small></div>'
+            '<div class="dv-m"><span>夏普 / Calmar</span><b>{sh}</b>'
+            '<small>Calmar {cal}</small></div>'
+            '<div class="dv-m"><span>当前组合均息</span><b>{ay}%</b>'
+            '<small>{hc} 只 · 仓位 {inv:.1f}%</small></div>'
+            '<div class="dv-m"><span>建仓/清仓笔数</span><b>{tc}</b>'
+            '<small>3.5% 止盈轮动</small></div>'
+            '</div>'
+            '<div class="dv-track-ft"><b>定位：</b>12 槽高盈利收益率（Clean TTM EY）深度价值浓缩卫星，'
+            '实盘建议人工叠加 20 日均成交额 ≥ 2000 万{rn}。</div>'
+            '</div>'
+        ).format(
+            uni=d9v.get("stocks", 3914), ret=_num(dst.get("ret"), 2, True), st_d=_esc(r["start"]),
+            ann=_num(dst.get("ann"), 2, True), ad=_num(ann_d, 2, True),
+            mdd=_num(dst.get("mdd"), 2), md=_num(mdd_d, 2, True),
+            sh=_num(dst.get("sharpe"), 3), cal=_num(dst.get("calmar"), 2),
+            ay=_num(dsm.get("avg_yield")), hc=dsm.get("holding_count", len(d9v.get("holdings") or [])),
+            inv=dsm.get("invested_pct", 0.0), tc=d9v.get("trade_count", len(d9v.get("trades") or [])),
+            rn=raw_note,
+        )
+    else:
+        v3_card = (
+            '<div class="dv-track v3">'
+            '<div class="dv-track-hd"><div class="dv-track-title">红利 3.0（价值精选）'
+            '<small>12 槽 · Clean TTM EY + 派息率 ≤ 90% + 3.5% 止盈</small></div>'
+            '<span class="dv-badge">待挂载</span></div>'
+            '<div class="dv-track-ft">当前快照未附带红利 3.0 对照序列。</div></div>'
+        )
 
-    ind_bars = "".join(
+    # 2. 样本外三段收敛实证表（动态计算）
+    seg_rows = _period_compare(r["dates"], r["values"], d9v_vals) if has_v3 else []
+    period_card = ""
+    if seg_rows:
+        p_trs = []
+        for sr in seg_rows:
+            s2, s3 = sr["s2"], sr["s3"]
+            cls_d = "buy" if sr["ann_diff"] >= 0 else "sell"
+            p_trs.append(
+                '<tr><td>{}</td>'
+                '<td>{}% / {}% / {}</td>'
+                '<td>{}% / {}% / {}</td>'
+                '<td class="{}">{}pp</td></tr>'.format(
+                    _esc(sr["label"]),
+                    _num(s2.get("ann"), 2, True), _num(s2.get("mdd"), 2), _num(s2.get("sharpe"), 2),
+                    _num(s3.get("ann"), 2, True), _num(s3.get("mdd"), 2), _num(s3.get("sharpe"), 2),
+                    cls_d, _num(sr["ann_diff"], 2, True),
+                )
+            )
+        period_card = (
+            '<div class="dv-card"><h3>样本外分段收敛检验（红利 2.0 vs 红利 3.0 · 各段重归 100）'
+            '<span class="sub">历史实证 · 不得线性外推</span></h3>'
+            '<div class="dv-tbl-wrap"><table class="dv-tbl"><thead><tr>'
+            '<th>检验区间</th><th>红利 2.0（年化 / 回撤 / 夏普）</th>'
+            '<th>红利 3.0（年化 / 回撤 / 夏普）</th><th>3.0 相对 2.0 年化差</th>'
+            '</tr></thead><tbody>' + "".join(p_trs) + '</tbody></table></div>'
+            '<div class="dv-callout"><b>实盘铁律：</b>3.0 在早期深度价值波动期超额显著，但样本外优势明显收敛、近 5 年阶段性转负；'
+            '<b>红利 2.0 仍是长期压舱主基石，红利 3.0 仅作高赔率卫星对照，严禁以 20 年总差距外推全仓替代 2.0。</b></div></div>'
+        )
+
+    # 3. 2.0 & 3.0 当前持仓（Tab 切换）
+    ind_bars_2 = "".join(
         '<span class="dv-ind">{} <b>{:.1f}%</b>（{}只）</span>'.format(
             _esc(x["industry"]), x["weight"], x["count"])
         for x in r.get("industry_exposure", [])
     )
-    hold_rows = []
+    hold_rows_2 = []
     for h in r["holdings"]:
         st_cls = "warn" if "3%" in h["status"] else ("ok" if "高息" in h["status"] else "")
         q_txt = _num(h.get("qtr_yoy"), 1, True) + "%" if h.get("qtr_yoy") is not None else "—"
         dar_txt = _num(h.get("debt_ratio"), 1) + "%" if h.get("debt_ratio") is not None else "—"
         vol_txt = _num(h.get("vol"), 1) + "%" if h.get("vol") is not None else "—"
         pnl_txt = _num(h.get("pnl_pct"), 1, True) + "%"
-        hold_rows.append(
+        hold_rows_2.append(
             '<tr><td>{} {}</td><td>{}</td><td>{}%</td><td>{}</td>'
             '<td><b>{}%</b></td><td>{}年</td><td>{}</td><td>{}</td><td>{}</td>'
             '<td class="{}">{}</td><td><span class="dv-tag {}">{}</span></td></tr>'.format(
@@ -1420,6 +1563,25 @@ def render_block(r):
             )
         )
 
+    ind_bars_3 = "".join(
+        '<span class="dv-ind v3">{} <b>{:.1f}%</b>（{}只）</span>'.format(
+            _esc(x["industry"]), x["weight"], x["count"])
+        for x in d9v.get("industry_exposure", [])
+    )
+    hold_rows_3 = []
+    for h in d9v.get("holdings") or []:
+        hold_rows_3.append(
+            '<tr><td>{} {}</td><td>{}</td><td>{:.2f}%</td><td>{:.2f}</td>'
+            '<td><b>{:.2f}%</b></td><td>{}</td><td>{}年</td><td class="{}">{:+.1f}%</td></tr>'.format(
+                _esc(h["code"]), _esc(h["name"]), _esc(h["industry"]),
+                h["weight"], h["price"], h["yield"],
+                ("{:.1f}%".format(h["ey"]) if h.get("ey") is not None else "—"),
+                h.get("div_years", "—"),
+                "buy" if (h.get("pnl_pct") or 0) >= 0 else "sell", h.get("pnl_pct") or 0.0,
+            )
+        )
+
+    # 4. 候补池 & 2.0/3.0 调仓流水
     wl_rows = []
     for w in r.get("watchlist", []):
         q_txt = _num(w.get("qtr_yoy"), 1, True) + "%" if w.get("qtr_yoy") is not None else "—"
@@ -1434,56 +1596,111 @@ def render_block(r):
             )
         )
 
-    trade_rows = "".join(
-        '<tr><td>{}</td><td>{} {}</td><td>{}</td><td class="{}">{}</td>'
-        '<td>{}</td><td>{}%</td><td>{}</td></tr>'.format(
-            _esc(t["date"]), _esc(t["code"]), _esc(t["name"]),
-            _esc(t.get("industry", "")),
-            "buy" if t["action"] == "买入" else "sell", _esc(t["action"]),
-            _num(t["price"], 2), _num(t["yield"]), _esc(t.get("reason", "")))
-        for t in reversed(r["trades"][-15:])
+    def _render_trades(tlist):
+        if not tlist:
+            return '<tr><td colspan="7" style="text-align:center;color:var(--muted)">暂无调仓记录</td></tr>'
+        return "".join(
+            '<tr><td>{}</td><td>{} {}</td><td>{}</td><td class="{}">{}</td>'
+            '<td>{}</td><td>{}%</td><td>{}</td></tr>'.format(
+                _esc(t["date"]), _esc(t["code"]), _esc(t["name"]),
+                _esc(t.get("industry", "—")),
+                "buy" if t["action"] == "买入" else "sell", _esc(t["action"]),
+                _num(t["price"], 2), _num(t["yield"]), _esc(t.get("reason", "")))
+            for t in reversed(tlist[-15:])
+        )
+
+    trade_rows_2 = _render_trades(r.get("trades") or [])
+    trade_rows_3 = _render_trades(d9v.get("trades") or [])
+
+    # 5. 第一性原理策略介绍（2.0 vs 3.0 架构对照 + 六大纪律 + 规则与口径）
+    prin_html = "".join(
+        '<div class="dv-prin"><b>{}</b><em>{}</em><small>{}</small></div>'.format(
+            _esc(t), _esc(sub), _esc(desc))
+        for t, sub, desc in PRINCIPLES
+    )
+    arch_rows = [
+        ("定位与实盘角色", "长期压舱主基石（均衡低波、宽分散）", "高赔率卫星 / 对照曲线（浓缩深度价值）"),
+        ("覆盖股票池", "全市场 A 股（含北交所与历史退市股，无幸存者偏差）", "沪深主板 / 双创（剔除北交所，降低微盘冲击）"),
+        ("排序与质量门", "按「股息率 / 120日波动率」降序；非金融负债 ≤ 65%", "按 Clean TTM EY（扣非盈利收益率）降序；派息率 ≤ 90% + 负债 ≤ 65%"),
+        ("目标槽位与上限", "25 槽 · 单股 ≤ 4% · 一级行业 ≤ 20%", "12 槽 · 单股 ≤ 10% · 一级行业 ≤ 25%"),
+        ("买入与退出纪律", "股息率 ≥ 4.0% 且 TR ≥ MA60 买；< 3.0% 止盈或扣非同比 ≤ -10% 止损", "股息率 ≥ 4.0% 且 TR ≥ MA60 买；< 3.5% 止盈或扣非同比 ≤ -10% 止损"),
+        ("配权与现金管理", "水桶注水（1/Vol120）+ 月初现金 ≥ 3% 清扫 + 税敏季度再平衡", "共享同一水桶注水与税敏再平衡引擎，消除死现金漏损"),
+        ("成本与实盘边界", "T+1 收盘 + 除权涨跌停保护 + 佣金/印花税/0.15%滑点/差异化红利税", "同源成本口径；历史回测未含成交额过滤，实盘建议叠加 20 日均成交额 ≥ 2000 万"),
+    ]
+    arch_trs = "".join(
+        '<tr><td><b>{}</b></td><td>{}</td><td>{}</td></tr>'.format(_esc(k), _esc(a), _esc(b))
+        for k, a, b in arch_rows
+    )
+    spec_card = (
+        '<div class="dv-spec">'
+        '<div class="dv-mantra">核心纪律：持股守息，等待过激；若无过激，持股守息'
+        '<span>第一性原理双轨架构：用高股息与现金流安全边际打底，用规则化轮动兑现估值均值回归</span></div>'
+        '<div class="dv-tbl-wrap"><table class="dv-tbl wrap"><thead><tr>'
+        '<th style="width:16%">策略维度</th><th style="width:42%">红利 2.0（均衡基准）</th>'
+        '<th style="width:42%">红利 3.0（价值精选）</th>'
+        '</tr></thead><tbody>' + arch_trs + '</tbody></table></div>'
+        '<div class="dv-prins">' + prin_html + '</div>'
+        '</div>'
     )
 
     notes = "".join("<li>{}</li>".format(_esc(n)) for n in r["notes"])
-    payload = json.dumps(
-        {"d": r["dates"], "v": r["values"], "p": r.get("price_values", r["values"])},
-        ensure_ascii=False, separators=(",", ":"),
-    )
+    payload_obj = {"d": r["dates"], "v": r["values"], "p": r.get("price_values", r["values"])}
+    if has_v3:
+        payload_obj["d9v"] = d9v_vals
+    payload = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"))
+
     stale_banner = (
-        '<div class="dv-card" style="border-top:2.5px solid var(--over)">'
+        '<div class="dv-card" style="border-top:2.5px solid var(--over);margin-top:0;margin-bottom:16px">'
         '<b style="color:var(--over)">行情滞后提示：</b>'
         + _esc(r.get("data_stale_reason", "")) +
         '。以下为最近一次完整有效快照的回测结果，非当日收盘口径。</div>'
     ) if r.get("data_stale") else ""
-    html = (
-        '<div class="dv-panel">'
+
+    return (
+        '<div class="dv-panel" data-dv-native-v3="1">'
         + stale_banner +
-        '<div class="dv-kpis">' + kpi_html + '</div>'
+        '<div class="dv-tracks">' + v2_card + v3_card + '</div>'
+        '<div class="dv-card" style="margin-top:0">'
+        '<h3>双轨含息净值走势对照（红利 2.0 vs 红利 3.0）'
+        '<span class="sub">区间 ' + _esc(r["start"]) + ' 至 ' + _esc(r["end"]) + ' · 同起对齐轴（基准 100）</span></h3>'
         '<div class="dv-ctrl">'
-        '<div class="dv-legend"><span><i></i>含息再投资净值（Total Return）</span>'
-        '<span><i class="px"></i>纯价格净值（不含分红再投资）</span>'
+        '<div class="dv-legend">'
+        '<span><i></i>红利 2.0（均衡基准）</span>'
+        '<span><i class="v3"></i>红利 3.0（价值精选）</span>'
+        '<span><i class="px"></i>纯价格净值（2.0 不含分红再投资）</span>'
         '<span><i class="dash"></i>基准 100</span></div>'
         '<div class="pm-range" id="dvRange" role="group" aria-label="时间区间">'
         '<button type="button" data-span="1y">近1年</button>'
         '<button type="button" data-span="3y">近3年</button>'
         '<button type="button" data-span="5y">近5年</button>'
-        '<button type="button" data-from="2017-02-01">2017起(2.0)</button>'
+        '<button type="button" data-from="2016-01-01">2016样本外</button>'
         '<button type="button" data-span="all" class="on">全部</button>'
         '</div></div>'
         '<div class="dv-chart"><canvas id="dvCanvas" role="img" '
-        'aria-label="股息率模式含息与纯价格双净值走势"></canvas>'
+        'aria-label="红利 2.0 与 3.0 双轨含息及纯价格净值走势"></canvas>'
         '<div class="dv-tip" id="dvTip"></div></div>'
-        '<div class="dv-hint">滚轮缩放 · 双击复位 · 悬停对比含息与纯价格净值 · 区间 '
-        + _esc(r["start"]) + ' 至 ' + _esc(r["end"]) + ' · 建仓/清仓 ' + str(r["trade_count"])
-        + ' 次（季度逆波再平衡 ' + str(sm.get("rebal_count", 0)) + ' 笔）</div>'
-        '<div class="dv-card"><h3>股息率自动量化组合 · 当前持仓（红利 2.0 均衡基准）'
-        '<span class="sub">目标 {slots} 只 · 季度 1/Vol120 再平衡 · 一级行业 &lt;= {ic:.0f}% · 非金融负债 &lt;= {debt:.0f}%</span></h3>'.format(
-            slots=p["slots"], ic=p["industry_cap"] * 100, debt=p["max_debt"]) +
-        '<div class="dv-inds">' + ind_bars + '</div>'
+        '<div class="dv-hint">滚轮缩放 · 双击复位 · 悬停对比红利 2.0、红利 3.0 与 2.0 纯价格净值</div></div>'
+        + period_card +
+        '<div class="dv-card">'
+        '<h3><span>股息率自动量化组合 · 当前持仓对照</span>'
+        '<div class="dv-tabs" data-group="hold">'
+        '<button type="button" class="dv-tab on" data-target="h2">红利 2.0（' + str(len(r["holdings"])) + ' 只）</button>'
+        '<button type="button" class="dv-tab v3" data-target="h3">红利 3.0（' + str(len(d9v.get("holdings") or [])) + ' 只）</button>'
+        '</div></h3>'
+        '<div class="dv-pane on" data-group="hold" data-pane="h2">'
+        '<div class="dv-inds">' + ind_bars_2 + '</div>'
         '<div class="dv-tbl-wrap"><table class="dv-tbl"><thead><tr>'
         '<th>代码 / 名称</th><th>一级行业</th><th>权重</th><th>现价</th>'
         '<th>实时股息率</th><th>连续分红</th><th>扣非同比</th><th>负债率</th><th>波动率</th><th>建仓浮盈</th><th>状态</th>'
-        '</tr></thead><tbody>' + "".join(hold_rows) + '</tbody></table></div></div>'
+        '</tr></thead><tbody>' + "".join(hold_rows_2) + '</tbody></table></div></div>'
+        '<div class="dv-pane" data-group="hold" data-pane="h3">'
+        '<div class="dv-inds">' + ind_bars_3 + '</div>'
+        '<div class="dv-tbl-wrap"><table class="dv-tbl"><thead><tr>'
+        '<th>代码 / 名称</th><th>一级行业</th><th>权重</th><th>现价</th>'
+        '<th>股息率</th><th>盈利收益率EY</th><th>连续分红</th><th>建仓浮盈</th>'
+        '</tr></thead><tbody>' + "".join(hold_rows_3) + '</tbody></table></div>'
+        '<div class="dv-callout"><b>红利 3.0 实盘提示：</b>沪深主板/双创 12 槽浓缩精选，历史回测未扣成交额过滤，实盘建议叠加 20 日均成交额 ≥ 2000 万。</div>'
+        '</div></div>'
         '<div class="dv-cols">'
         '<div class="dv-card"><h3>全市场合格候补池（Top 12 · 按 Yield/Vol 排序）'
         '<span class="sub">共 ' + str(sm.get("candidate_qualified", 0)) + ' 只达标 · 实时扫描</span></h3>'
@@ -1491,14 +1708,23 @@ def render_block(r):
         '<th>代码 / 名称</th><th>一级行业</th><th>现价</th>'
         '<th>股息率</th><th>连续</th><th>扣非同比</th><th>负债率</th><th>替补状态</th>'
         '</tr></thead><tbody>' + "".join(wl_rows) + '</tbody></table></div></div>'
-        '<div class="dv-card"><h3>最近调仓流水（近 15 笔）'
-        '<span class="sub">收盘信号次日执行（含涨跌停保护与滑点）</span></h3>'
+        '<div class="dv-card"><h3><span>最近调仓流水（近 15 笔）</span>'
+        '<div class="dv-tabs" data-group="tr">'
+        '<button type="button" class="dv-tab on" data-target="t2">红利 2.0</button>'
+        '<button type="button" class="dv-tab v3" data-target="t3">红利 3.0</button>'
+        '</div></h3>'
+        '<div class="dv-pane on" data-group="tr" data-pane="t2">'
         '<div class="dv-tbl-wrap"><table class="dv-tbl"><thead><tr>'
         '<th>日期</th><th>代码 / 名称</th><th>行业</th><th>动作</th>'
         '<th>价格</th><th>股息率</th><th>触发原因</th>'
-        '</tr></thead><tbody>' + trade_rows + '</tbody></table></div></div>'
+        '</tr></thead><tbody>' + trade_rows_2 + '</tbody></table></div></div>'
+        '<div class="dv-pane" data-group="tr" data-pane="t3">'
+        '<div class="dv-tbl-wrap"><table class="dv-tbl"><thead><tr>'
+        '<th>日期</th><th>代码 / 名称</th><th>行业</th><th>动作</th>'
+        '<th>价格</th><th>股息率</th><th>触发原因</th>'
+        '</tr></thead><tbody>' + trade_rows_3 + '</tbody></table></div></div></div>'
         '</div>'
-        '<div style="margin-top:16px">' + spec_card + '</div>'
+        + spec_card +
         '<div class="dv-card"><h3>规则与口径</h3>'
         '<ul class="dv-note">' + notes + '</ul>'
         '<p class="dv-note" style="margin-top:9px">' + _esc(r.get("universe_note", "")) + '</p></div>'
@@ -1506,5 +1732,3 @@ def render_block(r):
         '<script>' + CHART_JS + '</script>'
         '</div>'
     )
-    import dividend_d9v as _d9v
-    return _d9v.render_d9v_overlay(r, html)

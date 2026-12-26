@@ -406,7 +406,7 @@ PAGES = (
     ("/usd-bond", "美元债久期"),
     ("/basis", "IC 价差"),
     ("/dual", "滚期指"),
-    ("/dividend", "股息率策略"),
+    ("/dividend", "红利"),
     ("/regime", "股息增强"),
     ("/perm-regime", "永久增强"),
 )
@@ -446,7 +446,7 @@ _NAV_CSS = """
 <a href="/usd-bond" data-page="/usd-bond">美元债久期</a>
 <a href="/basis" data-page="/basis">IC 价差</a>
 <a href="/dual" data-page="/dual">滚期指</a>
-<a href="/dividend" data-page="/dividend">股息率策略</a>
+<a href="/dividend" data-page="/dividend">红利</a>
 <a href="/regime" data-page="/regime">股息增强</a>
 <a href="/perm-regime" data-page="/perm-regime">永久增强</a>
 </nav>
@@ -749,11 +749,11 @@ def _render_page_bytes(path, fast_boot=False, include_slow=True):
         import dividend_core as dv
         d = dv.compute()
         if not d:
-            raise RuntimeError("股息率策略回测数据不可用")
+            raise RuntimeError("红利策略回测数据不可用")
         block = dv.render_block(d)
         if not block:
-            raise RuntimeError("股息率策略板块渲染失败")
-        html = _shell("股息率策略回测数据截至 " + d["end"], block,
+            raise RuntimeError("红利策略板块渲染失败")
+        html = _shell("红利策略（2.0 / 3.0）回测数据截至 " + d["end"], block,
                       dv.DV_CSS, active=path)
     elif path == "/regime":
         import regime_switch_core as rs
