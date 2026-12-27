@@ -98,7 +98,9 @@ def _indep_simulate(cache_k, prefix, dates):
                 continue
             dl = (exp - dd).days
             if 0 < dl <= 200:
-                fp = fut[code][day]
+                fp = fe._close_of(fut[code][day])
+                if fp is None:
+                    continue
                 out.append((code, exp, fp, (sp - fp) / sp * 365.0 / dl * 100.0, dl))
         if not out:
             return None
@@ -116,21 +118,34 @@ def _indep_simulate(cache_k, prefix, dates):
     cash0 = None
     liquidated = False
     vals = []
-    for day in dates:
+    for idx_d, day in enumerate(dates):
         if liquidated:
             vals.append((cash0 + cum - fee_total) / cash0 * 100.0)
             continue
         dd = datetime.date.fromisoformat(day)
+        prev_day = dates[idx_d - 1] if idx_d > 0 else day
         if pos is None:
             pick = pick_slope(day, None)
-            px = fut.get(pick, {}).get(day) if pick else None
+            px = fe._close_of(fut.get(pick, {}).get(day)) if pick else None
             if pick and px is not None:
                 pos, cur_exp, prev_close = pick, meta[pick], px
                 cash0 = px * mult
                 fee_total += px * mult * FEE + slip * mult
         else:
-            px = fut.get(pos, {}).get(day)
+            raw_bar = fut.get(pos, {}).get(day)
+            px = fe._close_of(raw_bar)
+            px_low = fe._low_of(raw_bar)
             if px is not None:
+                if px_low is not None and px_low < px:
+                    cum_low = cum + (px_low - prev_close) * mult
+                    eq_low = cash0 + cum_low - fee_total
+                    if eq_low <= px_low * mult * mrate or eq_low <= 0.0:
+                        cum = cum_low
+                        fee_total += px_low * mult * FEE + slip * mult
+                        liquidated = True
+                        pos, cur_exp = None, None
+                        vals.append((cash0 + cum - fee_total) / cash0 * 100.0)
+                        continue
                 cum += (px - prev_close) * mult
                 prev_close = px
                 eq = cash0 + cum - fee_total
@@ -141,15 +156,19 @@ def _indep_simulate(cache_k, prefix, dates):
                     vals.append((cash0 + cum - fee_total) / cash0 * 100.0)
                     continue
                 if (cur_exp - dd).days <= early_days:
-                    nxt = pick_slope(day, pos)
-                    npx = fut.get(nxt, {}).get(day) if nxt else None
+                    nxt = pick_slope(prev_day, pos)
+                    if not nxt or fe._close_of(fut.get(nxt, {}).get(day)) is None:
+                        nxt = pick_slope(day, pos)
+                    npx = fe._close_of(fut.get(nxt, {}).get(day)) if nxt else None
                     if nxt and nxt != pos and npx is not None:
                         fee_total += (px + npx) * mult * FEE + 2.0 * slip * mult
                         n_rolls += 1
                         pos, cur_exp, prev_close = nxt, meta[nxt], npx
             elif (cur_exp - dd).days <= early_days:
-                nxt = pick_slope(day, pos)
-                npx = fut.get(nxt, {}).get(day) if nxt else None
+                nxt = pick_slope(prev_day, pos)
+                if not nxt or fe._close_of(fut.get(nxt, {}).get(day)) is None:
+                    nxt = pick_slope(day, pos)
+                npx = fe._close_of(fut.get(nxt, {}).get(day)) if nxt else None
                 if nxt and nxt != pos and npx is not None:
                     fee_total += (prev_close + npx) * mult * FEE + 2.0 * slip * mult
                     n_rolls += 1
@@ -216,7 +235,16 @@ def _indep_ic_min(cache, ic_dates):
         fut_eq, res = 0.0, tot0
     vals = [(fut_eq + res) / tot0 * 100.0]
 
-    for d in ic_dates[1:]:
+    def _pick_t1_indep(d_ex, dd_ex, pd_sig, cur_c=None):
+        pdd = datetime.date.fromisoformat(pd_sig)
+        s = fe.pick_term_slope(fut, spot, meta, pd_sig, pdd, cur_code=cur_c, slope_thresh=rfc.SLOPE_THRESH)
+        if s and fe._close_of(fut.get(s["pick"], {}).get(d_ex)) is not None:
+            return s
+        return fe.pick_term_slope(fut, spot, meta, d_ex, dd_ex, cur_code=cur_c, slope_thresh=rfc.SLOPE_THRESH)
+
+    for idx_m in range(1, len(ic_dates)):
+        d = ic_dates[idx_m]
+        prev_d = ic_dates[idx_m - 1]
         dd = datetime.date.fromisoformat(d)
         if in_pos:
             px = fe._close_of(fut.get(pos, {}).get(d)) or prev_px
@@ -224,7 +252,7 @@ def _indep_ic_min(cache, ic_dates):
             fut_eq += (px - prev_px) * mult
             prev_px = px
             if (cur_exp - dd).days <= rfc.EARLY_DAYS:
-                ns = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=pos, slope_thresh=rfc.SLOPE_THRESH)
+                ns = _pick_t1_indep(d, dd, prev_d, cur_c=pos)
                 nxt = ns["pick"] if ns else None
                 npx = fe._close_of(fut.get(nxt, {}).get(d)) if nxt else None
                 if nxt and nxt != pos and npx:
@@ -232,7 +260,7 @@ def _indep_ic_min(cache, ic_dates):
                     pos, cur_exp, prev_px = nxt, meta[nxt], npx
                     cnot = npx * mult
         else:
-            sp_sig = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=None, slope_thresh=rfc.SLOPE_THRESH)
+            sp_sig = _pick_t1_indep(d, dd, prev_d, cur_c=None)
             cnot = (fe._close_of(fut[sp_sig["pick"]][d]) if sp_sig else spot[d]) * mult
         t_on, vol20 = sig_map[d]
         if in_pos and not t_on:
@@ -241,7 +269,7 @@ def _indep_ic_min(cache, ic_dates):
             fut_eq = 0.0
             pos, cur_exp, prev_px, in_pos = None, None, None, 0
         elif (not in_pos) and t_on:
-            sp_sig = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=None, slope_thresh=rfc.SLOPE_THRESH)
+            sp_sig = _pick_t1_indep(d, dd, prev_d, cur_c=None)
             npx = fe._close_of(fut[sp_sig["pick"]][d])
             cnot = npx * mult
             if (fut_eq + res) > cnot * 0.30:
@@ -334,7 +362,15 @@ def _indep_ic_min_val(cache, ic_dates):
     in_pos, pos, cur_exp, prev_px = 0, None, None, None
     fut_eq, res = 0.0, tot0
     vals = [100.0]
+    def _pick_t1_val(d_ex, dd_ex, pd_sig, cur_c=None):
+        pdd = datetime.date.fromisoformat(pd_sig)
+        s = fe.pick_term_slope(fut, spot, meta, pd_sig, pdd, cur_code=cur_c, slope_thresh=rfc.SLOPE_THRESH)
+        if s and fe._close_of(fut.get(s["pick"], {}).get(d_ex)) is not None:
+            return s
+        return fe.pick_term_slope(fut, spot, meta, d_ex, dd_ex, cur_code=cur_c, slope_thresh=rfc.SLOPE_THRESH)
+
     for idx, d in enumerate(ic_dates[1:], 1):
+        prev_d = ic_dates[idx - 1]
         dd = datetime.date.fromisoformat(d)
         if in_pos:
             px = fe._close_of(fut.get(pos, {}).get(d)) or prev_px
@@ -342,7 +378,7 @@ def _indep_ic_min_val(cache, ic_dates):
             fut_eq += (px - prev_px) * mult
             prev_px = px
             if (cur_exp - dd).days <= rfc.EARLY_DAYS:
-                ns = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=pos, slope_thresh=rfc.SLOPE_THRESH)
+                ns = _pick_t1_val(d, dd, prev_d, cur_c=pos)
                 nxt = ns["pick"] if ns else None
                 npx = fe._close_of(fut.get(nxt, {}).get(d)) if nxt else None
                 if nxt and nxt != pos and npx:
@@ -350,7 +386,7 @@ def _indep_ic_min_val(cache, ic_dates):
                     pos, cur_exp, prev_px = nxt, meta[nxt], npx
                     cnot = npx * mult
         else:
-            sp_sig = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=None, slope_thresh=rfc.SLOPE_THRESH)
+            sp_sig = _pick_t1_val(d, dd, prev_d, cur_c=None)
             cnot = (fe._close_of(fut[sp_sig["pick"]][d]) if sp_sig else spot[d]) * mult
         t_on = on_arr[idx]
         vol20 = vol_map[d]
@@ -360,7 +396,7 @@ def _indep_ic_min_val(cache, ic_dates):
             fut_eq = 0.0
             pos, cur_exp, prev_px, in_pos = None, None, None, 0
         elif (not in_pos) and t_on:
-            sp_sig = fe.pick_term_slope(fut, spot, meta, d, dd, cur_code=None, slope_thresh=rfc.SLOPE_THRESH)
+            sp_sig = _pick_t1_val(d, dd, prev_d, cur_c=None)
             if sp_sig:
                 npx = fe._close_of(fut[sp_sig["pick"]][d])
                 cnot = npx * mult
@@ -385,8 +421,50 @@ def _indep_ic_min_val(cache, ic_dates):
     return vals
 
 
+def _truncate_cache(cache_obj, cut_date):
+    """按截止日期深度截断底层期货/现货字典（剔除所有 > cut_date 的未来键）。"""
+    out = {}
+    for k in ORDER:
+        if k in cache_obj:
+            out[k] = {
+                "fut": {
+                    c: {dt: bar for dt, bar in rows.items() if dt <= cut_date}
+                    for c, rows in cache_obj[k]["fut"].items()
+                },
+                "spot": {dt: v for dt, v in cache_obj[k]["spot"].items() if dt <= cut_date},
+            }
+            out[k]["fut"] = {c: rows for c, rows in out[k]["fut"].items() if rows}
+    for ek in ("ic_spot_ext", "ic_spot_ext_5y"):
+        if ek in cache_obj and isinstance(cache_obj[ek], dict):
+            out[ek] = {dt: v for dt, v in cache_obj[ek].items() if dt <= cut_date}
+    return out
+
+
+def _run_intraday_low_unit_check():
+    """第一性原理单元测试：盘中低价触及强平但收盘拉回时，OHLC 必须触发强平并标注 intraday_low。"""
+    ds = ["2025-01-02", "2025-01-03"]
+    spot = {"2025-01-02": 5000.0, "2025-01-03": 4950.0}
+    meta = {"IC2503": datetime.date(2025, 3, 21)}
+    # 初始 20% 保证金 (cash0=200k on 1M notional), 维持保证金 12%
+    # 次日收盘 4950（权益 190k > 118.8k 不强平），但盘中最低 4500（权益 100k <= 108k 必须触发盘中强平）
+    fut_ohlc = {"IC2503": {
+        "2025-01-02": {"o": 5000.0, "h": 5020.0, "l": 4980.0, "c": 5000.0},
+        "2025-01-03": {"o": 4980.0, "h": 4990.0, "l": 4500.0, "c": 4950.0},
+    }}
+    fut_close = {"IC2503": {"2025-01-02": 5000.0, "2025-01-03": 4950.0}}
+    r_ohlc = fe.simulate_roll(fut_ohlc, meta, ds, mult=200.0, mode="term_slope", spot=spot,
+                              initial_cash=200000.0, maint_margin_rate=0.12, slippage_pts=0.0, fee_rate=0.0)
+    r_close = fe.simulate_roll(fut_close, meta, ds, mult=200.0, mode="term_slope", spot=spot,
+                               initial_cash=200000.0, maint_margin_rate=0.12, slippage_pts=0.0, fee_rate=0.0)
+    assert r_ohlc["liquidated"] is True and r_ohlc["liq_basis"] == "intraday_low", f"OHLC 盘中低价未强平: {r_ohlc}"
+    assert r_close["liquidated"] is False and r_close["liq_basis"] == "close_only", f"纯收盘口径标记错误: {r_close}"
+
+
 def build():
-    d = rfc.compute(force=True)
+    allow_net = os.environ.get("AUDIT_ALLOW_NETWORK") == "1"
+    d = rfc.compute(force=allow_net, allow_network=allow_net)
+    if not d and not allow_net:
+        return None, None
     block = rfc.render_block(d)
     html = server._shell("滚期指数据截至 " + d["end"], block, rfc.RF_CSS, active="/dual")
     return d, html
@@ -509,16 +587,17 @@ def _audit_independent(d):
         if ic_top["lines"]["IC_MIN"].get("liquidated"):
             bad("TOPLIQ", "IC_MIN 不应强平")
         cut_ic = min(600, len(ic_dates) - 50)
-        indep_cut = _indep_ic_min(cache, ic_dates[:cut_ic])
+        cache_cut_ic = _truncate_cache(cache, ic_dates[cut_ic - 1])
+        indep_cut = _indep_ic_min(cache_cut_ic, ic_dates[:cut_ic])
         if max(abs(indep_cut[i] - page_min[i]) for i in range(cut_ic)) > 1e-6:
-            bad("TOPCAUSAL", "IC_MIN 截断 %d 点出现未来函数漂移" % cut_ic)
+            bad("TOPCAUSAL", "IC_MIN 深度截断 %d 点出现未来函数漂移" % cut_ic)
         indep_val = _indep_ic_min_val(cache, ic_dates)
         page_val = ic_top["lines"]["IC_MIN_VAL"]["v"]
         w_val = max(range(len(ic_dates)), key=lambda i: abs(indep_val[i] - page_val[i]))
         if abs(indep_val[w_val] - page_val[w_val]) > 0.02:
             bad("TOPVALRECALC", "IC_MIN_VAL 独立复算与页面最大差 %.3f%% @ %s" %
                 (abs(indep_val[w_val] - page_val[w_val]), ic_dates[w_val]))
-        indep_val_cut = _indep_ic_min_val(cache, ic_dates[:cut_ic])
+        indep_val_cut = _indep_ic_min_val(cache_cut_ic, ic_dates[:cut_ic])
         if max(abs(indep_val_cut[i] - page_val[i]) for i in range(cut_ic)) > 1e-6:
             bad("TOPVALCAUSAL", "IC_MIN_VAL 截断 %d 点出现未来函数漂移" % cut_ic)
 
@@ -542,7 +621,8 @@ def _audit_independent(d):
             bad("ROLL", "%s 换手 %d != 页面 %d" % (k, n_rolls, d["lines"][k]["n_rolls"]))
 
         cut = min(600, len(dates) - 50)
-        vals_cut, _, _ = _indep_simulate(cache[k], k, dates[:cut])
+        cache_cut_k = _truncate_cache(cache, dates[cut - 1])[k]
+        vals_cut, _, _ = _indep_simulate(cache_cut_k, k, dates[:cut])
         diff_cut = max(abs(vals_cut[i] - page_vals[i]) for i in range(cut))
         if diff_cut > 1e-6:
             bad("CAUSAL", "%s 截断 %d 点出现未来函数漂移 %.6f" % (k, cut, diff_cut))
@@ -554,7 +634,12 @@ def audit(d, html, deep=True):
 
 
 if __name__ == "__main__":
+    _run_intraday_low_unit_check()
     d, html = build()
+    if d is None:
+        print("  [SKIP_NO_DATA] 本地 .roll_futures_cache.json 缺失（未联网刷新）")
+        print("=== 闸门结论 === SKIP_NO_DATA")
+        sys.exit(2)
     F = audit(d, html)
     print("=== 正常审计（顶部 IC 最小保证金 + 四品种 1.0× 全额 + 无未来函数 + 活跃季月保鲜） ===")
     if F:

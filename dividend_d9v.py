@@ -150,7 +150,8 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
         return None
     info = {s["code"]: {**s, "ind1": dc._primary_industry(s.get("industry", ""))} for s in valid_stocks}
     delisted_set = {s["code"] for s in valid_stocks if s.get("delisted")}
-    last_trade_day = {c: max(prices[c]) for c in codes if prices.get(c)}
+    explicit_last_day = {s["code"]: s["last_trade_day"] for s in valid_stocks if s.get("last_trade_day")}
+    raw_last_day = {c: max(prices[c]) for c in codes if prices.get(c)}
     evs = {c: dc._div_events(c, divs) for c in codes}
     tbl = {c: dc._year_table(evs[c]) for c in codes}
     fins = {c: sorted(fin.get(c, []), key=lambda x: (x["notice"], x.get("report", ""))) for c in codes}
@@ -177,6 +178,13 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
     dates = sorted(prices_by_date.keys())
     if len(dates) < 2:
         return None
+    global_last_day = dates[-1]
+    last_trade_day = {}
+    for c in delisted_set:
+        if c in explicit_last_day:
+            last_trade_day[c] = explicit_last_day[c]
+        elif c in raw_last_day and raw_last_day[c] < global_last_day:
+            last_trade_day[c] = raw_last_day[c]
     date_ord = {d: datetime.date.fromisoformat(d).toordinal() for d in dates}
 
     cash = dc.INITIAL
@@ -433,7 +441,7 @@ def simulate_d9v(prices, divs, fin, stocks, debt=None, st_events=None, params=No
                 continue
             if dc._is_st_on(st_tl[c], d):
                 continue
-            if c in delisted_set and d >= last_trade_day.get(c, ""):
+            if c in delisted_set and last_trade_day.get(c) and d >= last_trade_day[c]:
                 continue
             qbad, _ = dc._qtr_state(q_tl[c], d)
             if qbad:
