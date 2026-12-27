@@ -250,9 +250,9 @@ def main():
     print("=== 正常审计 ===")
     r = iv.compute()
     if not r:
-        print("  (跳过在线净值复算：本地 .perm_nav_cache.json 不存在)")
-        print("=== 闸门结论 ===", "PASS" if not F else "FAIL " + str(F))
-        sys.exit(0 if not F else 1)
+        print("  [SKIP_NO_DATA] 跳过在线净值复算：本地 .perm_nav_cache.json 不存在")
+        print("=== 闸门结论 ===", "SKIP_NO_DATA" if not F else "FAIL " + str(F))
+        sys.exit(2 if not F else 1)
 
     expect("COMPUTE-OK", r.get("points", 0) > 1000)
     navs = read_json(iv.NAV_CACHE)["navs"]

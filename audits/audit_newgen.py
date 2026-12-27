@@ -207,9 +207,9 @@ if __name__ == "__main__":
     run_offline_unit_checks()
     if SNAP is None or NAVS is None:
         print("=== 全量数据审计 ===")
-        print("  (跳过全量回测审计：本地 snapshot.json 或 .newgen_nav_cache.json 不存在)")
-        print("=== 闸门结论 === PASS")
-        sys.exit(0)
+        print("  [SKIP_NO_DATA] 跳过全量回测审计：本地 snapshot.json 或 .newgen_nav_cache.json 不存在")
+        print("=== 闸门结论 === SKIP_NO_DATA")
+        sys.exit(2)
     s, html = build()
     F = audit(s, html)
     print("=== 正常审计 ===")
