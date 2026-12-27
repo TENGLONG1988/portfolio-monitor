@@ -196,6 +196,22 @@ def _close_of(val):
     return val["c"] if isinstance(val, dict) else val
 
 
+def _low_of(val):
+    if isinstance(val, dict):
+        return val.get("l", val.get("c"))
+    return val
+
+
+def _has_ohlc_low(fut_map):
+    for rows in (fut_map or {}).values():
+        if not isinstance(rows, dict):
+            continue
+        for v in rows.values():
+            if isinstance(v, dict) and "l" in v:
+                return True
+    return False
+
+
 def close_map(fut_or_bars):
     """把 {code: {date: close | {o,h,l,c,...}}} 归一化为 {code: {date: float}}。"""
     out = {}
@@ -399,11 +415,23 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
     stale_dates = []
 
     roll_lead = early_days if mode == "term_slope" else roll_lead_days
+    has_ohlc_low = _has_ohlc_low(fut)
+    liq_basis = "intraday_low" if has_ohlc_low else "close_only"
 
     def _pick(d, dd, cur_code, sig_d=None):
         if mode == "term_slope":
-            res = pick_term_slope(fut, spot, meta, d, dd, cur_code=cur_code,
+            # 严格 T+1 执行时序：除首日建仓(sig_d==d)外，一律使用前一日 sig_d 收盘期限结构选合约，
+            # 在 d 日收盘执行换月；仅当 sig_d 所选合约在 d 日无报价时按 d 日候选兜底。
+            use_sig_d = sig_d if (sig_d is not None and sig_d != d) else d
+            use_sig_dd = datetime.date.fromisoformat(use_sig_d) if use_sig_d != d else dd
+            res = pick_term_slope(fut, spot, meta, use_sig_d, use_sig_dd, cur_code=cur_code,
                                   slope_thresh=slope_thresh)
+            if res and _close_of(fut.get(res["pick"], {}).get(d)) is None:
+                res = pick_term_slope(fut, spot, meta, d, dd, cur_code=cur_code,
+                                      slope_thresh=slope_thresh)
+            elif not res and use_sig_d != d:
+                res = pick_term_slope(fut, spot, meta, d, dd, cur_code=cur_code,
+                                      slope_thresh=slope_thresh)
             if not res:
                 return None, "near", {}
             return res["pick"], res["side"], {
@@ -440,13 +468,29 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
             holdings_eod[d] = pos
             continue
 
-        px_pos = _close_of(fut.get(pos, {}).get(d))
+        raw_pos = fut.get(pos, {}).get(d)
+        px_pos = _close_of(raw_pos)
         if px_pos is not None:
             cur_consec_stale = 0
-            # 1) 当日正常盯市
+            px_low = _low_of(raw_pos)
+            # 1) 盘中最低价维持保证金强平检查（缓存含 OHLC low 时生效，杜绝盘中穿仓收盘拉回掩盖）
+            if initial_cash is not None and maint_margin_rate > 0 and px_low is not None and px_low < px_pos:
+                cum_low = cum + (px_low - prev_close) * mult
+                eq_low = initial_cash + cum_low - fee_total
+                if eq_low <= px_low * mult * maint_margin_rate or eq_low <= 0.0:
+                    cum = cum_low
+                    fee_total += px_low * mult * fee_rate + slippage_pts * mult
+                    liquidated = True
+                    liquidated_date = d
+                    pos = None
+                    cur_exp = None
+                    daily_pnl[i] = cum
+                    cum_fee[i] = fee_total
+                    holdings_eod[d] = None
+                    continue
+            # 2) 当日收盘正常盯市与收盘强平检查（禁止穿仓死而复生）
             cum += (px_pos - prev_close) * mult
             prev_close = px_pos
-            # 2) 维持保证金强平检查（禁止穿仓死而复生）
             if initial_cash is not None and maint_margin_rate > 0:
                 equity = initial_cash + cum - fee_total
                 req_margin = px_pos * mult * maint_margin_rate
@@ -509,6 +553,7 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
         "holdings": holdings_eod,
         "liquidated": liquidated,
         "liquidated_date": liquidated_date,
+        "liq_basis": liq_basis,
         "stale_pos_days": stale_pos_days,
         "max_consec_stale_days": max_consec_stale_days,
         "tail_consec_stale_days": cur_consec_stale,

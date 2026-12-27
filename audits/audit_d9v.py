@@ -99,9 +99,56 @@ def test_unified_waterfill_and_trades_output():
     assert len(sells) == 1 and sells[0]["date"] == "2024-06-06"
 
 
+def test_d9v_pit_multi_div_and_delist_truncation():
+    stocks = [
+        {"code": "600900", "name": "多期分红股", "industry": "公用事业-电力", "delisted": True},
+        {"code": "600000", "name": "存续样本", "industry": "金融-银行"},
+    ]
+    prices_full = {
+        "600900": {
+            "2014-01-02": 10.0, "2014-01-03": 10.0, "2014-01-06": 10.0,
+            "2014-07-22": 10.0, "2014-07-23": 10.0,
+        },
+        "600000": {
+            "2014-01-02": 10.0, "2014-01-03": 10.0, "2014-01-06": 10.0,
+            "2014-07-22": 10.0, "2014-07-23": 10.0, "2014-07-24": 10.0,
+        },
+    }
+    divs_full = {
+        "600900": [
+            {"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-10", "cash10": 5.0, "bonus10": 0.0}
+            for y in range(2008, 2013)
+        ] + [
+            {"year": 2013, "notice": "2013-08-25", "ex_date": "2013-09-20", "cash10": 5.0, "bonus10": 0.0},
+            {"year": 2013, "notice": "2014-08-20", "ex_date": "2014-08-25", "cash10": 2.0, "bonus10": 0.0},
+        ],
+        "600000": [],
+    }
+    fin = {"600900": [{"report": "2013-12-31", "notice": "2014-03-20", "sjltz": 5.0, "deps": 1.5}], "600000": []}
+    as_of = "2014-07-22"
+    prices_cut = {c: {d: v for d, v in mp.items() if d <= as_of} for c, mp in prices_full.items()}
+    divs_cut = {c: [e for e in evs if max(e["notice"], e["ex_date"]) <= as_of] for c, evs in divs_full.items()}
+    cfg = {
+        "slots": 1, "stock_cap": 1.0, "industry_cap": 1.0,
+        "entry_ma_days": 0, "rebal_qtr": False, "monthly_sweep": False,
+        "fee_rate": 0.0, "stamp_tax": 0.0, "slippage": 0.0,
+        "div_tax_ultra_short": 0.0, "div_tax_short": 0.0, "max_debt": None,
+    }
+    r_full = d9v.simulate_d9v(prices_full, divs_full, fin, stocks, params=cfg)
+    r_cut = d9v.simulate_d9v(prices_cut, divs_cut, fin, stocks, params=cfg)
+    assert r_full and r_cut
+    nc = len(r_cut["dates"])
+    assert r_full["dates"][:nc] == r_cut["dates"]
+    assert max(abs(r_full["values"][i] - r_cut["values"][i]) for i in range(nc)) < 1e-9
+    assert not [t for t in r_cut["trades"] if t["action"] == "卖出"], "截断边界不得误触发退市强平"
+    sells_full = [t for t in r_full["trades"] if t["action"] == "卖出"]
+    assert len(sells_full) == 1 and sells_full[0]["date"] == "2014-07-23"
+
+
 if __name__ == "__main__":
     test_clean_ttm_no_q1x4()
     test_waterfill_conservation()
     test_align_series_and_overlay()
     test_unified_waterfill_and_trades_output()
+    test_d9v_pit_multi_div_and_delist_truncation()
     print("ALL D9-V UNIT TESTS PASS!")
