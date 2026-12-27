@@ -184,7 +184,7 @@ def _fetch_all():
     for code in ORDER:
         prev = cached.get(code, {})
         prod = fe.fetch_product(code, cached_fut=prev.get("fut"),
-                                cached_spot=prev.get("spot"), full=False)
+                                cached_spot=prev.get("spot"), full=True)
         if not prod:
             return None
         out[code] = prod
@@ -338,8 +338,18 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
     cur_consec_stale_min = 0
     max_consec_stale_min = 0
 
+    def _pick_t1(d_exec, dd_exec, prev_d_sig, cur_code=None):
+        prev_dd_sig = datetime.date.fromisoformat(prev_d_sig)
+        s = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, prev_d_sig, prev_dd_sig,
+                               cur_code=cur_code, slope_thresh=SLOPE_THRESH)
+        if s and fe._close_of(fut_ic.get(s["pick"], {}).get(d_exec)) is not None:
+            return s
+        return fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d_exec, dd_exec,
+                                  cur_code=cur_code, slope_thresh=SLOPE_THRESH)
+
     for i in range(1, len(ic_dates)):
         d = ic_dates[i]
+        prev_d = ic_dates[i - 1]
         dd = datetime.date.fromisoformat(d)
         if liq_min:
             vals_min.append(vals_min[-1])
@@ -347,15 +357,31 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
             continue
 
         if in_pos:
-            px_raw = fe._close_of(fut_ic.get(pos, {}).get(d))
+            raw_bar = fut_ic.get(pos, {}).get(d)
+            px_raw = fe._close_of(raw_bar)
+            px_low = fe._low_of(raw_bar)
             if px_raw is None:
                 stale_pos_days_min += 1
                 cur_consec_stale_min += 1
                 max_consec_stale_min = max(max_consec_stale_min, cur_consec_stale_min)
                 px = prev_px
+                px_low = prev_px
             else:
                 cur_consec_stale_min = 0
                 px = px_raw
+            if px_low is not None and px_low < px:
+                eq_low = fut_eq + (px_low - prev_px) * mult
+                if eq_low <= px_low * mult * MIN_MAINT_MARGIN or eq_low <= 0.0:
+                    ef = px_low * mult * FEE_RATE + fe.SLIPPAGE_PTS * mult
+                    fut_eq = eq_low - ef
+                    fee_min += ef
+                    liq_min = True
+                    liq_date_min = d
+                    in_pos = 0
+                    pos, cur_exp, prev_px = None, None, None
+                    vals_min.append((fut_eq + res) / tot0 * 100.0)
+                    occ_min.append(0.0)
+                    continue
             cnot = px * mult
             fut_eq += (px - prev_px) * mult
             prev_px = px
@@ -371,8 +397,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
                 occ_min.append(0.0)
                 continue
             if (cur_exp - dd).days <= EARLY_DAYS:
-                nxt_sig = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d, dd,
-                                             cur_code=pos, slope_thresh=SLOPE_THRESH)
+                nxt_sig = _pick_t1(d, dd, prev_d, cur_code=pos)
                 nxt = nxt_sig["pick"] if nxt_sig else None
                 npx = fe._close_of(fut_ic.get(nxt, {}).get(d)) if nxt else None
                 if nxt and nxt != pos and npx:
@@ -383,8 +408,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
                     pos, cur_exp, prev_px = nxt, meta_ic[nxt], npx
                     cnot = npx * mult
         else:
-            sig_p = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d, dd,
-                                       cur_code=None, slope_thresh=SLOPE_THRESH)
+            sig_p = _pick_t1(d, dd, prev_d, cur_code=None)
             px_ref = fe._close_of(fut_ic[sig_p["pick"]][d]) if sig_p else spot_ic[d]
             cnot = px_ref * mult
 
@@ -399,8 +423,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
             in_pos = 0
             n_switches += 1
         elif (not in_pos) and t_on:
-            sig_p = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d, dd,
-                                       cur_code=None, slope_thresh=SLOPE_THRESH)
+            sig_p = _pick_t1(d, dd, prev_d, cur_code=None)
             if sig_p:
                 npx = fe._close_of(fut_ic[sig_p["pick"]][d])
                 cnot = npx * mult
@@ -529,6 +552,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
 
     for i in range(1, len(ic_dates)):
         d = ic_dates[i]
+        prev_d = ic_dates[i - 1]
         dd = datetime.date.fromisoformat(d)
         if liq_val:
             vals_val.append(vals_val[-1])
@@ -536,8 +560,25 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
             continue
 
         if in_pos_v:
-            px_raw = fe._close_of(fut_ic.get(pos_v, {}).get(d))
+            raw_bar_v = fut_ic.get(pos_v, {}).get(d)
+            px_raw = fe._close_of(raw_bar_v)
+            px_low_v = fe._low_of(raw_bar_v)
             px = prev_px_v if px_raw is None else px_raw
+            if px_raw is None:
+                px_low_v = prev_px_v
+            if px_low_v is not None and px_low_v < px:
+                eq_low_v = fut_eq_v + (px_low_v - prev_px_v) * mult
+                if eq_low_v <= px_low_v * mult * MIN_MAINT_MARGIN or eq_low_v <= 0.0:
+                    ef = px_low_v * mult * FEE_RATE + fe.SLIPPAGE_PTS * mult
+                    fut_eq_v = eq_low_v - ef
+                    fee_val += ef
+                    liq_val = True
+                    liq_date_val = d
+                    in_pos_v = 0
+                    pos_v, cur_exp_v, prev_px_v = None, None, None
+                    vals_val.append((fut_eq_v + res_v) / tot0 * 100.0)
+                    occ_val.append(0.0)
+                    continue
             cnot_v = px * mult
             fut_eq_v += (px - prev_px_v) * mult
             prev_px_v = px
@@ -553,8 +594,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
                 occ_val.append(0.0)
                 continue
             if (cur_exp_v - dd).days <= EARLY_DAYS:
-                nxt_sig = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d, dd,
-                                             cur_code=pos_v, slope_thresh=SLOPE_THRESH)
+                nxt_sig = _pick_t1(d, dd, prev_d, cur_code=pos_v)
                 nxt = nxt_sig["pick"] if nxt_sig else None
                 npx = fe._close_of(fut_ic.get(nxt, {}).get(d)) if nxt else None
                 if nxt and nxt != pos_v and npx:
@@ -565,8 +605,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
                     pos_v, cur_exp_v, prev_px_v = nxt, meta_ic[nxt], npx
                     cnot_v = npx * mult
         else:
-            sig_p = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d, dd,
-                                       cur_code=None, slope_thresh=SLOPE_THRESH)
+            sig_p = _pick_t1(d, dd, prev_d, cur_code=None)
             px_ref = fe._close_of(fut_ic[sig_p["pick"]][d]) if sig_p else spot_ic[d]
             cnot_v = px_ref * mult
 
@@ -581,8 +620,7 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
             in_pos_v = 0
             n_switches_val += 1
         elif (not in_pos_v) and t_on_v:
-            sig_p = fe.pick_term_slope(fut_ic, spot_ic, meta_ic, d, dd,
-                                       cur_code=None, slope_thresh=SLOPE_THRESH)
+            sig_p = _pick_t1(d, dd, prev_d, cur_code=None)
             if sig_p:
                 npx = fe._close_of(fut_ic[sig_p["pick"]][d])
                 cnot_v = npx * mult
@@ -770,8 +808,8 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
     }
 
 
-def _compute_uncached():
-    data = _fetch_all()
+def _compute_uncached(allow_network=True):
+    data = _fetch_all() if allow_network else _load_cache()
     if not data:
         return None
 
@@ -894,6 +932,7 @@ def _compute_uncached():
             "ret": st["ret"], "ann": st["ann"], "mdd": st["mdd"],
             "vol": st["vol"], "sharpe": st["sharpe"], "calmar": st["calmar"],
             "ever_negative": st["ever_negative"], "liquidated": liq, "liquidated_date": liq_d,
+            "liq_basis": sim.get("liq_basis", "close_only"),
             "min_val": st["min_val"], "min_date": st["min_date"],
             "cash": cash0, "notional0": notional0, "lev0": lev0,
             "n_rolls": len(sim["rolls"]),
@@ -920,8 +959,10 @@ def _compute_uncached():
     }
 
 
-def compute(force=False):
+def compute(force=False, allow_network=True):
     """产出滚 IC 顶部对比 + 四品种对比结果（线程安全 Singleflight TTL 缓存）。失败返回 None。"""
+    if not allow_network:
+        return _compute_uncached(allow_network=False)
     return _CACHE.get_or_compute(_compute_uncached, force=force)
 
 
