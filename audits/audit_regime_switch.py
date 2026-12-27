@@ -384,12 +384,12 @@ def run_real_cache_e2e_audit():
 
     has_div = os.path.exists(dd.CACHE_PATH) or os.path.exists(dd.CACHE_PATH + ".xz")
     if not (os.path.exists(rfc.CACHE_FILE) and has_div):
-        print("  [SKIP] REAL-CACHE-E2E-REGIME (缺少 {} 或 {})".format(rfc.CACHE_FILE, dd.CACHE_PATH))
-        return
+        print("  [SKIP_NO_DATA] REAL-CACHE-E2E-REGIME (缺少 {} 或 {})".format(rfc.CACHE_FILE, dd.CACHE_PATH))
+        return False
     res = rs.compute()
     if not res or not res.get("ready") or not res.get("dates") or not res.get("rot_nav"):
-        print("  [SKIP] REAL-CACHE-E2E-REGIME (股息或期货底层缓存未就绪)")
-        return
+        print("  [SKIP_NO_DATA] REAL-CACHE-E2E-REGIME (股息或期货底层缓存未就绪)")
+        return False
     rg1 = res["reality_gate"]
     rg2 = res["ref2x_reality_gate"]
     assert "mdd_ok" in rg1 and "any_liq" in rg1, f"1.0x gate 缺字段: {rg1}"
@@ -397,65 +397,79 @@ def run_real_cache_e2e_audit():
     assert rg1["mdd_ok"] == (res["rot_stats"]["mdd"] >= rs.GATE_MAX_MDD)
     assert rg2["mdd_ok"] == (res["ref2x_stats"]["mdd"] >= rs.GATE_MAX_MDD)
 
-    # 截断因果检验：截断至前 min(1000, n//2) 日，1.0× 与 1.7× 净值必须逐日一致
+    # 深度截断因果检验：剔除所有 > cut_date 的底层字典键，绝不静默跳过
     dates = res["dates"]
     cut = min(1000, len(dates) // 2)
-    if cut >= 300:
-        div = dc.compute()
-        perm_navs = pc._fetch_all()
-        ic_data = fe.fetch_product("IC")
-        ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], rs.EXT_SPOT_START)
-        if div and perm_navs and ic_data and ext_spot:
-            fut, spot = ic_data["fut"], ic_data["spot"]
-            meta = fe.build_meta("IC", fut)
-            cut_dates = dates[:cut]
-            near, far, _, qmap = fe.gap_signals(fut, spot, meta, cut_dates, fe.WINDOW)
-            ic_disc = {}
-            for d in cut_dates:
-                fc = far.get(d) or near.get(d)
-                fp = fe._close_of(fut.get(fc, {}).get(d)) if fc else None
-                sp = spot.get(d)
-                dl = (meta[fc] - _dt.date.fromisoformat(d)).days if fc in meta else 0
-                if fp and sp and dl > 0:
-                    ic_disc[d] = fe.ann_discount(sp, fp, dl)
-            div_map = dict(zip(div["dates"], div["values"]))
-            dual_res = dpc.simulate_dual_pool(
-                "IC", fut, spot, meta, perm_navs, cut_dates, near, far, qmap,
-                capital_ratio=1.0, use_bridge=False, dynamic_target=True, use_iv_linkage=False,
-                perm_weights=rs.OFFENSE_PERM_WEIGHTS, roll_mode="term_slope",
-            )
-            dual_map = dict(zip(cut_dates, dual_res["nav"]))
+    assert cut >= 300, f"regime 样本过短无法执行截断审计: n={len(dates)}, cut={cut}"
+    cut_date = dates[cut - 1]
+    div = dc.compute()
+    perm_navs = pc._fetch_all()
+    ic_data = fe.fetch_product("IC")
+    ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], rs.EXT_SPOT_START)
+    assert div and perm_navs and ic_data and ext_spot, "regime 截断审计底层数据缺失，禁止静默通过"
 
-            def _cut_leg(d0, d1, lev=1.0, open_fee_scale=1.0):
-                sub_d = [d for d in cut_dates if d0 <= d <= d1]
-                if len(sub_d) < 2:
-                    return None
-                return dpc.simulate_dual_pool(
-                    "IC", fut, spot, meta, perm_navs, sub_d, near, far, qmap,
-                    capital_ratio=1.0 / float(lev), use_bridge=False, dynamic_target=True,
-                    use_iv_linkage=False, perm_weights=rs.OFFENSE_PERM_WEIGHTS,
-                    roll_mode="term_slope", open_fee_scale=open_fee_scale,
-                )
+    fut_cut = {
+        c: {dt: bar for dt, bar in rows.items() if dt <= cut_date}
+        for c, rows in ic_data["fut"].items()
+    }
+    fut_cut = {c: rows for c, rows in fut_cut.items() if rows}
+    spot_cut = {dt: v for dt, v in ic_data["spot"].items() if dt <= cut_date}
+    perm_navs_cut = {
+        c: {dt: v for dt, v in mp.items() if dt <= cut_date}
+        for c, mp in perm_navs.items()
+    }
+    ext_spot_cut = {dt: v for dt, v in ext_spot.items() if dt <= cut_date}
+    div_map_cut = {dt: v for dt, v in zip(div["dates"], div["values"]) if dt <= cut_date}
 
-            cut_1x = rs.simulate_regime_switch(
-                cut_dates, spot, div_map, dual_map, ic_ann_disc_map=ic_disc,
-                switch_friction=rs.SWITCH_FRICTION,
-                dual_leg_runner=lambda s, e: _cut_leg(s, e, 1.0),
-                ext_spot_map=ext_spot,
-            )
-            cut_2x = rs.simulate_dividend_enhance_2x(
-                cut_dates, spot, div_map, ic_ann_disc_map=ic_disc, ext_spot_map=ext_spot,
-                lev_stage2=rs.STAGE2_LEV, ma_confirm_days=rs.MA_CONFIRM_DAYS,
-                def_switch_friction=rs.SWITCH_FRICTION, stage_switch_friction=rs.STAGE_SWITCH_FRICTION,
-                leg_runner=_cut_leg, panic_guard=True,
-            )
-            diff_1x = max(abs(res["rot_nav"][i] - cut_1x["rot_nav"][i]) for i in range(cut))
-            diff_2x = max(abs(res["ref2x_nav"][i] - cut_2x["rot_nav"][i]) for i in range(cut))
-            assert diff_1x < 1e-6, f"regime 1.0x 截断因果漂移: max_diff={diff_1x}"
-            assert diff_2x < 1e-6, f"regime 1.7x 截断因果漂移: max_diff={diff_2x}"
-            assert res["regime_path"][:cut] == cut_1x["regime_path"], "regime 1.0x 截断状态路径漂移"
-    print("  [PASS] REAL-CACHE-E2E-REGIME (n={}, cut={}, 1.0x={}%, 1.7x={}%)".format(
-        len(dates), cut, res["rot_stats"]["ann"], res["ref2x_stats"]["ann"]))
+    meta = fe.build_meta("IC", fut_cut)
+    cut_dates = dates[:cut]
+    near, far, _, qmap = fe.gap_signals(fut_cut, spot_cut, meta, cut_dates, fe.WINDOW)
+    ic_disc = {}
+    for d in cut_dates:
+        fc = far.get(d) or near.get(d)
+        fp = fe._close_of(fut_cut.get(fc, {}).get(d)) if fc else None
+        sp = spot_cut.get(d)
+        dl = (meta[fc] - _dt.date.fromisoformat(d)).days if fc in meta else 0
+        if fp and sp and dl > 0:
+            ic_disc[d] = fe.ann_discount(sp, fp, dl)
+    dual_res = dpc.simulate_dual_pool(
+        "IC", fut_cut, spot_cut, meta, perm_navs_cut, cut_dates, near, far, qmap,
+        capital_ratio=1.0, use_bridge=False, dynamic_target=True, use_iv_linkage=False,
+        perm_weights=rs.OFFENSE_PERM_WEIGHTS, roll_mode="term_slope",
+    )
+    dual_map = dict(zip(cut_dates, dual_res["nav"]))
+
+    def _cut_leg(d0, d1, lev=1.0, open_fee_scale=1.0):
+        sub_d = [d for d in cut_dates if d0 <= d <= d1]
+        if len(sub_d) < 2:
+            return None
+        return dpc.simulate_dual_pool(
+            "IC", fut_cut, spot_cut, meta, perm_navs_cut, sub_d, near, far, qmap,
+            capital_ratio=1.0 / float(lev), use_bridge=False, dynamic_target=True,
+            use_iv_linkage=False, perm_weights=rs.OFFENSE_PERM_WEIGHTS,
+            roll_mode="term_slope", open_fee_scale=open_fee_scale,
+        )
+
+    cut_1x = rs.simulate_regime_switch(
+        cut_dates, spot_cut, div_map_cut, dual_map, ic_ann_disc_map=ic_disc,
+        switch_friction=rs.SWITCH_FRICTION,
+        dual_leg_runner=lambda s, e: _cut_leg(s, e, 1.0),
+        ext_spot_map=ext_spot_cut,
+    )
+    cut_2x = rs.simulate_dividend_enhance_2x(
+        cut_dates, spot_cut, div_map_cut, ic_ann_disc_map=ic_disc, ext_spot_map=ext_spot_cut,
+        lev_stage2=rs.STAGE2_LEV, ma_confirm_days=rs.MA_CONFIRM_DAYS,
+        def_switch_friction=rs.SWITCH_FRICTION, stage_switch_friction=rs.STAGE_SWITCH_FRICTION,
+        leg_runner=_cut_leg, panic_guard=True,
+    )
+    diff_1x = max(abs(res["rot_nav"][i] - cut_1x["rot_nav"][i]) for i in range(cut))
+    diff_2x = max(abs(res["ref2x_nav"][i] - cut_2x["rot_nav"][i]) for i in range(cut))
+    assert diff_1x < 1e-6, f"regime 1.0x 深度截断因果漂移: max_diff={diff_1x}"
+    assert diff_2x < 1e-6, f"regime 1.7x 深度截断因果漂移: max_diff={diff_2x}"
+    assert res["regime_path"][:cut] == cut_1x["regime_path"], "regime 1.0x 深度截断状态路径漂移"
+    print("  [PASS] REAL-CACHE-E2E-REGIME (n={}, cut={}, cut_date={}, 1.0x={}%, 1.7x={}%)".format(
+        len(dates), cut, cut_date, res["rot_stats"]["ann"], res["ref2x_stats"]["ann"]))
+    return True
 
 if __name__ == "__main__":
     print("=== 股息增强策略（v2：1.0× 主线 / 1.7× 两档对照）第一性原理单元测试 ===")
@@ -469,5 +483,8 @@ if __name__ == "__main__":
     test_render_and_server_registration()
     test_17x_panic_guard_and_first_lot_tolerance()
     test_reality_gate_mdd_and_liq_falsification()
-    run_real_cache_e2e_audit()
+    ran_e2e = run_real_cache_e2e_audit()
+    if not ran_e2e:
+        print("=== 闸门结论 === SKIP_NO_DATA")
+        sys.exit(2)
     print("=== 闸门结论 === PASS")

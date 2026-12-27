@@ -244,6 +244,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
     low_basis_days = 0
     stale_pos_days = 0
     min_perm_ratio = 1.0
+    liq_basis = "intraday_low" if fe._has_ohlc_low(fut) else "close_only"
 
     for i, d in enumerate(dates):
         dd = datetime.date.fromisoformat(d)
@@ -270,7 +271,9 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
 
         # Step B: 期货盯市与换月（首日已建仓，从 i >= 1 开始盯市）
         if i > 0 and not liquidated and pos is not None:
-            px_pos = fe._close_of(fut.get(pos, {}).get(d))
+            raw_pos = fut.get(pos, {}).get(d)
+            px_pos = fe._close_of(raw_pos)
+            px_low = fe._low_of(raw_pos)
             if px_pos is not None:
                 daily_ret = (px_pos / prev_close - 1.0) if prev_close > 0 else 0.0
                 mtm = (px_pos - prev_close) * mult
@@ -332,10 +335,21 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                             l1_draws += 1
                             last_draw_idx = i
 
-                # Step D: L3 熔断检查（在 T+0 过桥垫用尽后，看当日收盘实际期货权益）
+                # Step D: L3 熔断检查（同时校验盘中最低价与收盘价，在 T+0 过桥垫用尽后判定）
+                low_hit = False
+                if px_low is not None and px_low < px_pos:
+                    fut_cash_low = fut_cash - (px_pos - px_low) * mult
+                    req_exch_low = px_low * mult * EXCHANGE_MARGIN
+                    req_broker_low = px_low * mult * b_margin
+                    risk_low = (req_broker_low / fut_cash_low) if fut_cash_low > 0 else 9.99
+                    if risk_low >= L3_RISK_BREAKER or fut_cash_low <= req_exch_low or fut_cash_low <= 0.0:
+                        low_hit = True
                 risk_after = (req_broker / fut_cash) if fut_cash > 0 else 9.99
-                if risk_after >= L3_RISK_BREAKER or fut_cash <= req_exch or fut_cash <= 0.0:
-                    liq_fee = px_pos * mult * fe.FEE_RATE + fe.SLIPPAGE_PTS * mult
+                if low_hit or risk_after >= L3_RISK_BREAKER or fut_cash <= req_exch or fut_cash <= 0.0:
+                    liq_px = px_low if low_hit else px_pos
+                    if low_hit:
+                        fut_cash -= (px_pos - px_low) * mult
+                    liq_fee = liq_px * mult * fe.FEE_RATE + fe.SLIPPAGE_PTS * mult
                     fut_cash -= liq_fee
                     fut_fee_total += liq_fee
                     liquidated = True
@@ -361,8 +375,12 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
                     # Step F: 提前换月（支持 term_slope 最佳实践提前 3 日 / 兼容旧版 gap 提前 1 日；严格过滤 exp > cur_exp）
                     if dd >= cur_exp - lead_td:
                         if roll_mode == "term_slope":
-                            sig_ts = fe.pick_term_slope(fut, spot, meta, d, dd,
+                            prev_dd = datetime.date.fromisoformat(prev_d)
+                            sig_ts = fe.pick_term_slope(fut, spot, meta, prev_d, prev_dd,
                                                         cur_code=pos, slope_thresh=fe.SLOPE_THRESH)
+                            if sig_ts and fe._close_of(fut.get(sig_ts["pick"], {}).get(d)) is None:
+                                sig_ts = fe.pick_term_slope(fut, spot, meta, d, dd,
+                                                            cur_code=pos, slope_thresh=fe.SLOPE_THRESH)
                             nxt = sig_ts["pick"] if sig_ts else None
                             nxt_px = fe._close_of(fut.get(nxt, {}).get(d)) if nxt else None
                             if (not nxt) or (nxt == pos) or (meta.get(nxt, cur_exp) <= cur_exp) or (nxt_px is None):
@@ -416,6 +434,7 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
         "stats": st,
         "liquidated": liquidated,
         "liquidated_date": liquidated_date,
+        "liq_basis": liq_basis,
         "max_risk_deg": round(max_risk_deg * 100.0, 1),
         "l1_draws": l1_draws,
         "bridge_uses": bridge_uses,
