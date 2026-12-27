@@ -65,8 +65,8 @@ def indep_primary_ind(ind):
 
 
 def indep_div_table(divs, code):
-    """按年度汇总摊薄后每股现金分红（纯送转 cash10==0 不计入现金分红年数）。"""
-    tbl = {}
+    """逐事件 PIT 现金分红表（纯送转 cash10==0 不计入）：返回 [(vis_d, year, cash_diluted), ...]。"""
+    evs = []
     for r in divs.get(code, []):
         cash10 = float(r.get("cash10") or 0.0)
         bonus10 = float(r.get("bonus10") or 0.0)
@@ -74,12 +74,10 @@ def indep_div_table(divs, code):
             continue
         ratio = bonus10 / 10.0
         cash_diluted = (cash10 / 10.0) / (1.0 + ratio)
-        y, nt, fe, tot = r["year"], r["notice"], r["ex_date"], cash_diluted
-        if y in tbl:
-            pnt, pfe, ptot = tbl[y]
-            nt, fe, tot = max(nt, pnt), min(fe, pfe), tot + ptot
-        tbl[y] = (nt, fe, tot)
-    return tbl
+        vis_d = r["notice"] if r["notice"] >= r["ex_date"] else r["ex_date"]
+        evs.append((vis_d, r["year"], cash_diluted))
+    evs.sort(key=lambda x: (x[0], x[1]))
+    return evs
 
 
 def indep_div_state(tbl, day, px, max_yield, spike_ratio):
@@ -88,10 +86,10 @@ def indep_div_state(tbl, day, px, max_yield, spike_ratio):
     cy, cm = int(day[:4]), int(day[5:7])
     min_fy = cy - 1 if cm >= 9 else cy - 2
     max_fy = cy - 1
-    by_y = {
-        y: tot for y, (nt, fe, tot) in tbl.items()
-        if y <= max_fy and nt <= day and fe <= day
-    }
+    by_y = {}
+    for vis_d, y, cash in tbl:
+        if y <= max_fy and vis_d <= day:
+            by_y[y] = by_y.get(y, 0.0) + cash
     if not by_y:
         return 0.0, 0, False
     fy = max(by_y)
@@ -583,6 +581,78 @@ def run_first_principle_unit_checks():
         "sells={}".format(ex_sells),
     )
 
+    # 15. 逐事件 PIT 分红可见性前缀因果不变性（同财年中报+年报分红截断前后逐点一致 + 注入未来公告报红）
+    pit_stocks = [{"code": "600900", "name": "多期分红股", "industry": "公用事业-电力"}]
+    pit_prices = {"600900": {
+        "2014-01-02": 10.0, "2014-01-03": 10.0, "2014-01-06": 10.0,
+        "2014-01-07": 10.0, "2014-07-22": 10.0, "2014-07-23": 10.0,
+        "2014-09-10": 10.0, "2014-09-11": 10.0,
+    }}
+    pit_divs_full = {"600900": [
+        {"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-10", "cash10": 5.0, "bonus10": 0.0}
+        for y in range(2008, 2013)
+    ] + [
+        # 2013 财年中报先派 3 元（2013-09-20 可见），年报晚至 2014-08-20 才公告派 3 元
+        {"year": 2013, "notice": "2013-08-25", "ex_date": "2013-09-20", "cash10": 3.0, "bonus10": 0.0},
+        {"year": 2013, "notice": "2014-08-20", "ex_date": "2014-08-25", "cash10": 3.0, "bonus10": 0.0},
+    ]}
+    pit_fin = {"600900": [{"report": "2013-12-31", "notice": "2014-03-20", "sjltz": 5.0, "deps": 1.0}]}
+    as_of = "2014-07-22"
+    pit_prices_cut = {"600900": {d: v for d, v in pit_prices["600900"].items() if d <= as_of}}
+    pit_divs_cut = {"600900": [e for e in pit_divs_full["600900"] if max(e["notice"], e["ex_date"]) <= as_of]}
+    pit_cfg = {
+        "buy_yield": 2.5, "sell_yield": 1.0, "min_years": 5, "entry_ma_days": 0,
+        "rebal_qtr": False, "stock_cap": 1.0, "industry_cap": 1.0, "slots": 1,
+        "slippage": 0.0, "fee_rate": 0.0, "stamp_tax": 0.0,
+        "div_tax_short": 0.0, "div_tax_mid": 0.0, "max_debt": None,
+    }
+    r_full_pit = dc.simulate(pit_prices, pit_divs_full, pit_fin, pit_stocks, pit_cfg)
+    r_cut_pit = dc.simulate(pit_prices_cut, pit_divs_cut, pit_fin, pit_stocks, pit_cfg)
+    n_cut_pit = len(r_cut_pit["dates"]) if r_cut_pit else 0
+    pit_prefix_ok = (
+        bool(r_full_pit) and bool(r_cut_pit) and n_cut_pit >= 2
+        and r_full_pit["dates"][:n_cut_pit] == r_cut_pit["dates"]
+        and max(abs(r_full_pit["values"][i] - r_cut_pit["values"][i]) for i in range(n_cut_pit)) < 1e-9
+    )
+    # 反向故障注入：将 2013 年报分红提前改为 2013-09-20 可见（模拟偷看未来年报），应产生差异
+    pit_divs_leak = {"600900": [dict(e, notice="2013-08-25", ex_date="2013-09-20") if e["notice"] == "2014-08-20" else e for e in pit_divs_full["600900"]]}
+    evs_ok = dc._div_events("600900", pit_divs_full)
+    evs_lk = dc._div_events("600900", pit_divs_leak)
+    v_ok, _, _ = dc._build_timelines(["600900"], {"600900": dc._year_table(evs_ok)}, {"600900": []}, {"600900": []}, -10.0, evs={"600900": evs_ok})
+    v_lk, _, _ = dc._build_timelines(["600900"], {"600900": dc._year_table(evs_lk)}, {"600900": []}, {"600900": []}, -10.0, evs={"600900": evs_lk})
+    y_ok, _, _, _ = dc._eval_div_state(v_ok["600900"], "2014-01-03", 10.0)
+    y_lk, _, _, _ = dc._eval_div_state(v_lk["600900"], "2014-01-03", 10.0)
+    expect(
+        "UNIT-PIT-MULTI-DIV-PREFIX-CAUSAL",
+        pit_prefix_ok and abs(y_ok - 3.0) < 1e-6 and abs(y_lk - 6.0) < 1e-6,
+        "prefix_ok={} y_ok={} y_lk={}".format(pit_prefix_ok, y_ok, y_lk),
+    )
+
+    # 16. 退市股在截断边界 as_of 仍在交易时不得误触发退市强平
+    tr_stocks = [
+        {"code": "600614", "name": "退市样本", "industry": "化工", "delisted": True},
+        {"code": "600000", "name": "存续样本", "industry": "金融"},
+    ]
+    tr_prices_full = {
+        "600614": {"2014-07-18": 10.0, "2014-07-21": 10.0, "2014-07-22": 10.0, "2014-07-23": 10.0},
+        "600000": {"2014-07-18": 10.0, "2014-07-21": 10.0, "2014-07-22": 10.0, "2014-07-23": 10.0, "2014-07-24": 10.0},
+    }
+    tr_divs = {
+        "600614": [{"year": y, "notice": f"{y+1}-04-01", "ex_date": f"{y+1}-05-10", "cash10": 6.0, "bonus10": 0.0} for y in range(2009, 2014)],
+        "600000": [],
+    }
+    tr_fin = {"600614": [{"report": "2013-12-31", "notice": "2014-03-20", "sjltz": 5.0, "deps": 1.0}], "600000": []}
+    tr_prices_cut = {c: {d: v for d, v in mp.items() if d <= "2014-07-22"} for c, mp in tr_prices_full.items()}
+    r_tr_full = dc.simulate(tr_prices_full, tr_divs, tr_fin, tr_stocks, pit_cfg)
+    r_tr_cut = dc.simulate(tr_prices_cut, tr_divs, tr_fin, tr_stocks, pit_cfg)
+    cut_sells = [t for t in (r_tr_cut or {}).get("trades", []) if t["action"] == "卖出"]
+    full_sells = [t for t in (r_tr_full or {}).get("trades", []) if t["action"] == "卖出"]
+    expect(
+        "UNIT-DELIST-TRUNCATION-NO-FALSE-LIQ",
+        bool(r_tr_cut) and len(cut_sells) == 0 and len(full_sells) == 1 and full_sells[0]["date"] == "2014-07-23",
+        "cut_sells={} full_sells={}".format(cut_sells, full_sells),
+    )
+
 
 def _prev_raw_day(pm, day):
     """原始行情中严格早于 day 的最近交易日。"""
@@ -875,10 +945,10 @@ def main():
     data = dd.load_data(allow_network=False)
     if data.get("stale"):
         print("=== 全量数据审计 ===")
-        print("  (跳过全量回测审计：本地 .dividend_cache.json 不存在或已过期 -> {})".format(
+        print("  [SKIP_NO_DATA] 跳过全量回测审计：本地 .dividend_cache.json 不存在或已过期 -> {}".format(
             data.get("reason", "stale")))
-        print("=== 闸门结论 ===", "PASS" if not F else "FAIL " + str(F))
-        sys.exit(0 if not F else 1)
+        print("=== 闸门结论 ===", "SKIP_NO_DATA" if not F else "FAIL " + str(F))
+        sys.exit(2 if not F else 1)
 
     r = dc.compute()
     html = dc.render_block(r)
