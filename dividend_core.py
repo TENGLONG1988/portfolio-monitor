@@ -290,16 +290,37 @@ def _build_tr_signals(codes, prices, evs, ma_days, vol_window):
 
 
 def _build_timelines(codes, tbl, fins, debts, qtr_sell, use_deduct=True, evs=None):
-    """构建离散可见时间线（分红、扣非季报、负债率），保证 O(log n) 零未来函数。"""
+    """构建离散可见时间线（分红、扣非季报、负债率），保证 O(log n) 严格前缀因果、零未来函数。
+
+    分红可见日采用逐事件 PIT（Point-in-Time）口径：每笔现金分红在 vis_d = max(notice, ex_date)
+    起立即计入该财年累计每股现金，绝不等待同财年未来公告日，保证任意截断日 as_of 的前缀完全不变。
+    """
     vis_tl, q_tl, debt_tl = {}, {}, {}
     for c in codes:
-        pts = sorted((max(info[0], info[1]), y, info[2])
-                     for y, info in tbl[c].items())
-        vis_tl[c] = (
-            [p[0] for p in pts],
-            [p[1] for p in pts],
-            [p[2] for p in pts],
-        )
+        if evs is not None and c in evs:
+            ev_pts = []
+            for e in evs[c]:
+                if e["cash_ps_diluted"] <= 0:
+                    continue
+                vis_d = e["notice"] if e["notice"] >= e["ex_date"] else e["ex_date"]
+                ev_pts.append((vis_d, e["year"], e["cash_ps_diluted"]))
+            ev_pts.sort(key=lambda x: (x[0], x[1]))
+            vd, vy, vc = [], [], []
+            cum_by_y = {}
+            for vis_d, y, cash in ev_pts:
+                cum_by_y[y] = cum_by_y.get(y, 0.0) + cash
+                vd.append(vis_d)
+                vy.append(y)
+                vc.append(cum_by_y[y])
+            vis_tl[c] = (vd, vy, vc)
+        else:
+            pts = sorted((max(info[0], info[1]), y, info[2])
+                         for y, info in tbl[c].items())
+            vis_tl[c] = (
+                [p[0] for p in pts],
+                [p[1] for p in pts],
+                [p[2] for p in pts],
+            )
         qd, qbad_v, qyoy_v = [], [], []
         by_rp = {}
         fs = fins[c]
@@ -325,7 +346,7 @@ def _build_timelines(codes, tbl, fins, debts, qtr_sell, use_deduct=True, evs=Non
                     split_f = 1.0
                     if evs and c in evs:
                         for ev in evs[c]:
-                            if ev["ratio"] > 0 and prev_rp < ev["ex_date"] <= nt:
+                            if ev["ratio"] > 0 and prev_rp < ev["ex_date"] <= nt and ev["notice"] <= nt:
                                 split_f *= (1.0 + ev["ratio"])
                     adj_prv = prv_d / split_f if split_f > 1.0 else prv_d
                     if adj_prv > 0.01:
@@ -491,7 +512,8 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
     info = {s["code"]: {**s, "ind1": _primary_industry(s.get("industry", ""))}
             for s in valid_stocks}
     delisted_set = {s["code"] for s in valid_stocks if s.get("delisted")}
-    last_trade_day = {c: max(prices[c]) for c in codes if prices.get(c)}
+    explicit_last_day = {s["code"]: s["last_trade_day"] for s in valid_stocks if s.get("last_trade_day")}
+    raw_last_day = {c: max(prices[c]) for c in codes if prices.get(c)}
     evs = {c: _div_events(c, divs) for c in codes}
     tbl = {c: _year_table(evs[c]) for c in codes}
     fins = {c: sorted(fin.get(c, []), key=lambda x: (x["notice"], x.get("report", "")))
@@ -517,6 +539,15 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
     dates = sorted({d for c in codes for d in prices.get(c, {}) if d >= "2006-01-01"})
     if len(dates) < 2:
         return None
+    global_last_day = dates[-1]
+    # 严格因果退市末日：优先使用元数据显式 last_trade_day；否则仅当标的停牌日严格早于全市场末日
+    # global_last_day 时才视为真实退市末日，避免截断边界 as_of 误触发退市强平。
+    last_trade_day = {}
+    for c in delisted_set:
+        if c in explicit_last_day:
+            last_trade_day[c] = explicit_last_day[c]
+        elif c in raw_last_day and raw_last_day[c] < global_last_day:
+            last_trade_day[c] = raw_last_day[c]
 
     cash = INITIAL
     shares = {}
@@ -869,7 +900,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
                 continue
             if _is_st_on(st_tl[code], d):
                 continue
-            if code in delisted_set and d >= last_trade_day.get(code, ""):
+            if code in delisted_set and last_trade_day.get(code) and d >= last_trade_day[code]:
                 continue
             qbad, _ = _qtr_state(q_tl[code], d)
             if qbad:
