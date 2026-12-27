@@ -407,14 +407,14 @@ PAGES = (
     ("/basis", "IC 价差"),
     ("/dual", "滚期指"),
     ("/dividend", "红利"),
-    ("/regime", "股息增强"),
+    ("/regime", "红利增强"),
     ("/perm-regime", "永久增强"),
 )
 _PAGE_NAMES = {p: n for p, n in PAGES}
 
 
 def _shell_assets():
-    """六页共用 core 的主题 CSS 与日夜切换脚本（纯内存抽取，零磁盘 I/O）。"""
+    """八页共用 core 的主题 CSS 与日夜切换脚本（纯内存抽取，零磁盘 I/O）。"""
     with _SHELL_LOCK:
         if _SHELL_ASSETS["css"] is None:
             tpl = core._gen_html([], {"combos": {}}, THRESHOLD, write_file=False)
@@ -447,7 +447,7 @@ _NAV_CSS = """
 <a href="/basis" data-page="/basis">IC 价差</a>
 <a href="/dual" data-page="/dual">滚期指</a>
 <a href="/dividend" data-page="/dividend">红利</a>
-<a href="/regime" data-page="/regime">股息增强</a>
+<a href="/regime" data-page="/regime">红利增强</a>
 <a href="/perm-regime" data-page="/perm-regime">永久增强</a>
 </nav>
 <style>
@@ -759,11 +759,11 @@ def _render_page_bytes(path, fast_boot=False, include_slow=True):
         import regime_switch_core as rs
         d = rs.compute()
         if not d:
-            raise RuntimeError("股息增强策略数据不可用")
+            raise RuntimeError("红利增强策略数据不可用")
         block = rs.render_block(d)
         if not block:
-            raise RuntimeError("股息增强策略板块渲染失败")
-        html = _shell("股息增强策略数据截至 " + d["end"], block,
+            raise RuntimeError("红利增强策略板块渲染失败")
+        html = _shell("红利增强策略数据截至 " + d["end"], block,
                       rs.RS_CSS, active=path)
     elif path == "/perm-regime":
         import perm_regime_core as pr

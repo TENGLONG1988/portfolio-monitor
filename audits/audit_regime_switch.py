@@ -240,7 +240,7 @@ def test_dual_pool_term_slope_roll():
 
 def test_render_and_server_registration():
     """验证渲染输出包含双现实放行门、逐轮净超额表及 server.py 路由更名为「股息增强」。"""
-    assert "/regime" in server._PAGE_NAMES and server._PAGE_NAMES["/regime"] == "股息增强"
+    assert "/regime" in server._PAGE_NAMES and server._PAGE_NAMES["/regime"] == "红利增强"
     assert "/regime" in server._PAGE_SLUGS and 'data-page="/regime"' in server._NAV_CSS
 
     dates = _make_dates(45)
@@ -260,7 +260,7 @@ def test_render_and_server_registration():
     sim["perm_stats"] = rs.nav_stats(sim["perm_nav"], dates, rf=rs.RF)
     sim["dual_meta"] = {"max_risk_deg": 56.8, "l1_draws": 2, "recycles": 4, "liquidated": False, "stale_pos_days": 0}
     html = rs.render_block(sim)
-    assert "股息增强" in html and "rsCanvas" in html and "rsData" in html
+    assert "红利增强" in html and "rsCanvas" in html and "rsData" in html
     assert "现实放行门" in html and "逐轮进攻窗口净超额核验" in html
     print("  [PASS] UNIT-REGIME-RENDER-AND-SERVER")
 

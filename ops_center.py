@@ -9,7 +9,7 @@
    明确当日是否进入换月窗口、平旧开新具体合约及年化贴水依据。
 4. 永久投资组合（/permanent）：原生 ±40% / 10pp / 8pp 偏离检测 + IV 动量双因子
    日频触发 / 次日执行指令。
-5. 股息率策略 D8（/dividend）：最新交易日买卖指令、季初 1/Vol120 逆波再平衡及临近止盈观察。
+5. 红利 2.0（/dividend）：最新交易日买卖指令、季初 1/Vol120 逆波再平衡及临近止盈观察。
 6. 美元债久期（/usd-bond）：季报低频状态与观点/持仓背离计数。
 """
 import datetime
@@ -533,16 +533,16 @@ def _eval_dividend(div):
 
     # 采集近期买卖流水与季初再平衡历史
     for t in trades[-12:]:
-        ttl = "股息率策略 {}：{} {}（{:.2f}%）".format(
+        ttl = "红利 2.0 {}：{} {}（{:.2f}%）".format(
             t["action"], t["code"], t["name"], float(t.get("yield") or 0))
         det = "价格 {:.2f}，原因：{}。".format(float(t.get("price") or 0), t.get("reason") or "")
         hist.append({
             "id": "{}|div|{}|{}".format(t["date"], t["action"], t["code"]),
-            "date": t["date"], "cat": "dividend", "module": "股息率策略", "link": "/dividend",
+            "date": t["date"], "cat": "dividend", "module": "红利", "link": "/dividend",
             "level": "action", "title": ttl, "detail": det,
         })
     for rb in rebal_events[-6:]:
-        ttl = "股息率策略 季初 1/Vol120 再平衡（{} 笔）".format(rb.get("count", 0))
+        ttl = "红利 2.0 季初 1/Vol120 再平衡（{} 笔）".format(rb.get("count", 0))
         parts = []
         if rb.get("trims"):
             parts.append("减仓：" + "、".join(rb["trims"][:4]))
@@ -550,7 +550,7 @@ def _eval_dividend(div):
             parts.append("加仓：" + "、".join(rb["adds"][:4]))
         hist.append({
             "id": "{}|div_rebal|{}".format(rb["date"], rb.get("count", 0)),
-            "date": rb["date"], "cat": "dividend", "module": "股息率策略", "link": "/dividend",
+            "date": rb["date"], "cat": "dividend", "module": "红利", "link": "/dividend",
             "level": "action", "title": ttl, "detail": "；".join(parts) + "。",
         })
 
@@ -571,9 +571,9 @@ def _eval_dividend(div):
             rb = today_rebal[-1]
             segs.append("季初逆波再平衡 {} 笔".format(rb.get("count", 0)))
         items.append({
-            "key": "dividend", "cat": "dividend", "module": "股息率策略", "link": "/dividend",
+            "key": "dividend", "cat": "dividend", "module": "红利", "link": "/dividend",
             "level": "action", "date": as_of,
-            "title": "股息率策略今日有调仓指令（卖 {} / 买 {}）".format(len(sells), len(buys)),
+            "title": "红利 2.0 今日有调仓指令（卖 {} / 买 {}）".format(len(sells), len(buys)),
             "detail": "；".join(segs) + "。",
         })
     else:
@@ -582,17 +582,17 @@ def _eval_dividend(div):
             names = "、".join("{} {}({:.2f}%)".format(h["code"], h["name"], float(h["yield"]))
                              for h in near_tp[:3])
             items.append({
-                "key": "dividend", "cat": "dividend", "module": "股息率策略", "link": "/dividend",
+                "key": "dividend", "cat": "dividend", "module": "红利", "link": "/dividend",
                 "level": "watch", "date": as_of,
-                "title": "股息率策略今日无调仓指令（{} 只接近 3% 止盈）".format(len(near_tp)),
+                "title": "红利 2.0 今日无调仓指令（{} 只接近 3% 止盈）".format(len(near_tp)),
                 "detail": "临近止盈：{}；当前持仓 {} 只，组合均息 {:.2f}%，继续持股守息。".format(
                     names, sm.get("holding_count", len(holdings)), float(sm.get("avg_yield") or 0)),
             })
         else:
             items.append({
-                "key": "dividend", "cat": "dividend", "module": "股息率策略", "link": "/dividend",
+                "key": "dividend", "cat": "dividend", "module": "红利", "link": "/dividend",
                 "level": "ok", "date": as_of,
-                "title": "股息率策略今日无调仓指令",
+                "title": "红利 2.0 今日无调仓指令",
                 "detail": "当前持仓 {} 只（仓位 {:.1f}%，均息 {:.2f}%），无买卖与再平衡触发，继续持股守息。".format(
                     sm.get("holding_count", len(holdings)),
                     float(sm.get("invested_pct") or 0),
@@ -743,14 +743,14 @@ def _eval_perm_regime(pr):
 
 
 def _eval_dividend_enhance(dr):
-    """监控「股息增强」（/regime）T+1 状态切换、右侧止盈开关、真 5 年分位预警与整数手资金分层提示。"""
+    """监控「红利增强」（/regime）T+1 状态切换、右侧止盈开关、真 5 年分位预警与整数手资金分层提示。"""
     if not dr or not isinstance(dr.get("latest"), dict):
         return [], []
     lt = dr["latest"]
     hist = []
-    reg_cn = {"DIVIDEND": "股息率 D8 防守", "IC_DUAL": "IC+3资产永久进攻"}
+    reg_cn = {"DIVIDEND": "红利 2.0 防守", "IC_DUAL": "IC+3资产永久进攻"}
     for ev in (dr.get("events") or [])[-4:]:
-        t = "股息增强：{} → {}".format(
+        t = "红利增强：{} → {}".format(
             reg_cn.get(ev.get("from"), ev.get("from")),
             reg_cn.get(ev.get("to"), ev.get("to")),
         )
@@ -760,7 +760,7 @@ def _eval_dividend_enhance(dr):
         )
         hist.append({
             "id": "{}|dividend_enhance|{}->{}".format(ev.get("exec_date") or "", ev.get("from"), ev.get("to")),
-            "date": ev.get("exec_date") or "", "cat": "dividend_enhance", "module": "股息增强",
+            "date": ev.get("exec_date") or "", "cat": "dividend_enhance", "module": "红利增强",
             "link": "/regime", "level": "action", "title": t, "detail": det,
         })
 
@@ -779,49 +779,49 @@ def _eval_dividend_enhance(dr):
         pto = pend["to_regime"]
         prsn = pend.get("reason") or ""
         if pto == "IC_DUAL":
-            title = "明日 T+1 切入进攻态（股息增强 1.0× 主线）"
+            title = "明日 T+1 切入进攻态（红利增强 1.0× 主线）"
             detail = "{}；按 floor(总权益×1.0/{:.1f}万) 开仓 IC（floor=0 但单手/总权益≤1.5×允许开1手；term_slope 提前 3 日换月），35% 现钱放期货户 + 65% 去短债 3 资产永久（≥250万可参考 1.7× 两档+急跌阀）。".format(
                 prsn, lot_w)
         else:
-            title = "明日 T+1 退出 IC 切回 100% 股息率 D8（止盈归防）"
-            detail = "{}；平掉全部 IC 合约并切回股息率策略 D8，进入 60 交易日冷却期。".format(prsn)
+            title = "明日 T+1 退出 IC 切回 100% 红利 2.0（止盈归防）"
+            detail = "{}；平掉全部 IC 合约并切回红利 2.0，进入 60 交易日冷却期。".format(prsn)
         item = {
-            "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+            "key": "dividend_enhance", "cat": "dividend_enhance", "module": "红利增强", "link": "/regime",
             "level": "action", "date": dt, "title": title, "detail": detail,
         }
         hist.append({
             "id": "{}|dividend_enhance_sig|{}->{}".format(dt, active, pto),
-            "date": dt, "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+            "date": dt, "cat": "dividend_enhance", "module": "红利增强", "link": "/regime",
             "level": "action", "title": title, "detail": detail,
         })
         return [item], hist
 
     if active == "DIVIDEND" and pct <= 30.0:
         return [{
-            "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+            "key": "dividend_enhance", "cat": "dividend_enhance", "module": "红利增强", "link": "/regime",
             "level": "watch", "date": dt,
-            "title": "股息增强临近低谷进场区（真 5Y 分位 {:.1f}%）".format(pct),
+            "title": "红利增强临近低谷进场区（真 5Y 分位 {:.1f}%）".format(pct),
             "detail": "中证500 {:.1f}（MA60 {:.1f}），IC 3日中位贴水 {}（门槛 ≤25% 且 ≥+8.0%，或 ≤10% 兜底）；当前 1 手 IC ≈ {:.1f} 万（70–149万首手≤1.5×可开1手，150–249万建议1.0×，≥250万可对照1.7×两档）。".format(
                 sp, ma, disc_txt, lot_w),
         }], hist
     if active == "IC_DUAL" and armed:
         return [{
-            "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+            "key": "dividend_enhance", "cat": "dividend_enhance", "module": "红利增强", "link": "/regime",
             "level": "watch", "date": dt,
-            "title": "股息增强已触发 65% 止盈开关，监控 MA60 跌破退出",
-            "detail": "中证500 {:.1f} vs MA60 {:.1f}（真5Y分位 {:.1f}%）；任意 1 日收盘跌破 MA60 即于 T+1 全部退出回股息率 D8。".format(
+            "title": "红利增强已触发 65% 止盈开关，监控 MA60 跌破退出",
+            "detail": "中证500 {:.1f} vs MA60 {:.1f}（真5Y分位 {:.1f}%）；任意 1 日收盘跌破 MA60 即于 T+1 全部退出回红利 2.0。".format(
                 sp, ma, pct),
         }], hist
 
     title = (
-        "股息增强进攻态持有中（1.0× 主线），今日无调仓指令"
+        "红利增强进攻态持有中（1.0× 主线），今日无调仓指令"
         if active == "IC_DUAL" else
-        "股息增强防守态持有股息率 D8，今日无调仓指令"
+        "红利增强防守态持有红利 2.0，今日无调仓指令"
     )
     detail = "中证500 {:.1f}（MA60 {:.1f}），真 5Y 分位 {:.1f}%，IC 3日中位贴水 {}；1 手 IC ≈ {:.1f} 万。".format(
         sp, ma, pct, disc_txt, lot_w)
     return [{
-        "key": "dividend_enhance", "cat": "dividend_enhance", "module": "股息增强", "link": "/regime",
+        "key": "dividend_enhance", "cat": "dividend_enhance", "module": "红利增强", "link": "/regime",
         "level": "ok", "date": dt, "title": title, "detail": detail,
     }], hist
 
@@ -992,7 +992,7 @@ def render_banner(ops):
         '<button type="button" data-hcat="mgr">基金经理</button>'
         '<button type="button" data-hcat="futures">滚期指</button>'
         '<button type="button" data-hcat="permanent">永久组合</button>'
-        '<button type="button" data-hcat="dividend">股息率</button>'
+        '<button type="button" data-hcat="dividend">红利</button>'
         '</div>'
         '<div class="ops-hlist">{rows}</div>'
     ).format(
@@ -1004,7 +1004,7 @@ def render_banner(ops):
         '<section class="{pcls}" id="opsCenter">'
         '<div class="ops-head">'
         '<div class="ops-htitle">全站操作指令汇总'
-        '<span>覆盖组合偏离 · 基金经理 · 滚 IC/期指 · 永久组合 · 股息率 · 美元债{dt}</span></div>'
+        '<span>覆盖组合偏离 · 基金经理 · 滚 IC/期指 · 永久组合 · 红利 · 红利增强 · 永久增强 · 美元债{dt}</span></div>'
         '<span class="{bcls}" id="opsBadge">{btxt}</span>'
         '</div>'
         '<div class="ops-list">{rows}</div>'

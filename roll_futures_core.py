@@ -160,6 +160,7 @@ font-size:var(--text-sm);color:var(--strong);font-variant-numeric:tabular-nums}
 .rf-live-btn{background:var(--card);color:var(--ink);border:1px solid var(--line-strong);border-radius:6px;
 padding:4px 10px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 .rf-live-btn:hover{border-color:var(--futu);color:var(--futu)}
+.rf-spec{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}.rf-spec-card{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--card)}.rf-spec-card b{display:block;font-size:12px;color:var(--ink);margin-bottom:4px}.rf-spec-card p{margin:0;font-size:11.5px;color:var(--muted);line-height:1.55}@media(max-width:900px){.rf-spec{grid-template-columns:repeat(2,1fr)}}@media(max-width:560px){.rf-spec{grid-template-columns:1fr}}
 @media(max-width:1180px){.rf-metrics.cols-4{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:960px){.rf-metrics.cols-3{grid-template-columns:1fr}}
 @media(max-width:640px){.rf-metrics.cols-4{grid-template-columns:1fr}}
@@ -1485,6 +1486,7 @@ def render_block(series):
         + chart
         + _metric_cards(series) +
         '<div class="' + risk_cls + '">' + risk + '</div>'
+        '<div class="rf-spec"><div class="rf-spec-card"><b>① 第一性原理</b><p>以 1.0× 全额或 50% 最小保证金持续滚动做多股指期货，纯粹赚取“指数 Beta + 深度贴水展期 Alpha − 换月摩擦”（本页不叠加闲置现金利息）。</p></div><div class="rf-spec-card"><b>② 四线对比与跨品种基准</b><p>顶部同窗对比中证 500、滚 IC 1.0×、最小保证金（50% 本金双速防线）与估值共振版（真 5 年分位 + 贴水共振），下方横向对照 IC / IF / IH / IM 四品种物理 1 手表现。</p></div><div class="rf-spec-card"><b>③ 保证金与风控纪律</b><p>按期限结构斜率提前 3 日换月，计入万 0.23 手续费与每腿 1.0 点滑点；最小保证金线按 18% 提保 + 4.5σ 动态水位线与 MA200/MA20 双速防线严控强平底线。</p></div><div class="rf-spec-card"><b>④ 实证与口径边界</b><p>强平校验采用收盘盯市口径（不含盘中瞬间极端穿仓）；物理 1 手门槛高，实盘须与账户总资金及整数手约束匹配。</p></div></div>'
         '<div class="rf-note"><b>回测口径：</b>' + note + '</div>'
         '</section>'
     )
