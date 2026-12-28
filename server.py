@@ -498,10 +498,26 @@ def _shell(subtitle, content, extra_css="", active=""):
             '<body>' + body + '</body></html>')
 
 
-def _safe_call(fn):
+_OPS_ERRORS = {}
+_OPS_ERR_LOCK = threading.Lock()
+
+
+def ops_errors_status():
+    with _OPS_ERR_LOCK:
+        return dict(_OPS_ERRORS)
+
+
+def _safe_call(fn, name=None):
+    key = name or getattr(fn, "__name__", "unknown")
     try:
-        return fn()
-    except Exception:
+        res = fn()
+        with _OPS_ERR_LOCK:
+            _OPS_ERRORS.pop(key, None)
+        return res
+    except Exception as exc:
+        _logger.warning("ops module failed name=%s err=%s", key, exc)
+        with _OPS_ERR_LOCK:
+            _OPS_ERRORS[key] = {"error": str(exc), "ts": round(time.time(), 1)}
         return None
 
 
@@ -534,10 +550,10 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
             "rf": roll_futures_core._CACHE.peek(),
             "perm": permanent_core._CACHE.peek(),
             "iv": iv_momentum_core._CACHE.peek() if hasattr(iv_momentum_core, "_CACHE") else None,
-            "div": _safe_call(_load_div),
-            "ubd": _safe_call(_load_ubd),
-            "pr": _safe_call(_load_pr),
-            "dr": _safe_call(_load_dr),
+            "div": _safe_call(_load_div, "div"),
+            "ubd": _safe_call(_load_ubd, "ubd"),
+            "pr": _safe_call(_load_pr, "pr"),
+            "dr": _safe_call(_load_dr, "dr"),
         }
     else:
         tasks = {
@@ -552,7 +568,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
         }
         res = {}
         with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
-            futs = {k: ex.submit(_safe_call, fn) for k, fn in tasks.items()}
+            futs = {k: ex.submit(_safe_call, fn, k) for k, fn in tasks.items()}
             for k, fut in futs.items():
                 res[k] = fut.result()
     return ops_center.build_ops(
@@ -608,16 +624,31 @@ _PAGE_CACHES = {p: TTLCache(ttl=_PAGE_TTL) for p in _PAGE_NAMES}
 _PAGE_CACHE_DIR = data_path(".page_cache", base_dir=BASE)
 
 
+_RENDER_DATA_FILES = (
+    "usd_bond_views.json",
+    "usd_bond_holdings_raw.json",
+    "usd_bond_fund_universe.json",
+    "manager_meta.json",
+    ".iv_signals_raw.json",
+    "dividend_st_events.json",
+    "dividend_stock_universe.json",
+)
+
+
 def _render_rev():
-    """由全部根目录源码派生快照指纹：版本一变，旧磁盘快照自动失效，禁止写死版本或日期。"""
+    """由全部根目录源码与静态入库数据文件派生快照指纹：代码或数据一变，旧磁盘快照自动失效。"""
     h = hashlib.sha256()
-    for name in sorted(os.listdir(BASE)):
-        if name.endswith(".py"):
-            try:
-                with open(os.path.join(BASE, name), "rb") as f:
-                    h.update(f.read())
-            except OSError:
-                h.update(name.encode("utf-8"))
+    targets = [n for n in sorted(os.listdir(BASE)) if n.endswith(".py")]
+    for dn in _RENDER_DATA_FILES:
+        if os.path.exists(os.path.join(BASE, dn)):
+            targets.append(dn)
+    for name in targets:
+        h.update(name.encode("utf-8") + b"\0")
+        try:
+            with open(os.path.join(BASE, name), "rb") as f:
+                h.update(f.read())
+        except OSError:
+            h.update(b"<unreadable>")
     return h.hexdigest()[:16]
 
 
@@ -681,7 +712,8 @@ def _preload_disk_pages():
             etag = meta.get("etag") or _make_etag(raw)
             _PAGE_CACHES[path].seed((raw, gz, etag), ts=0.0)
             loaded += 1
-        except Exception:
+        except Exception as exc:
+            _logger.warning("preload page snapshot failed path=%s err=%s", slug, exc)
             continue
     return loaded
 
@@ -887,6 +919,7 @@ class Handler(BaseHTTPRequestHandler):
                            "sample_snapshot": _USING_SAMPLE_SNAPSHOT,
                            "circuit_breakers": circuit_breaker_status(),
                            "page_cache": page_cache_status(),
+                           "ops_errors": ops_errors_status(),
                        }).encode("utf-8"))
             return
         if path == "/ops-healthz":
