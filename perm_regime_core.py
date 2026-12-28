@@ -339,6 +339,8 @@ def simulate_perm_regime_v2(
     max_risk_all = 0.0
     total_draws = 0
     any_liq = False
+    liq_intraday_total = 0
+    liq_close_total = 0
     min_perm_ratio_all = 100.0
     seg_meta = []
 
@@ -406,6 +408,8 @@ def simulate_perm_regime_v2(
                 dr = int(leg_res.get("l1_draws", 0))
                 mp = float(leg_res.get("min_perm_ratio", 100.0))
                 lq = bool(leg_res.get("liquidated", False))
+                liq_intraday_total += int(leg_res.get("liq_intraday_days", 0))
+                liq_close_total += int(leg_res.get("liq_close_only_days", 0))
                 max_risk_all = max(max_risk_all, mr)
                 total_draws += dr
                 min_perm_ratio_all = min(min_perm_ratio_all, mp)
@@ -568,6 +572,9 @@ def simulate_perm_regime_v2(
             "l1_draws": total_draws,
             "min_perm_ratio": round(min_perm_ratio_all, 1),
             "liquidated": any_liq,
+            "liq_basis": fe.liq_basis_of(liq_intraday_total, liq_close_total),
+            "liq_intraday_days": liq_intraday_total,
+            "liq_close_only_days": liq_close_total,
         },
         "reality_gate": {
             "pass": gate_pass,
@@ -903,12 +910,13 @@ def render_block(series):
         "<b>红蓝审计实测风控底线</b>：① 18% 公司保证金 + 4.5σ 动态水线压测下，1.7× 主线全周期最低 ETF 余粮 {mp:.1f}%（严守 ≥10% 底线），2.0× 会跌穿至 ~3.8%；"
         "② 整数手定仓铁律：<code>手数 = floor(实时总权益 × 目标杠杆 / 单手IC名义)</code>；<b>0→1 首手容差</b>：当 <code>floor=0</code> 但 <code>单手名义 / 总权益 ≤ 1.5×</code>（多手带降档上限 1.7×，单手无降档留 0.2× 缓冲；如 70–100 万低谷遇 100–135 万/手 IC）允许开 <b>1 手</b>，≥1 手后严格 floor 绝不超配；建议常规多手资金 ≥ {mc:.0f} 万；"
         "③ 样本局限：2019–2026 真 5 年分位仅触发 N = {cyc_n} 轮，长期收益预期按 13%–19% 中性看待。"
-        "（1.7× 主线全周期峰值风险度 {mrd:.1f}%，抽血 {dr} 次，最低 ETF 余粮 {mp:.1f}%，急跌阀历史触发 {pt} 次；网页曲线为连续杠杆与收盘盯市口径，实盘由作战中心按 floor() 输出整数手指令）。"
+        "（1.7× 主线全周期峰值风险度 {mrd:.1f}%，抽血 {dr} 次，最低 ETF 余粮 {mp:.1f}%，急跌阀历史触发 {pt} 次；网页曲线为连续杠杆与{liq_lbl}，实盘由作战中心按 floor() 输出整数手指令）。"
     ).format(
         start=series["start"], end=series["end"], pts=series["points"], win_desc=win_desc,
         mc=MIN_CAPITAL_WAN, cyc_n=len(series["cycles"]),
         mrd=rm2.get("max_risk_deg", 0.0), dr=rm2.get("l1_draws", 0), mp=rm2.get("min_perm_ratio", 100.0),
         pt=series.get("panic_triggers", 0),
+        liq_lbl=fe.liq_basis_label(rm2.get("liq_basis", "close_only"), rm2.get("liq_intraday_days", 0), rm2.get("liq_close_only_days", 0)),
     )
 
     return (
