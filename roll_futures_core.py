@@ -334,6 +334,8 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
     occ_min = [fut_eq / cash0 * 100.0]
     liq_min = False
     liq_date_min = None
+    liq_intraday_min = 0
+    liq_close_min = 0
     stale_pos_days_min = 0
     cur_consec_stale_min = 0
     max_consec_stale_min = 0
@@ -366,9 +368,14 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
                 max_consec_stale_min = max(max_consec_stale_min, cur_consec_stale_min)
                 px = prev_px
                 px_low = prev_px
+                liq_close_min += 1
             else:
                 cur_consec_stale_min = 0
                 px = px_raw
+                if fe._has_day_low(raw_bar):
+                    liq_intraday_min += 1
+                else:
+                    liq_close_min += 1
             if px_low is not None and px_low < px:
                 eq_low = fut_eq + (px_low - prev_px) * mult
                 if eq_low <= px_low * mult * MIN_MAINT_MARGIN or eq_low <= 0.0:
@@ -548,6 +555,8 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
     occ_val = [0.0]
     liq_val = False
     liq_date_val = None
+    liq_intraday_val = 0
+    liq_close_val = 0
     on_days_val = 0
 
     for i in range(1, len(ic_dates)):
@@ -566,6 +575,11 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
             px = prev_px_v if px_raw is None else px_raw
             if px_raw is None:
                 px_low_v = prev_px_v
+                liq_close_val += 1
+            elif fe._has_day_low(raw_bar_v):
+                liq_intraday_val += 1
+            else:
+                liq_close_val += 1
             if px_low_v is not None and px_low_v < px:
                 eq_low_v = fut_eq_v + (px_low_v - prev_px_v) * mult
                 if eq_low_v <= px_low_v * mult * MIN_MAINT_MARGIN or eq_low_v <= 0.0:
@@ -717,6 +731,9 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
             "v": vals_1x, "ret": st_1x["ret"], "ann": st_1x["ann"], "mdd": st_1x["mdd"],
             "vol": st_1x["vol"], "sharpe": st_1x["sharpe"], "calmar": st_1x["calmar"],
             "liquidated": liq_1x, "ever_negative": st_1x["ever_negative"],
+            "liq_basis": sim1x.get("liq_basis", "close_only"),
+            "liq_intraday_days": sim1x.get("liq_intraday_days", 0),
+            "liq_close_only_days": sim1x.get("liq_close_only_days", 0),
             "sub": "物理 1 手 · 1.0× 本金 ¥{:,.0f}".format(cash0),
             "badge_cls": "is-blow" if liq_1x else "is-safe",
             "badge_txt": "已强平" if liq_1x else "1.0× · 零强平",
@@ -728,9 +745,15 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
             "v": vals_min, "ret": st_min["ret"], "ann": st_min["ann"], "mdd": st_min["mdd"],
             "vol": st_min["vol"], "sharpe": st_min["sharpe"], "calmar": st_min["calmar"],
             "liquidated": liq_min, "liquidated_date": liq_date_min, "ever_negative": st_min["ever_negative"],
+            "liq_basis": fe.liq_basis_of(liq_intraday_min, liq_close_min),
+            "liq_intraday_days": liq_intraday_min,
+            "liq_close_only_days": liq_close_min,
             "sub": "物理 1 手 · 50% 总本金 ¥{:,.0f} · 均占 {:.1f}%".format(tot0, avg_occ),
             "badge_cls": "is-blow" if liq_min else "is-safe",
-            "badge_txt": "已强平" if liq_min else "{:.1f}年零强平(收盘口径) · 50%本金".format(len(ic_dates) / 243.0),
+            "badge_txt": "已强平" if liq_min else "{:.1f}年零强平({}) · 50%本金".format(
+                len(ic_dates) / 243.0,
+                fe.liq_basis_label(fe.liq_basis_of(liq_intraday_min, liq_close_min), liq_intraday_min, liq_close_min, short=True),
+            ),
             "extra_label": "对比指数超额", "extra_val": "{:+.1f}pp".format(excess_min),
             "extra2_label": "展期/启停/费", "extra2_val": "{}/{}次 / ¥{:,.0f}".format(n_rolls_min, n_switches, fee_min),
         },
@@ -739,6 +762,9 @@ def _compute_ic_top(fut_ic, spot_ic, spot_ext, spot_ext_5y=None):
             "v": vals_val, "ret": st_val["ret"], "ann": st_val["ann"], "mdd": st_val["mdd"],
             "vol": st_val["vol"], "sharpe": st_val["sharpe"], "calmar": st_val["calmar"],
             "liquidated": liq_val, "liquidated_date": liq_date_val, "ever_negative": st_val["ever_negative"],
+            "liq_basis": fe.liq_basis_of(liq_intraday_val, liq_close_val),
+            "liq_intraday_days": liq_intraday_val,
+            "liq_close_only_days": liq_close_val,
             "sub": "5Y≤25%+贴水≥8%进 / ≥65%破MA60退 · 持仓 {:.0f}% · 均占 {:.1f}%".format(on_pct_val, avg_occ_val),
             "badge_cls": "is-blow" if liq_val else "is-bench",
             "badge_txt": "已强平" if liq_val else ("对照 · 真5Y分位" if val_spot_ready else "对照 · 预热短窗"),
@@ -1169,17 +1195,31 @@ def _render_top_section(ic_top):
     val_pos_txt = "持仓滚 IC（{}）".format(lv.get("holding", "—")) if lv.get("on") else "空仓等待低谷共振"
     val_b3 = "{:+.1f}%".format(lv["basis_med3"]) if lv.get("basis_med3") is not None else "—"
     arm_txt = "已武装（偏离曾≥30%，破MA20次日撤离）" if live["bubble_armed"] else "待命（正常MA200 5日防线）"
+    min_line = ic_top["lines"].get("IC_MIN") or {}
+    basis_short = fe.liq_basis_label(
+        min_line.get("liq_basis", "close_only"),
+        min_line.get("liq_intraday_days", 0),
+        min_line.get("liq_close_only_days", 0),
+        short=True,
+    )
+    basis_full = fe.liq_basis_label(
+        min_line.get("liq_basis", "close_only"),
+        min_line.get("liq_intraday_days", 0),
+        min_line.get("liq_close_only_days", 0),
+        short=False,
+    )
     risk = (
-        '<b>最小保证金策略实时状态与收盘口径零强平验证（截至 {d}）</b>'
+        '<b>最小保证金策略实时状态与{bshort}零强平验证（截至 {d}）</b>'
         '<div>当前信号：<b>{pos}</b> · 急跌防线：<b>{arm}</b> · '
         '中证500 {sp:,.1f}（MA20 {ma20:,.1f} / MA200 {ma200:,.1f} / 偏离 {bias:+.1f}%）· '
         '动态期货水位线：<b>{wl:.1f}%</b>（20日年化波动 {vol:.1f}%）</div>'
         '<div>对照「估值共振版」：<b>{vpos}</b> · 真5Y分位 <b>{vpct:.1f}%</b> · ' 
         '季月3日中位贴水 <b>{vb3}</b> · MA60 {vma:,.1f}（进 ≤25%+贴水≥8% 或 ≤10% / 满20日≥65%破MA60退，冷却60日）</div>'
-        '<div class="warn">离线 2007–2026 中证 500 指数 329 个滚动入场日压测底线 42% 本金；本页 2019 起 IC 合约曲线按收盘盯市口径（18% 提保，不含盘中瞬时插针）验证：'
+        '<div class="warn">离线 2007–2026 中证 500 指数 329 个滚动入场日压测底线 42% 本金；本页 2019 起 IC 合约曲线按{bfull}（18% 提保）验证：'
         '绝对零强平底线 42% 本金，本页采用 50% 稳健上限（留 8pp 缓冲）、全周期期货平均占用仅 {occ:.1f}%、不含闲置现金利息。'
         '注：2015 年千股跌停流动性冻结等极端情形仍存在次日成交滑点扩大的残余风险。</div>'
     ).format(
+        bshort=basis_short, bfull=basis_full,
         d=live["date"], pos=pos_txt, arm=arm_txt,
         sp=live["spot"], ma20=live["ma20"], ma200=live["ma200"], bias=live["bias_pct"],
         wl=live["waterline_pct"], vol=live["vol20_pct"], occ=ic_top["avg_occ_pct"],
