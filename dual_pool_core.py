@@ -242,9 +242,10 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
     recycles = 0
     n_rolls = 0
     low_basis_days = 0
+    liq_intraday_days = 0
+    liq_close_only_days = 0
     stale_pos_days = 0
     min_perm_ratio = 1.0
-    liq_basis = "intraday_low" if fe._has_ohlc_low(fut) else "close_only"
 
     for i, d in enumerate(dates):
         dd = datetime.date.fromisoformat(d)
@@ -275,6 +276,10 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
             px_pos = fe._close_of(raw_pos)
             px_low = fe._low_of(raw_pos)
             if px_pos is not None:
+                if fe._has_day_low(raw_pos):
+                    liq_intraday_days += 1
+                else:
+                    liq_close_only_days += 1
                 daily_ret = (px_pos / prev_close - 1.0) if prev_close > 0 else 0.0
                 mtm = (px_pos - prev_close) * mult
                 fut_cash += mtm
@@ -434,7 +439,9 @@ def simulate_dual_pool(code, fut, spot, meta, perm_navs, dates, near_map, far_ma
         "stats": st,
         "liquidated": liquidated,
         "liquidated_date": liquidated_date,
-        "liq_basis": liq_basis,
+        "liq_basis": fe.liq_basis_of(liq_intraday_days, liq_close_only_days),
+        "liq_intraday_days": liq_intraday_days,
+        "liq_close_only_days": liq_close_only_days,
         "max_risk_deg": round(max_risk_deg * 100.0, 1),
         "l1_draws": l1_draws,
         "bridge_uses": bridge_uses,

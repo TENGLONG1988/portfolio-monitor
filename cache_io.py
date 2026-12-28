@@ -215,6 +215,23 @@ class TTLCache:
         self._ts = 0.0
         self._value = None
         self._refreshing = False
+        self._last_error = None
+        self._last_error_ts = 0.0
+
+    def _record_error(self, exc):
+        with self._lock:
+            self._last_error = "{}: {}".format(type(exc).__name__, exc)
+            self._last_error_ts = time.time()
+
+    def _clear_error(self):
+        with self._lock:
+            self._last_error = None
+            self._last_error_ts = 0.0
+
+    def last_error(self):
+        """最近一次后台刷新异常（保留旧值不中断服务，但失败必须可观测）。"""
+        with self._lock:
+            return {"error": self._last_error, "ts": self._last_error_ts} if self._last_error else None
 
     def get(self):
         with self._lock:
@@ -261,6 +278,8 @@ class TTLCache:
                 with self._lock:
                     self._value = val
                     self._ts = time.time()
+                    self._last_error = None
+                    self._last_error_ts = 0.0
             return val
 
     def trigger_refresh(self, compute_fn):
@@ -273,8 +292,8 @@ class TTLCache:
         def _bg():
             try:
                 self.refresh(compute_fn)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._record_error(exc)
             finally:
                 with self._lock:
                     self._refreshing = False
@@ -307,8 +326,8 @@ class TTLCache:
                 def _bg():
                     try:
                         self.refresh(fn)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._record_error(exc)
                     finally:
                         with self._lock:
                             self._refreshing = False

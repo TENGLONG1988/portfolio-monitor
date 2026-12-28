@@ -849,12 +849,14 @@ def _compute_uncached():
     if not fut or not spot or not meta:
         return None
 
-    # 严格 fail-closed：拉取自 2014-07-01 起的扩展中证 500 现货，保证 2019-07-01 起每日皆为真 5 年分位；
-    # 拉取失败或样本未覆盖 2014-07 锚点即整体失败，严禁静默降级为短窗口分位。
-    try:
-        ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], EXT_SPOT_START)
-    except Exception:
-        ext_spot = None
+    # 严格 fail-closed：自 2014-07-01 起的扩展中证 500 现货优先复用 roll 缓存单一事实源；
+    # 缺失或样本未覆盖 2014-07 锚点即整体失败，严禁静默降级为短窗口分位。
+    ext_spot = rf_cache.get("ic_spot_ext_5y")
+    if not ext_spot:
+        try:
+            ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], EXT_SPOT_START)
+        except Exception:
+            ext_spot = None
     if not ext_spot:
         return None
     if datetime.date.fromisoformat(min(ext_spot)) - EXT_SPOT_START > datetime.timedelta(days=fe.ANCHOR_GAP_DAYS):

@@ -172,12 +172,14 @@ def test_ext_spot_fail_closed_and_render_guard():
     """故障注入：2014 扩展现货拉取异常/为空/样本截断必须严格 fail-closed 返回 None，且未就绪时页面严禁宣称真 5 年窗口。"""
     import futures_engine as fe
     import permanent_core as pc
+    import roll_futures_core as rfc
 
     orig_pc_compute = pc.compute
     orig_pc_fetch = pc._fetch_all
     orig_fe_prod = fe.fetch_product
     orig_fe_meta = fe.build_meta
     orig_fe_idx = fe.fetch_index
+    orig_rfc_load = rfc._load_cache
 
     dummy_dates = _make_dates(5, start=datetime.date(2019, 7, 1))
     dummy_navs = {c: {d: 1.0 for d in dummy_dates} for c in dpc.PERM_CODES}
@@ -191,6 +193,7 @@ def test_ext_spot_fail_closed_and_render_guard():
         pc._fetch_all = lambda: dummy_navs
         fe.fetch_product = lambda code: dummy_ic
         fe.build_meta = lambda code, fut: {"IC1907": datetime.date(2019, 7, 19)}
+        rfc._load_cache = lambda: {}  # 隔离 roll 缓存，专测在线扩展现货失败路径
 
         # 1) 网络异常 -> fail-closed
         def _raise_idx(sym, anchor):
@@ -211,6 +214,7 @@ def test_ext_spot_fail_closed_and_render_guard():
         fe.fetch_product = orig_fe_prod
         fe.build_meta = orig_fe_meta
         fe.fetch_index = orig_fe_idx
+        rfc._load_cache = orig_rfc_load
 
     # 4) 渲染防御性校验：ext_spot_ready=False 时严禁宣称“已扩展至 2014-07 起真 5 年窗口”
     dates = _make_dates(45)
@@ -381,8 +385,9 @@ def run_real_cache_e2e_audit():
     cut_date = dates[cut - 1]
     perm = pc.compute()
     perm_navs = pc._fetch_all()
-    ic_data = fe.fetch_product("IC")
-    ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], prc.EXT_SPOT_START)
+    roll_cache = rfc._load_cache() or {}
+    ic_data = (roll_cache.get("IC") or {}) if (roll_cache.get("IC") or {}).get("fut") else fe.fetch_product("IC")
+    ext_spot = roll_cache.get("ic_spot_ext_5y") or fe.fetch_index(fe.SPECS["IC"]["index"], prc.EXT_SPOT_START)
     assert perm and perm_navs and ic_data and ext_spot, "perm_regime 截断审计底层数据缺失，禁止静默通过"
 
     fut_cut = {

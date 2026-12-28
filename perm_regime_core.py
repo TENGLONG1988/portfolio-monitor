@@ -617,7 +617,8 @@ def simulate_perm_regime(
 
 
 def _compute_uncached():
-    """在线拉取永久组合、IC 合约与 2014 扩展现货历史，产出 STAGE2_LIVE_LEV 主线完整数据。"""
+    """在线拉取永久组合；IC 合约与 2014 扩展现货复用 roll 缓存单一事实源，产出 STAGE2_LIVE_LEV 主线数据。"""
+    import roll_futures_core as rfc
     perm = pc.compute()
     if not perm or not perm.get("dates") or not perm.get("values"):
         return None
@@ -625,7 +626,13 @@ def _compute_uncached():
     if not perm_navs or any(c not in perm_navs for c in dpc.PERM_CODES):
         return None
 
-    ic_data = fe.fetch_product("IC")
+    rf_cache = rfc._load_cache() or {}
+    ic_cached = rf_cache.get("IC") or {}
+    if ic_cached.get("fut") and ic_cached.get("spot"):
+        ic_data = ic_cached
+    else:
+        ic_data = fe.fetch_product("IC")
+        rf_cache = {}
     if not ic_data or not ic_data.get("fut") or not ic_data.get("spot"):
         return None
     fut, spot = ic_data["fut"], ic_data["spot"]
@@ -633,12 +640,14 @@ def _compute_uncached():
     if not meta:
         return None
 
-    # 严格 fail-closed：拉取自 2014-07-01 起的扩展中证 500 现货，保证 2019-07-01 起每日皆为真 5 年分位；
-    # 拉取失败或样本未覆盖 2014-07 锚点即整体失败，严禁静默降级为短窗口分位。
-    try:
-        ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], EXT_SPOT_START)
-    except Exception:
-        ext_spot = None
+    # 严格 fail-closed：必须取得自 2014-07-01 起的扩展中证 500 现货（优先复用 roll 缓存同源数据），
+    # 保证 2019-07-01 起每日皆为真 5 年分位；缺失或样本未覆盖 2014-07 锚点即整体失败。
+    ext_spot = rf_cache.get("ic_spot_ext_5y")
+    if not ext_spot:
+        try:
+            ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], EXT_SPOT_START)
+        except Exception:
+            ext_spot = None
     if not ext_spot:
         return None
     if datetime.date.fromisoformat(min(ext_spot)) - EXT_SPOT_START > datetime.timedelta(days=fe.ANCHOR_GAP_DAYS):

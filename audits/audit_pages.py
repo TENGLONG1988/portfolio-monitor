@@ -160,6 +160,43 @@ def audit(pages, st, rf):
     return F
 
 
+def _audit_page_cache_guards():
+    """磁盘快照版本指纹 / 刷新失败可见 / ETag 确定性的可证伪自检。"""
+    import shutil
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="pm_page_cache_audit_")
+    old_dir = server._PAGE_CACHE_DIR
+    try:
+        server._PAGE_CACHE_DIR = tmp
+        rev = server._PAGE_REV
+        assert rev and server._render_rev() == rev, "渲染指纹与持久化指纹不一致"
+        base = os.path.join(tmp, "perm-regime")
+        cache = server._PAGE_CACHES["/perm-regime"]
+        cache.clear()
+        open(base + ".html", "wb").write(b"<html>OLD</html>")
+        with open(base + ".meta.json", "w") as f:
+            json.dump({"etag": 'W/"old"', "rev": "0" * 16}, f)
+        assert server._preload_disk_pages() == 0 and cache.peek() is None, "跨版本旧快照未被弃用"
+        assert not os.path.exists(base + ".html"), "跨版本旧快照未清除"
+        open(base + ".html", "wb").write(b"<html>OK</html>")
+        with open(base + ".meta.json", "w") as f:
+            json.dump({"etag": 'W/"ok"', "rev": rev}, f)
+        assert server._preload_disk_pages() == 1 and cache.peek()[0] == b"<html>OK</html>", "同版本快照未加载"
+        c = server.TTLCache(ttl=0)
+        c.seed((b"old", None, 'W/"old"'), ts=0)
+        assert c.get_swr(lambda: (_ for _ in ()).throw(RuntimeError("boom")))[0] == b"old"
+        assert "boom" in (c.last_error() or {}).get("error", ""), "后台刷新异常被静默吞掉"
+        e1 = server._render_page_bytes("/permanent")[2]
+        e2 = server._render_page_bytes("/permanent")[2]
+        assert e1 == e2, "同数据页面 ETag 抖动: {} != {}".format(e1, e2)
+        meta = json.load(open(os.path.join(tmp, "permanent.meta.json")))
+        assert meta.get("rev") == rev, "持久化快照缺当前版本指纹"
+        return True
+    finally:
+        server._PAGE_CACHE_DIR = old_dir
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     pages, st, rf = build()
     F = audit(pages, st, rf)
@@ -206,5 +243,7 @@ if __name__ == "__main__":
     x["/basis"] = x["/basis"][:mm.start(2)] + json.dumps(pl, ensure_ascii=False, separators=(",", ":")) + x["/basis"][mm.end(2):]
     ok &= expect("BASIS", x)
 
+    ok &= _audit_page_cache_guards()
+    print("=== 页面缓存门禁 ===", "PASS" if ok else "FAIL")
     print("=== 验证器自证 ===", "PASS" if ok and not F else "FAIL")
     sys.exit(0 if ok and not F else 1)

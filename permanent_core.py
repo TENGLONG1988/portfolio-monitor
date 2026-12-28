@@ -365,8 +365,11 @@ def _chart_payload(series, iv_series=None):
                        "dev": round(e["dev"], 2),
                        "unit": "%" if e.get("mode") == "rel" else "pp",
                        "s": [[round(x["w"], 2), round(x["r"], 2)] for x in e["snap"]]})
+        # 固定精度序列化：消除浮点累加末位抖动导致的页面 ETag 不稳定（不影响展示精度）
         lines.append({"key": key, "label": label, "color": color, "dash": dash,
-                      "width": width, "v": vals, "ev": ev})
+                      "width": width,
+                      "v": [round(x, 9) if isinstance(x, (int, float)) else x for x in vals],
+                      "ev": ev})
     if iv_series:
         # IV+动量双因子曲线对齐到主序列日期；缺失点用 None（图表跳过）
         imap = dict(zip(iv_series["dates"], iv_series["values"]))

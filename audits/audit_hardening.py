@@ -358,6 +358,24 @@ def main():
         _nz = 0.0
     assert math.copysign(1.0, _nz) > 0 and "{:+.2f}".format(_nz) == "+0.00"
     print("  [PASS] P2 DEPLOY_PREP_ROUNDTRIP_AND_NO_NEG_ZERO")
+
+    # P0-5: 三态门禁契约可证伪（环境性豁免不得掩盖 FAIL 或白名单外 SKIP，strict 下任何 SKIP 必红）
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("run_all_gate", os.path.join(PROJ, "audits", "run_all.py"))
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    n = len(gate.SCRIPTS)
+    ws = ("audit_newgen.py", "audit_dividend.py", "audit_regime_switch.py")
+    assert gate.decide([x for x in gate.SCRIPTS if x not in ws], ws, [], n,
+                       strict=True, env_skip=ws, quiet=True) == 1, "strict 下豁免不得放行"
+    assert gate.decide([x for x in gate.SCRIPTS if x not in ws], ws, [], n,
+                       strict=False, env_skip=ws[:1], quiet=True) == 2, "白名单外 SKIP 不得放行"
+    assert gate.decide([x for x in gate.SCRIPTS if x not in ws], ws, [], n,
+                       strict=False, env_skip=ws, quiet=True) == 0, "环境性豁免未生效"
+    assert gate.decide([x for x in gate.SCRIPTS if x != "audit_dual.py"], [], ["audit_dual.py"], n,
+                       strict=False, env_skip=ws, quiet=True) == 1, "FAIL 不得被豁免"
+    assert gate.decide(gate.SCRIPTS, [], [], n, strict=True, quiet=True) == 0, "全绿误判"
+    print("  [PASS] P0-5 AUDIT_THREE_STATE_CONTRACT_FALSIFIABLE")
     print("=== P0/P1/P2 HARDENING AUDIT: PASS ===")
 
 

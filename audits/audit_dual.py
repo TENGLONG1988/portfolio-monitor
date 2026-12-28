@@ -114,6 +114,7 @@ def _indep_simulate(cache_k, prefix, dates):
     slip = fe.SLIPPAGE_PTS
     mrate = rfc.MARGIN_RATE
     cum, fee_total, n_rolls = 0.0, 0.0, 0
+    liq_intraday_days, liq_close_only_days = 0, 0
     pos, cur_exp, prev_close = None, None, None
     cash0 = None
     liquidated = False
@@ -136,6 +137,10 @@ def _indep_simulate(cache_k, prefix, dates):
             px = fe._close_of(raw_bar)
             px_low = fe._low_of(raw_bar)
             if px is not None:
+                if isinstance(raw_bar, dict) and raw_bar.get("l") is not None:
+                    liq_intraday_days += 1
+                else:
+                    liq_close_only_days += 1
                 if px_low is not None and px_low < px:
                     cum_low = cum + (px_low - prev_close) * mult
                     eq_low = cash0 + cum_low - fee_total
@@ -174,7 +179,7 @@ def _indep_simulate(cache_k, prefix, dates):
                     n_rolls += 1
                     pos, cur_exp, prev_close = nxt, meta[nxt], npx
         vals.append((cash0 + cum - fee_total) / cash0 * 100.0)
-    return vals, fee_total, n_rolls
+    return vals, fee_total, n_rolls, liq_intraday_days, liq_close_only_days
 
 
 def _indep_ic_min(cache, ic_dates):
@@ -459,6 +464,23 @@ def _run_intraday_low_unit_check():
     assert r_ohlc["liquidated"] is True and r_ohlc["liq_basis"] == "intraday_low", f"OHLC 盘中低价未强平: {r_ohlc}"
     assert r_close["liquidated"] is False and r_close["liq_basis"] == "close_only", f"纯收盘口径标记错误: {r_close}"
 
+    # 混合口径可证伪：局部 OHLC 不得冒称全历史 intraday_low
+    ds3 = ["2025-01-02", "2025-01-03", "2025-01-06"]
+    fut_mixed = {"IC2503": {
+        "2025-01-02": {"o": 5000.0, "h": 5020.0, "l": 4980.0, "c": 5000.0},
+        "2025-01-03": {"o": 4980.0, "h": 4990.0, "l": 4970.0, "c": 4990.0},
+        "2025-01-06": 4995.0,
+    }}
+    r_mixed = fe.simulate_roll(fut_mixed, meta, ds3, mult=200.0, mode="term_slope", spot=spot,
+                               initial_cash=500000.0, maint_margin_rate=0.12, slippage_pts=0.0, fee_rate=0.0)
+    assert (r_mixed["liq_basis"] == "mixed" and r_mixed["liq_intraday_days"] == 1
+            and r_mixed["liq_close_only_days"] == 1), f"混合口径失真: {r_mixed}"
+    fut_mixed["IC2503"]["2025-01-03"] = 4990.0
+    r_no_low = fe.simulate_roll(fut_mixed, meta, ds3, mult=200.0, mode="term_slope", spot=spot,
+                                initial_cash=500000.0, maint_margin_rate=0.12, slippage_pts=0.0, fee_rate=0.0)
+    assert (r_no_low["liq_basis"] == "close_only" and r_no_low["liq_intraday_days"] == 0
+            and r_no_low["liq_close_only_days"] == 2), f"移除 OHLC 后未变红: {r_no_low}"
+
 
 def build():
     allow_net = os.environ.get("AUDIT_ALLOW_NETWORK") == "1"
@@ -600,6 +622,16 @@ def _audit_independent(d):
         indep_val_cut = _indep_ic_min_val(cache_cut_ic, ic_dates[:cut_ic])
         if max(abs(indep_val_cut[i] - page_val[i]) for i in range(cut_ic)) > 1e-6:
             bad("TOPVALCAUSAL", "IC_MIN_VAL 截断 %d 点出现未来函数漂移" % cut_ic)
+        _, _, _, top_low, top_close = _indep_simulate(cache["IC"], "IC", ic_dates)
+        exp_top_basis = fe.liq_basis_of(top_low, top_close)
+        if (int(ic_top.get("liq_intraday_days_1x", -1)) != top_low
+                or int(ic_top.get("liq_close_only_days_1x", -1)) != top_close):
+            bad("TOPLIQBASISCNT", "顶部强平口径天数失真: 页面 %s/%s != 独立复算 %d/%d" % (
+                ic_top.get("liq_intraday_days_1x"), ic_top.get("liq_close_only_days_1x"),
+                top_low, top_close))
+        if ic_top.get("liq_basis_1x") != exp_top_basis:
+            bad("TOPLIQBASIS", "顶部强平口径标签失真: 页面 %s != 独立复算 %s" % (
+                ic_top.get("liq_basis_1x"), exp_top_basis))
 
     for k in ORDER:
         fut = cache[k]["fut"]
@@ -609,8 +641,18 @@ def _audit_independent(d):
         if not far_live:
             bad("FRESH", "%s 在 %s 缺 60 天以上季月合约报价" % (k, dates[-1]))
 
-        vals, fee_total, n_rolls = _indep_simulate(cache[k], k, dates)
-        page_vals = d["lines"][k]["v"]
+        vals, fee_total, n_rolls, ind_low, ind_close = _indep_simulate(cache[k], k, dates)
+        exp_basis = fe.liq_basis_of(ind_low, ind_close)
+        page_line = d["lines"][k]
+        if (int(page_line.get("liq_intraday_days", -1)) != ind_low
+                or int(page_line.get("liq_close_only_days", -1)) != ind_close):
+            bad("LIQBASISCNT", "%s 强平口径天数失真: 页面 %s/%s != 独立复算 %d/%d" % (
+                k, page_line.get("liq_intraday_days"), page_line.get("liq_close_only_days"),
+                ind_low, ind_close))
+        if page_line.get("liq_basis") != exp_basis:
+            bad("LIQBASIS", "%s 强平口径标签失真: 页面 %s != 独立复算 %s" % (
+                k, page_line.get("liq_basis"), exp_basis))
+        page_vals = page_line["v"]
         worst = max(range(len(dates)), key=lambda i: abs(vals[i] - page_vals[i]))
         if abs(vals[worst] - page_vals[worst]) > 0.02:
             bad("RECALC", "%s 独立复算与页面最大差 %.3f%% @ %s" %
@@ -622,7 +664,7 @@ def _audit_independent(d):
 
         cut = min(600, len(dates) - 50)
         cache_cut_k = _truncate_cache(cache, dates[cut - 1])[k]
-        vals_cut, _, _ = _indep_simulate(cache_cut_k, k, dates[:cut])
+        vals_cut, _, _, _, _ = _indep_simulate(cache_cut_k, k, dates[:cut])
         diff_cut = max(abs(vals_cut[i] - page_vals[i]) for i in range(cut))
         if diff_cut > 1e-6:
             bad("CAUSAL", "%s 截断 %d 点出现未来函数漂移 %.6f" % (k, cut, diff_cut))
@@ -705,6 +747,16 @@ if __name__ == "__main__":
     ok &= expect("TOPORDER", audit(d, h16, deep=False))
     d17 = copy.deepcopy(d); d17["ic_top"]["lines"]["IC_MIN_VAL"]["v"][-1] += 20
     ok &= expect("TOPVALRECALC", audit(d17, html))
+    def _other_basis(b):
+        return "close_only" if b != "close_only" else "intraday_low"
+    d18 = copy.deepcopy(d); d18["lines"]["IC"]["liq_basis"] = _other_basis(d18["lines"]["IC"]["liq_basis"])
+    ok &= expect("LIQBASIS", _audit_independent(d18))
+    d18b = copy.deepcopy(d); d18b["lines"]["IC"]["liq_intraday_days"] = 0
+    ok &= expect("LIQBASISCNT", _audit_independent(d18b))
+    d19 = copy.deepcopy(d); d19["ic_top"]["liq_basis_1x"] = _other_basis(d19["ic_top"]["liq_basis_1x"])
+    ok &= expect("TOPLIQBASIS", _audit_independent(d19))
+    d20 = copy.deepcopy(d); d20["ic_top"]["liq_intraday_days_1x"] = 0
+    ok &= expect("TOPLIQBASISCNT", _audit_independent(d20))
 
     print("=== 验证器自证 ===", "PASS" if ok and not F else "FAIL")
     sys.exit(0 if ok and not F else 1)

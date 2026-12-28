@@ -13,6 +13,10 @@ jobs:
     env:
       PORTFOLIO_ALLOW_SAMPLE_SNAPSHOT: "1"
       DATA_DIR: /tmp/portfolio_ci_data
+      # 干净 checkout 不含 gitignore 的 325MB 持久股息缓存与真实 snapshot.json，
+      # 这三项真实缓存 E2E 由三态门禁显式标 SKIP_NO_DATA（输出 INCOMPLETE，绝不宣称 ALL PASSED）；
+      # 任何 FAIL 或白名单外 SKIP（含外部行情源抖动）仍必红；本地/上线 --strict 仍要求 17/17 全绿。
+      AUDIT_ENV_SKIP: "audit_newgen.py,audit_dividend.py,audit_regime_switch.py"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

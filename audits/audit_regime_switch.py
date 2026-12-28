@@ -404,8 +404,9 @@ def run_real_cache_e2e_audit():
     cut_date = dates[cut - 1]
     div = dc.compute()
     perm_navs = pc._fetch_all()
-    ic_data = fe.fetch_product("IC")
-    ext_spot = fe.fetch_index(fe.SPECS["IC"]["index"], rs.EXT_SPOT_START)
+    roll_cache = rfc._load_cache() or {}
+    ic_data = (roll_cache.get("IC") or {}) if (roll_cache.get("IC") or {}).get("fut") else fe.fetch_product("IC")
+    ext_spot = roll_cache.get("ic_spot_ext_5y") or fe.fetch_index(fe.SPECS["IC"]["index"], rs.EXT_SPOT_START)
     assert div and perm_navs and ic_data and ext_spot, "regime 截断审计底层数据缺失，禁止静默通过"
 
     fut_cut = {

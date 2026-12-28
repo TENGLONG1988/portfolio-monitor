@@ -606,6 +606,22 @@ def render_html(results, store, mgr=None, active="/", stale=None, ng=None, ops=N
 _PAGE_TTL = 300
 _PAGE_CACHES = {p: TTLCache(ttl=_PAGE_TTL) for p in _PAGE_NAMES}
 _PAGE_CACHE_DIR = data_path(".page_cache", base_dir=BASE)
+
+
+def _render_rev():
+    """由全部根目录源码派生快照指纹：版本一变，旧磁盘快照自动失效，禁止写死版本或日期。"""
+    h = hashlib.sha256()
+    for name in sorted(os.listdir(BASE)):
+        if name.endswith(".py"):
+            try:
+                with open(os.path.join(BASE, name), "rb") as f:
+                    h.update(f.read())
+            except OSError:
+                h.update(name.encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+_PAGE_REV = _render_rev()
 _PAGE_SLUGS = {
     "/": "index",
     "/permanent": "permanent",
@@ -631,16 +647,26 @@ def _persist_page(path, raw, gz, etag):
     atomic_write_bytes(base + ".html", raw)
     if gz is not None:
         atomic_write_bytes(base + ".html.gz", gz)
-    atomic_write_json(base + ".meta.json", {"etag": etag, "ts": time.time(), "size": len(raw)})
+    atomic_write_json(base + ".meta.json", {"etag": etag, "ts": time.time(), "size": len(raw),
+                                            "rev": _PAGE_REV})
 
 
 def _preload_disk_pages():
-    """启动时预加载磁盘页面快照到内存（ts=0 以便首次访问瞬时返回并触发后台保鲜）。"""
+    """启动时预加载同版本磁盘页面快照（ts=0 触发后台保鲜）；跨版本旧快照一律弃用并清除。"""
     loaded = 0
     for path, slug in _PAGE_SLUGS.items():
         base = os.path.join(_PAGE_CACHE_DIR, slug)
         meta = read_json(base + ".meta.json")
         if not isinstance(meta, dict):
+            continue
+        if meta.get("rev") != _PAGE_REV:
+            _logger.info("discard stale page snapshot path=%s meta_rev=%s rev=%s",
+                         slug, meta.get("rev"), _PAGE_REV)
+            for suffix in (".html", ".html.gz", ".meta.json"):
+                try:
+                    os.remove(base + suffix)
+                except OSError:
+                    pass
             continue
         try:
             with open(base + ".html", "rb") as f:
@@ -658,6 +684,20 @@ def _preload_disk_pages():
         except Exception:
             continue
     return loaded
+
+
+def page_cache_status():
+    """页面缓存新鲜度与最近一次刷新异常（失败保留旧值但不再静默）。"""
+    pages = {}
+    for p in _PAGE_NAMES:
+        c = _PAGE_CACHES[p]
+        v = c.peek()
+        pages[p] = {
+            "fresh": c.get() is not None,
+            "etag": v[2] if (v and len(v) > 2) else None,
+            "last_error": c.last_error(),
+        }
+    return {"rev": _PAGE_REV, "pages": pages}
 
 
 def _mgr_snapshot(cached_only=False):
@@ -846,6 +886,7 @@ class Handler(BaseHTTPRequestHandler):
                            "combos": len(COMBO_NAMES),
                            "sample_snapshot": _USING_SAMPLE_SNAPSHOT,
                            "circuit_breakers": circuit_breaker_status(),
+                           "page_cache": page_cache_status(),
                        }).encode("utf-8"))
             return
         if path == "/ops-healthz":
@@ -1047,6 +1088,7 @@ def _warmup_all():
             get_page_cached(p, force=True, include_slow=include_slow)
             return True
         except Exception as exc:
+            _PAGE_CACHES[p]._record_error(exc)
             print("warmup {} failed: {}".format(p, exc), flush=True)
             return False
 

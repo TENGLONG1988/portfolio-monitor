@@ -212,6 +212,20 @@ def _has_ohlc_low(fut_map):
     return False
 
 
+def _has_day_low(val):
+    """单日行情是否真有盘中最低价（否则只能用收盘价做强平检查）。"""
+    return isinstance(val, dict) and val.get("l") is not None
+
+
+def liq_basis_of(intraday_low_days, close_only_days):
+    """强平口径必须由实际盯市日逐日派生，禁止局部 OHLC 冒称全历史盘中口径。"""
+    if intraday_low_days > 0 and close_only_days > 0:
+        return "mixed"
+    if intraday_low_days > 0:
+        return "intraday_low"
+    return "close_only"
+
+
 def close_map(fut_or_bars):
     """把 {code: {date: close | {o,h,l,c,...}}} 归一化为 {code: {date: float}}。"""
     out = {}
@@ -415,8 +429,8 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
     stale_dates = []
 
     roll_lead = early_days if mode == "term_slope" else roll_lead_days
-    has_ohlc_low = _has_ohlc_low(fut)
-    liq_basis = "intraday_low" if has_ohlc_low else "close_only"
+    liq_intraday_days = 0
+    liq_close_only_days = 0
 
     def _pick(d, dd, cur_code, sig_d=None):
         if mode == "term_slope":
@@ -472,6 +486,10 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
         px_pos = _close_of(raw_pos)
         if px_pos is not None:
             cur_consec_stale = 0
+            if _has_day_low(raw_pos):
+                liq_intraday_days += 1
+            else:
+                liq_close_only_days += 1
             px_low = _low_of(raw_pos)
             # 1) 盘中最低价维持保证金强平检查（缓存含 OHLC low 时生效，杜绝盘中穿仓收盘拉回掩盖）
             if initial_cash is not None and maint_margin_rate > 0 and px_low is not None and px_low < px_pos:
@@ -553,7 +571,9 @@ def simulate_roll(fut, meta, dates, near_map=None, far_map=None, q_map=None, mul
         "holdings": holdings_eod,
         "liquidated": liquidated,
         "liquidated_date": liquidated_date,
-        "liq_basis": liq_basis,
+        "liq_basis": liq_basis_of(liq_intraday_days, liq_close_only_days),
+        "liq_intraday_days": liq_intraday_days,
+        "liq_close_only_days": liq_close_only_days,
         "stale_pos_days": stale_pos_days,
         "max_consec_stale_days": max_consec_stale_days,
         "tail_consec_stale_days": cur_consec_stale,
