@@ -43,10 +43,44 @@ ROLL_WINDOW = 5         # 换月窗口期：近月到期前 N 个自然日
 _CACHE = TTLCache(ttl=1800)
 
 
+def _is_full_bar(val):
+    return isinstance(val, dict) and "c" in val and "p" in val
+
+
+def _load_roll_ic():
+    """从 .roll_futures_cache.json 读取 IC 全量 OHLC+持仓量与现货（单一事实源优先复用）。"""
+    rc = read_json(ROLL_CACHE_FILE)
+    if not isinstance(rc, dict):
+        return {}, {}, 0.0
+    ic = rc.get("IC")
+    if not isinstance(ic, dict):
+        return {}, {}, 0.0
+    fut = ic.get("fut") if isinstance(ic.get("fut"), dict) else {}
+    spot = ic.get("spot") if isinstance(ic.get("spot"), dict) else {}
+    full_bars = {}
+    for code, rows in fut.items():
+        if not isinstance(rows, dict):
+            continue
+        good = {d: v for d, v in rows.items() if _is_full_bar(v)}
+        if good:
+            full_bars[code] = good
+    try:
+        mtime = os.path.getmtime(ROLL_CACHE_FILE)
+    except OSError:
+        mtime = 0.0
+    return full_bars, dict(spot), mtime
+
+
 def _load_bars_and_spot():
     d = read_json(BARS_CACHE_FILE)
-    bars = d.get("bars") if isinstance(d, dict) and isinstance(d.get("bars"), dict) else {}
-    spot = d.get("spot") if isinstance(d, dict) and isinstance(d.get("spot"), dict) else {}
+    bars = {c: dict(r) for c, r in (d.get("bars") or {}).items() if isinstance(r, dict)} if isinstance(d, dict) else {}
+    spot = dict(d.get("spot")) if isinstance(d, dict) and isinstance(d.get("spot"), dict) else {}
+    r_bars, r_spot, _ = _load_roll_ic()
+    for code, rows in r_bars.items():
+        dst = bars.setdefault(code, {})
+        dst.update(rows)
+    if r_spot:
+        spot.update(r_spot)
     if not spot:
         legacy = read_json(LEGACY_IC_CACHE)
         if isinstance(legacy, dict) and isinstance(legacy.get("spot"), dict):
@@ -55,7 +89,14 @@ def _load_bars_and_spot():
 
 
 def _fetch_all():
+    import time as _time
     cached_bars, cached_spot = _load_bars_and_spot()
+    r_bars, r_spot, r_mtime = _load_roll_ic()
+    # 若滚期指缓存刚刚刷新（TTL 内）且已包含完整 IC OHLC+OI 与现货，直接复用，避免重复打新浪/腾讯接口
+    if (r_mtime and (_time.time() - r_mtime) <= 1800
+            and len(r_bars) >= 20 and len(r_spot) >= 20
+            and len(cached_bars) >= 20 and len(cached_spot) >= 20):
+        return cached_bars, cached_spot
     prod = fe.fetch_product("IC", cached_fut=cached_bars,
                             cached_spot=cached_spot, full=True, max_workers=6)
     if not prod:

@@ -15,8 +15,11 @@
 import datetime
 import html as _html
 import json
+import logging
 import os
 import time
+
+_logger = logging.getLogger("portfolio.combo_bt")
 from concurrent.futures import ThreadPoolExecutor
 
 import monitor_core as mc
@@ -158,16 +161,16 @@ def _fetch_codes(codes):
             inc = pc.fetch_incremental_codes(existing_std, navs)
             navs.update(inc)
             updated = True
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.warning("incremental std nav fetch failed: %s", exc)
 
     # 2. 已有货币基金：逐只增量更新
     for c in existing_mmf:
         try:
             navs[c] = _fetch_mmf_incremental(c, navs[c])
             updated = True
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.warning("incremental mmf nav fetch failed code=%s err=%s", c, exc)
 
     # 3. 缺失基金：并发拉取全量历史（单只异常隔离）
     if missing:

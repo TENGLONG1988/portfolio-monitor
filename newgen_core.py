@@ -186,7 +186,9 @@ def chart_payload(series):
                        "unit": "%" if e.get("mode") == "rel" else "pp",
                        "s": [[round(x["w"], 2), round(x["r"], 2)] for x in e["snap"]]})
         lines.append({"key": key, "label": label, "color": color, "dash": dash,
-                      "width": width, "v": vals, "ev": ev})
+                      "width": width,
+                      "v": [round(x, 9) if isinstance(x, (int, float)) else x for x in vals],
+                      "ev": ev})
     return json.dumps({"d": series["dates"], "legs": legs, "lines": lines},
                       separators=(",", ":"), ensure_ascii=False)
 

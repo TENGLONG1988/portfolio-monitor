@@ -354,6 +354,8 @@ def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
     span_leg_navs = {}
     cycle_reports = []
     any_liq = False
+    liq_intraday_total = 0
+    liq_close_total = 0
     for sp_idx, (i_ent, i_ext, closed, ent_ev, ext_ev) in enumerate(offense_spans):
         d_ent, d_ext = dates[i_ent], dates[i_ext]
         leg_mdd = None
@@ -368,6 +370,8 @@ def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
                 leg_mdd = round(leg_res["stats"]["mdd"], 1)
                 leg_draws = leg_res["l1_draws"]
                 leg_max_risk = round(leg_res["max_risk_deg"], 1)
+                liq_intraday_total += int(leg_res.get("liq_intraday_days", 0))
+                liq_close_total += int(leg_res.get("liq_close_only_days", 0))
                 if leg_res.get("liquidated"):
                     any_liq = True
         if sp_idx not in span_leg_navs:
@@ -457,6 +461,9 @@ def simulate_regime_switch(dates, spot_map, div_nav_map, dual_nav_map,
             "wins": wins,
             "total": len(cycle_reports),
         },
+        "liq_basis": fe.liq_basis_of(liq_intraday_total, liq_close_total),
+        "liq_intraday_days": liq_intraday_total,
+        "liq_close_only_days": liq_close_total,
         "pending_signal": pending_ev,
         "regime_path": regime_path,
         "offense_pct": round(offense_days / max(1, n) * 100.0, 1),
@@ -644,6 +651,8 @@ def simulate_dividend_enhance_2x(
     max_risk_all = 0.0
     total_draws = 0
     any_liq = False
+    liq_intraday_total = 0
+    liq_close_total = 0
     min_perm_all = 100.0
     seg_meta = []
 
@@ -707,6 +716,8 @@ def simulate_dividend_enhance_2x(
                 dr = int(leg_res.get("l1_draws", 0))
                 mp = float(leg_res.get("min_perm_ratio", 100.0))
                 lq = bool(leg_res.get("liquidated", False))
+                liq_intraday_total += int(leg_res.get("liq_intraday_days", 0))
+                liq_close_total += int(leg_res.get("liq_close_only_days", 0))
                 max_risk_all = max(max_risk_all, mr)
                 total_draws += dr
                 min_perm_all = min(min_perm_all, mp)
@@ -818,6 +829,9 @@ def simulate_dividend_enhance_2x(
             "l1_draws": total_draws,
             "min_perm_ratio": round(min_perm_all, 1),
             "liquidated": any_liq,
+            "liq_basis": fe.liq_basis_of(liq_intraday_total, liq_close_total),
+            "liq_intraday_days": liq_intraday_total,
+            "liq_close_only_days": liq_close_total,
             "panic_triggers": panic_triggers,
         },
         "latest": {
@@ -968,6 +982,9 @@ def _compute_uncached():
         "l1_draws": dual_res["l1_draws"],
         "recycles": dual_res["recycles"],
         "liquidated": dual_res["liquidated"],
+        "liq_basis": dual_res.get("liq_basis", "close_only"),
+        "liq_intraday_days": dual_res.get("liq_intraday_days", 0),
+        "liq_close_only_days": dual_res.get("liq_close_only_days", 0),
         "stale_pos_days": dual_res.get("stale_pos_days", 0),
     }
     if sim_2x:
@@ -1322,10 +1339,15 @@ def render_block(series):
         "持有满 20 日后若真 5 年分位站上 <b>≥ 65%</b> 则开启右侧止盈开关，此后收盘跌破 <b>MA60</b> 切回红利 2.0。"
         "防守⇄进攻扣 <b>0.50%</b> 双边摩擦，<b>1.7× 两档方案</b>在进攻态内按连续 5 日站上/跌破 MA60 对称升降档（档内摩擦 0.20%，并绑定偏离 MA200 ≥+30% 武装后破 MA20 急跌阀门）。"
         "资金分层与整数手铁律：按 <code>floor(实时总权益 × 目标杠杆 / 单手IC)</code> 定仓；<b>0→1 首手容差</b>：当 <code>floor=0</code> 但 <code>单手IC / 总权益 ≤ 1.5×</code>（多手带降档上限 1.7×，单手无降档留 0.2× 缓冲；如 70–100 万低谷遇 100–135 万/手 IC）允许开 <b>1 手</b>，≥1 手后严格 floor 绝不超配；"
-        "常规多手 1.0× 建议 ≥150 万，1.7× 两档建议 ≥250 万且顶部放行门通过（含 MDD ≥ -35% 与零强平）后启用。注：网页曲线为连续杠杆与收盘盯市口径（盘中瞬时插针未建模），实盘由作战中心按 floor() 输出整数手指令。{wn}。"
+        "常规多手 1.0× 建议 ≥150 万，1.7× 两档建议 ≥250 万且顶部放行门通过（含 MDD ≥ -35% 与零强平）后启用。注：网页曲线为连续杠杆与{liq_lbl}，实盘由作战中心按 floor() 输出整数手指令。{wn}。"
     ).format(
         start=series["start"], end=series["end"], pts=series["points"],
         dp=series["defense_pct"], mrd=dm["max_risk_deg"], st=dm.get("stale_pos_days", 0),
+        liq_lbl=fe.liq_basis_label(
+            series.get("liq_basis", dm.get("liq_basis", "close_only")),
+            series.get("liq_intraday_days", dm.get("liq_intraday_days", 0)),
+            series.get("liq_close_only_days", dm.get("liq_close_only_days", 0)),
+        ),
         wn=win_note,
     )
 

@@ -15,8 +15,11 @@
 import datetime
 import html as _html
 import json
+import logging
 import os
 import threading
+
+_logger = logging.getLogger("portfolio.ops_center")
 
 from cache_io import atomic_write_json, data_path, read_json
 
@@ -857,8 +860,8 @@ def merge_history(new_records, history_file=HISTORY_FILE, max_items=MAX_HISTORY)
         if changed or (not os.path.exists(history_file) and merged):
             try:
                 atomic_write_json(history_file, merged)
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.warning("persist ops history failed path=%s err=%s", history_file, exc)
         return merged
 
 

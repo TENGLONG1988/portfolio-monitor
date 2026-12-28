@@ -480,6 +480,10 @@ def _run_intraday_low_unit_check():
                                 initial_cash=500000.0, maint_margin_rate=0.12, slippage_pts=0.0, fee_rate=0.0)
     assert (r_no_low["liq_basis"] == "close_only" and r_no_low["liq_intraday_days"] == 0
             and r_no_low["liq_close_only_days"] == 2), f"移除 OHLC 后未变红: {r_no_low}"
+    assert not hasattr(fe, "_has_ohlc_low"), "旧局部命中函数 _has_ohlc_low 应已清除"
+    assert "盘中最低价" in fe.liq_basis_label("intraday_low", 10, 0)
+    assert "混合口径" in fe.liq_basis_label("mixed", 3, 7)
+    assert "收盘盯市" in fe.liq_basis_label("close_only", 0, 5)
 
 
 def build():
@@ -632,6 +636,15 @@ def _audit_independent(d):
         if ic_top.get("liq_basis_1x") != exp_top_basis:
             bad("TOPLIQBASIS", "顶部强平口径标签失真: 页面 %s != 独立复算 %s" % (
                 ic_top.get("liq_basis_1x"), exp_top_basis))
+        for lk in ("IC_1X", "IC_MIN", "IC_MIN_VAL"):
+            ln = ic_top["lines"].get(lk) or {}
+            ld_i = int(ln.get("liq_intraday_days", -1))
+            ld_c = int(ln.get("liq_close_only_days", -1))
+            if ld_i < 0 or ld_c < 0 or (ld_i + ld_c) <= 0:
+                bad("TOPLIQBASISCNT", "%s 缺少有效强平口径持仓日计数: %s/%s" % (lk, ld_i, ld_c))
+            elif ln.get("liq_basis") != fe.liq_basis_of(ld_i, ld_c):
+                bad("TOPLIQBASIS", "%s 强平口径标签与计数不一致: %s != %s" % (
+                    lk, ln.get("liq_basis"), fe.liq_basis_of(ld_i, ld_c)))
 
     for k in ORDER:
         fut = cache[k]["fut"]
@@ -757,6 +770,8 @@ if __name__ == "__main__":
     ok &= expect("TOPLIQBASIS", _audit_independent(d19))
     d20 = copy.deepcopy(d); d20["ic_top"]["liq_intraday_days_1x"] = 0
     ok &= expect("TOPLIQBASISCNT", _audit_independent(d20))
+    d21 = copy.deepcopy(d); d21["ic_top"]["lines"]["IC_MIN"]["liq_basis"] = _other_basis(d21["ic_top"]["lines"]["IC_MIN"]["liq_basis"])
+    ok &= expect("TOPLIQBASIS", _audit_independent(d21))
 
     print("=== 验证器自证 ===", "PASS" if ok and not F else "FAIL")
     sys.exit(0 if ok and not F else 1)
