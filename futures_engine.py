@@ -202,16 +202,6 @@ def _low_of(val):
     return val
 
 
-def _has_ohlc_low(fut_map):
-    for rows in (fut_map or {}).values():
-        if not isinstance(rows, dict):
-            continue
-        for v in rows.values():
-            if isinstance(v, dict) and "l" in v:
-                return True
-    return False
-
-
 def _has_day_low(val):
     """单日行情是否真有盘中最低价（否则只能用收盘价做强平检查）。"""
     return isinstance(val, dict) and val.get("l") is not None
@@ -224,6 +214,19 @@ def liq_basis_of(intraday_low_days, close_only_days):
     if intraday_low_days > 0:
         return "intraday_low"
     return "close_only"
+
+
+def liq_basis_label(basis, intraday_days=0, close_only_days=0, short=False):
+    """把真实逐日统计的强平口径渲染为前端展示文案，杜绝写死口径。"""
+    b = basis or liq_basis_of(intraday_days, close_only_days)
+    if b == "intraday_low":
+        return "盘中低价口径" if short else "盘中最低价口径（全周期 {} 个持仓日均含盘中低价）".format(int(intraday_days))
+    if b == "mixed":
+        return ("混合口径({}/{}日)".format(int(intraday_days), int(close_only_days))
+                if short else "混合口径（盘中低价 {} 日 / 仅收盘 {} 日）".format(int(intraday_days), int(close_only_days)))
+    return ("收盘口径" if short else
+            "收盘盯市口径（仅收盘 {} 日，不含盘中瞬时插针）".format(int(close_only_days))
+            if int(close_only_days) > 0 else "收盘盯市口径（不含盘中瞬时插针）")
 
 
 def close_map(fut_or_bars):

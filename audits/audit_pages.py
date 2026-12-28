@@ -186,11 +186,64 @@ def _audit_page_cache_guards():
         c.seed((b"old", None, 'W/"old"'), ts=0)
         assert c.get_swr(lambda: (_ for _ in ()).throw(RuntimeError("boom")))[0] == b"old"
         assert "boom" in (c.last_error() or {}).get("error", ""), "后台刷新异常被静默吞掉"
-        e1 = server._render_page_bytes("/permanent")[2]
-        e2 = server._render_page_bytes("/permanent")[2]
-        assert e1 == e2, "同数据页面 ETag 抖动: {} != {}".format(e1, e2)
+        # 静态入库数据变更必须触发 _render_rev() 变更，杜绝改 JSON 仍复用旧快照
+        rev_tmp = tempfile.mkdtemp(prefix="pm_rev_audit_")
+        old_base = server.BASE
+        try:
+            open(os.path.join(rev_tmp, "a.py"), "w").write("x = 1\n")
+            open(os.path.join(rev_tmp, "usd_bond_views.json"), "w").write('{"v":1}')
+            server.BASE = rev_tmp
+            r_before = server._render_rev()
+            open(os.path.join(rev_tmp, "usd_bond_views.json"), "w").write('{"v":2}')
+            r_after = server._render_rev()
+            assert r_before != r_after, "修改入库 JSON 未刷新 _render_rev()"
+        finally:
+            server.BASE = old_base
+            shutil.rmtree(rev_tmp, ignore_errors=True)
+
+        # _safe_call 异常必须可观测并在恢复后自动清除
+        assert server._safe_call(lambda: (_ for _ in ()).throw(RuntimeError("ops-boom")), "audit_probe") is None
+        assert "ops-boom" in (server.ops_errors_status().get("audit_probe") or {}).get("error", ""), "ops 异常被静默吞掉"
+        assert server._safe_call(lambda: 42, "audit_probe") == 42
+        assert "audit_probe" not in server.ops_errors_status(), "ops 恢复后旧异常未清除"
+
+        # 多页同数据 ETag 确定性（覆盖首页 newgen、永久、美元债、基差、滚期指）
+        for ep in ("/", "/permanent", "/usd-bond", "/basis", "/dual"):
+            e1 = server._render_page_bytes(ep, include_slow=False)[2]
+            e2 = server._render_page_bytes(ep, include_slow=False)[2]
+            assert e1 == e2, "同数据页面 {} ETag 抖动: {} != {}".format(ep, e1, e2)
         meta = json.load(open(os.path.join(tmp, "permanent.meta.json")))
         assert meta.get("rev") == rev, "持久化快照缺当前版本指纹"
+
+        # newgen_core._chart_payload 浮点精度固定（9 位）
+        ng_pl = json.loads(newgen_core.chart_payload({
+            "dates": ["2024-01-02"],
+            "legs": [{"code": "000001", "name": "A", "role": "A", "weight": 1.0}],
+            "bands": [],
+            "values_bh": [100.1234567891234],
+            "runs": {},
+        }))
+        assert ng_pl["lines"][0]["v"] == [100.123456789], "newgen 图表浮点未固定精度"
+
+        # basis_core 单一事实源：新鲜 .roll_futures_cache.json 含完整 IC bar 时零重复抓取
+        roll_tmp = os.path.join(tmp, "roll.json")
+        fake_fut = {f"IC24{m:02d}": {f"2024-01-{d:02d}": {"c": 5000.0, "o": 5000.0, "h": 5010.0, "l": 4990.0, "v": 100.0, "p": 1000.0}
+                                     for d in range(1, 22)} for m in range(1, 22)}
+        fake_spot = {f"2024-01-{d:02d}": 5050.0 for d in range(1, 22)}
+        with open(roll_tmp, "w") as f:
+            json.dump({"IC": {"fut": fake_fut, "spot": fake_spot}}, f)
+        old_roll, old_bars, old_fp = basis_core.ROLL_CACHE_FILE, basis_core.BARS_CACHE_FILE, basis_core.fe.fetch_product
+        try:
+            basis_core.ROLL_CACHE_FILE = roll_tmp
+            basis_core.BARS_CACHE_FILE = os.path.join(tmp, "missing_bars.json")
+            basis_core.fe.fetch_product = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("duplicate fetch"))
+            got_bars, got_spot = basis_core._fetch_all()
+            assert len(got_bars) == 21 and len(got_spot) == 21, "basis_core 未复用滚期指缓存"
+        finally:
+            basis_core.ROLL_CACHE_FILE = old_roll
+            basis_core.BARS_CACHE_FILE = old_bars
+            basis_core.fe.fetch_product = old_fp
+
         return True
     finally:
         server._PAGE_CACHE_DIR = old_dir
