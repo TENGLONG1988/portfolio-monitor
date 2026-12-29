@@ -17,6 +17,18 @@ _LOG = logging.getLogger("portfolio.cache_io")
 DEFAULT_UA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 
 
+def parse_int_env(name, default, minimum=0):
+    """安全解析整型环境变量：未设置、空串或非法值均回退 default，并可选裁剪下界。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, val) if minimum is not None else val
+
+
 def get_data_dir(base_dir=None):
     """返回运行期缓存与快照目录：优先读取环境变量 DATA_DIR，未设置时回退到仓库根目录。"""
     env_dir = (os.environ.get("DATA_DIR") or "").strip()
