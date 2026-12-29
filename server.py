@@ -431,7 +431,7 @@ _TIP_CSS = """
 .pf-tip{display:none;position:absolute;z-index:20;background:var(--glass);
 border:1px solid var(--line-strong);border-top:2px solid var(--futu);border-radius:8px;padding:9px 12px;pointer-events:none;
 box-shadow:var(--shadow-lg);font-size:var(--text-sm);color:var(--strong);
-font-variant-numeric:tabular-nums;line-height:1.65;min-width:186px}
+font-variant-numeric:tabular-nums;line-height:1.65;min-width:186px;max-width:calc(100% - 16px)}
 .pf-tip>div{display:flex;align-items:center;gap:6px;white-space:nowrap}
 .pf-tip>div.pf-tip-d{display:block;color:var(--ink);font:700 var(--text-sm)/1.35 var(--num);margin-bottom:5px;padding-bottom:5px;border-bottom:1px solid var(--line)}
 .pf-tip i{display:inline-block;width:8px;height:8px;border-radius:2px;flex-shrink:0}
