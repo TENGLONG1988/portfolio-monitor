@@ -15,7 +15,30 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from cache_io import parse_int_env
+
+try:
+    from zoneinfo import ZoneInfo
+    _CN_TZ = ZoneInfo("Asia/Shanghai")
+except Exception:
+    _CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
 _STOP = False
+
+
+def _now_cn():
+    """返回 Asia/Shanghai 当前时间（避免 UTC 容器把 16:30 误算为北京时间 00:30）。"""
+    return datetime.datetime.now(tz=_CN_TZ)
+
+
+def _daily_ops_succeeded(results):
+    """仅当关键日更任务（IV 信号与股息率重建）均成功时才标记当日已完成，失败允许下周期重试。"""
+    if not isinstance(results, dict):
+        return False
+    return results.get("iv") == 0 and results.get("dividend") == 0
 
 DIVIDEND_REFRESH_CMD = [
     sys.executable,
@@ -29,7 +52,7 @@ def _run_daily_ops(run_fn=None, div_timeout=None):
     if run_fn is None:
         run_fn = _run
     if div_timeout is None:
-        div_timeout = max(60, int(os.environ.get("DIVIDEND_REFRESH_TIMEOUT_SEC", "1800")))
+        div_timeout = parse_int_env("DIVIDEND_REFRESH_TIMEOUT_SEC", 1800, minimum=60)
     results = {}
     results["iv"] = run_fn([sys.executable, "scripts/update_iv_signals.py"], timeout=600)
     results["dividend"] = run_fn(DIVIDEND_REFRESH_CMD, timeout=div_timeout)
@@ -68,9 +91,9 @@ def main():
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
-    interval = max(60, int(os.environ.get("WATCHDOG_INTERVAL_SEC", "600")))
-    daily_hour = int(os.environ.get("DAILY_OPS_HOUR", "16"))
-    daily_min = int(os.environ.get("DAILY_OPS_MINUTE", "30"))
+    interval = parse_int_env("WATCHDOG_INTERVAL_SEC", 600, minimum=60)
+    daily_hour = min(23, parse_int_env("DAILY_OPS_HOUR", 16, minimum=0))
+    daily_min = min(59, parse_int_env("DAILY_OPS_MINUTE", 30, minimum=0))
     last_daily_date = ""
     last_st_week = ""
 
@@ -82,7 +105,7 @@ def main():
     time.sleep(10)
 
     while not _STOP:
-        now = datetime.datetime.now()
+        now = _now_cn()
         today = now.strftime("%Y-%m-%d")
         week_id = now.strftime("%Y-W%W")
 
@@ -91,8 +114,14 @@ def main():
 
         # 2. 每日盘后：更新 IV 信号 + 股息率全量联网重建 + 原子备份
         if (now.hour, now.minute) >= (daily_hour, daily_min) and last_daily_date != today:
-            _run_daily_ops()
-            last_daily_date = today
+            daily_res = _run_daily_ops()
+            if _daily_ops_succeeded(daily_res):
+                last_daily_date = today
+            else:
+                print(
+                    f"[scheduler] daily_ops incomplete ({daily_res}); will retry next cycle",
+                    flush=True,
+                )
 
         # 3. 每周六刷新 ST 历史时间线
         if now.weekday() == 5 and last_st_week != week_id:
