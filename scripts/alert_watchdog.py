@@ -24,6 +24,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -34,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from cache_io import atomic_write_json, data_path, read_json
+from cache_io import atomic_write_json, data_path, parse_int_env, read_json
 
 STATE_PATH = data_path(".alert_watchdog_state.json", ROOT)
 
@@ -55,15 +56,34 @@ def _redact_secret(text, secret):
     return msg
 
 
+_PLACEHOLDER_PAT = re.compile(r"^<[^>]+>$")
+_PLACEHOLDER_LITERALS = frozenset({
+    "your_bark_key",
+    "your_key_here",
+    "change_me",
+    "replace_me",
+    "placeholder",
+    "todo",
+    "none",
+    "null",
+    "xxx",
+})
+
+
+def _is_placeholder_secret(value):
+    """识别空值或模板占位符（如 <YOUR_BARK_KEY>），避免复制 .env.example 后误发请求。"""
+    s = str(value or "").strip()
+    if not s:
+        return True
+    if _PLACEHOLDER_PAT.match(s):
+        return True
+    if s.lower() in _PLACEHOLDER_LITERALS:
+        return True
+    return False
+
+
 def _parse_int_env(name, default):
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        val = int(raw)
-        return max(0, val)
-    except ValueError:
-        return default
+    return parse_int_env(name, default, minimum=0)
 
 
 def bark_level_for_severity(severity):
@@ -132,7 +152,7 @@ def send_bark_alert(
     未配置 BARK_DEVICE_KEY 时静默跳过；遇到网络/超时/HTTP 错误时记录脱敏日志并返回 ok=False。
     """
     key = (os.environ.get("BARK_DEVICE_KEY", "") if device_key is None else device_key).strip()
-    if not key:
+    if _is_placeholder_secret(key):
         return {"ok": False, "skipped": True, "reason": "disabled", "status": None, "error": ""}
 
     srv = (
@@ -315,7 +335,8 @@ def run_check(
         except Exception:
             probes[key] = None
 
-    effective_bark_key = (os.environ.get("BARK_DEVICE_KEY", "") if bark_device_key is None else bark_device_key).strip()
+    raw_bark_key = (os.environ.get("BARK_DEVICE_KEY", "") if bark_device_key is None else bark_device_key).strip()
+    effective_bark_key = "" if _is_placeholder_secret(raw_bark_key) else raw_bark_key
     effective_bark_server = (
         os.environ.get("BARK_SERVER_URL", DEFAULT_BARK_SERVER_URL)
         if bark_server_url is None
@@ -365,7 +386,7 @@ def run_check(
                 next_state["last_sent_ts"] = now
                 state_dirty = True
             except Exception as exc:
-                webhook_error = f"{type(exc).__name__}: {exc}"
+                webhook_error = _redact_secret(f"{type(exc).__name__}: {exc}", webhook_url)
                 print(f"[alert_watchdog] webhook_failed: {webhook_error}", file=sys.stderr, flush=True)
         elif not in_cooldown and not dry_run:
             next_state["fingerprint"] = fp
@@ -417,7 +438,8 @@ def run_check(
                 send_webhook(webhook_url, webhook_type, title, lines)
                 sent = True
             except Exception as exc:
-                print(f"[alert_watchdog] recovery_webhook_failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                rec_err = _redact_secret(f"{type(exc).__name__}: {exc}", webhook_url)
+                print(f"[alert_watchdog] recovery_webhook_failed: {rec_err}", file=sys.stderr, flush=True)
         if effective_bark_key and not dry_run:
             bark_res = send_bark_alert(
                 title=title,
@@ -461,7 +483,7 @@ def main():
     ap.add_argument("--base-url", default=os.environ.get("PM_BASE_URL", "http://127.0.0.1:3000"))
     ap.add_argument("--webhook-url", default=os.environ.get("ALERT_WEBHOOK_URL", ""))
     ap.add_argument("--webhook-type", default=os.environ.get("ALERT_WEBHOOK_TYPE", "feishu"))
-    ap.add_argument("--cooldown", type=int, default=int(os.environ.get("ALERT_COOLDOWN_SEC", "3600")))
+    ap.add_argument("--cooldown", type=int, default=_parse_int_env("ALERT_COOLDOWN_SEC", 3600))
     ap.add_argument("--bark-server-url", default=None)
     ap.add_argument("--bark-device-key", default=None)
     ap.add_argument("--bark-cooldown", type=int, default=None)
