@@ -16,6 +16,7 @@ import datetime
 import html as _html
 import json
 import logging
+import math
 import os
 import time
 
@@ -155,14 +156,22 @@ def _fetch_codes(codes):
     existing_mmf = [c for c in codes if c not in missing and c in mc.NAV_FIXED_ONE]
 
     updated = False
-    # 1. 已有标准基金：按重叠锚点批量增量更新
+    # 1. 已有标准基金：优先按重叠锚点批量增量更新；单只失败时降级为逐只增量，避免全批被一只拖垮
     if existing_std:
         try:
             inc = pc.fetch_incremental_codes(existing_std, navs)
             navs.update(inc)
             updated = True
         except Exception as exc:
-            _logger.warning("incremental std nav fetch failed: %s", exc)
+            _logger.warning("incremental std nav batch failed (%s); falling back to per-fund", exc)
+            for c in existing_std:
+                try:
+                    inc_one = pc.fetch_incremental_codes([c], {c: navs[c]})
+                    if inc_one.get(c):
+                        navs[c] = inc_one[c]
+                        updated = True
+                except Exception as exc_one:
+                    _logger.warning("incremental std nav fetch failed code=%s err=%s", c, exc_one)
 
     # 2. 已有货币基金：逐只增量更新
     for c in existing_mmf:
@@ -179,7 +188,8 @@ def _fetch_codes(codes):
                 if code in mc.NAV_FIXED_ONE:
                     return code, _fetch_mmf_one(code)
                 return code, pc._fetch_one(code)
-            except Exception:
+            except Exception as exc:
+                _logger.warning("missing nav fetch failed code=%s err=%s", code, exc)
                 return code, {}
 
         with ThreadPoolExecutor(max_workers=min(6, len(missing))) as ex:
@@ -214,18 +224,30 @@ def compute_combo(name, funds, threshold, navs, cost_rate=REBAL_COST_RATE, rf=RF
 
     codes = [l["code"] for l in legs]
     weights = [l["weight"] for l in legs]
-    if any(not navs.get(c) for c in codes):
+    missing_codes = [c for c in codes if not navs.get(c)]
+    if missing_codes:
+        _logger.warning("combo_bt skipped combo=%s reason=missing_navs codes=%s", name, ",".join(missing_codes))
         return None
 
     common = set(navs[codes[0]])
     for c in codes[1:]:
         common &= set(navs[c])
-    if len(common) < 2:
+    # 过滤掉任何成分基金为 None/NaN/<=0 的异常交易日，避免 _shares_at 除零或污染曲线
+    valid_dates = []
+    for d in sorted(common):
+        ok = True
+        for c in codes:
+            v = navs[c].get(d)
+            if not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+                ok = False
+                break
+        if ok:
+            valid_dates.append(d)
+    if len(valid_dates) < 2:
+        _logger.warning("combo_bt skipped combo=%s reason=insufficient_common_dates count=%d", name, len(valid_dates))
         return None
-    dates = sorted(common)
+    dates = valid_dates
     start, end = dates[0], dates[-1]
-    if any(navs[c][start] <= 0 for c in codes):
-        return None
 
     def _shares_at(d, total):
         return [w * total / navs[c][d] for w, c in zip(weights, codes)]
@@ -311,12 +333,23 @@ def _compute_uncached(snap=None):
                 all_codes.append(str(item[0]))
     navs = _fetch_codes(all_codes)
     if not navs:
-        return {}
+        _logger.warning("combo_bt skipped all combos reason=no_navs")
+        return None
     out = {}
     for name, c in combos.items():
-        bt = compute_combo(name, c.get("funds") or [], threshold, navs)
+        try:
+            bt = compute_combo(name, c.get("funds") or [], threshold, navs)
+        except Exception as exc:
+            _logger.warning("combo_bt failed combo=%s err=%s", name, exc)
+            bt = None
         if bt is not None:
             out[name] = bt
+    if not out:
+        _logger.warning("combo_bt computed 0/%d combos; refusing to cache empty result", len(combos))
+        return None
+    if len(out) < len(combos):
+        skipped = [n for n in combos if n not in out]
+        _logger.warning("combo_bt partial result %d/%d skipped=%s", len(out), len(combos), ",".join(skipped))
     return out
 
 
@@ -538,10 +571,10 @@ white-space:nowrap;flex-shrink:0;font-variant-numeric:tabular-nums}
 .rank-perf b.is-up{color:var(--over)}
 .rank-perf b.is-dn{color:var(--under)}
 .rank-perf i{font-style:normal;color:var(--line-strong)}
-.cb-panel{margin:8px 0 12px 36px;display:flex;flex-direction:column;gap:10px}
+.cb-panel{margin:8px 0 12px 36px;display:flex;flex-direction:column;gap:10px;min-width:0}
 .cb-kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
 .cb-kpi{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:10px 12px;
-display:flex;flex-direction:column;gap:3px;font-variant-numeric:tabular-nums}
+display:flex;flex-direction:column;gap:3px;min-width:0;font-variant-numeric:tabular-nums}
 .cb-kpi span{font-size:12px;color:var(--muted);font-weight:500}
 .cb-kpi b{font:700 18px/1.2 var(--num);color:var(--ink);letter-spacing:-.02em}
 .cb-kpi small{font-size:11.5px;color:var(--faint2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -556,15 +589,15 @@ display:flex;flex-direction:column;gap:3px;font-variant-numeric:tabular-nums}
 .cb-hint{margin-top:6px;font-size:11.5px;color:var(--faint2)}
 .cb-snap{margin-top:8px;padding:10px 12px;background:var(--card);border:1px solid var(--line-strong);
 border-left:3px solid var(--futu);border-radius:6px;font-size:12.5px;color:var(--strong);font-variant-numeric:tabular-nums}
-.cb-snap-h{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;color:var(--ink);font-weight:650}
-.cb-snap-x{background:transparent;border:0;color:var(--muted);cursor:pointer;font-size:13px;padding:0 4px}
+.cb-snap-h{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:4px 8px;margin-bottom:6px;color:var(--ink);font-weight:650;min-width:0;overflow-wrap:anywhere}
+.cb-snap-x{background:transparent;border:0;color:var(--muted);cursor:pointer;font-size:13px;padding:0 4px;flex-shrink:0}
 .cb-snap-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 14px}
-.cb-snap-row{display:flex;justify-content:space-between;gap:8px;font-size:12px}
-.cb-ev-wrap{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:10px 14px}
+.cb-snap-row{display:flex;justify-content:space-between;flex-wrap:wrap;gap:2px 8px;font-size:12px;min-width:0;overflow-wrap:anywhere}
+.cb-ev-wrap{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:10px 14px;min-width:0}
 .cb-ev-head{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:8px}
 .cb-ev-head b{font-size:13.5px;color:var(--ink);font-weight:650}
-.cb-ev-head span{font-size:12px;color:var(--muted)}
-.cb-ev-scroll{max-height:210px;overflow-y:auto;border:1px solid var(--line);border-radius:5px;background:var(--card)}
+.cb-ev-head span{font-size:12px;color:var(--muted);overflow-wrap:break-word}
+.cb-ev-scroll{max-height:210px;overflow-x:auto;overflow-y:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:5px;background:var(--card)}
 .cb-ev-tbl{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
 .cb-ev-tbl th{position:sticky;top:0;background:var(--surface-2);color:var(--muted);font-weight:600;
 text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
@@ -579,7 +612,7 @@ text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space
 .cb-col-w .over{color:var(--over);font-weight:650;margin-left:4px}
 .cb-col-w .under{color:var(--under);font-weight:650;margin-left:4px}
 .cb-ev-empty{font-size:12.5px;color:var(--muted);padding:4px 0}
-.cb-note{font-size:12px;color:var(--faint2);line-height:1.55}
+.cb-note{font-size:12px;color:var(--faint2);line-height:1.55;overflow-wrap:break-word}
 @media(max-width:900px){
 .rank-perf{display:none}
 .cb-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
