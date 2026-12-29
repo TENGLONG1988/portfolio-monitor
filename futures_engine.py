@@ -15,6 +15,7 @@
 """
 import datetime
 import json
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 
@@ -127,15 +128,19 @@ def parse_contract_rows(raw):
             close = float(c)
         except (TypeError, ValueError):
             continue
+        if not math.isfinite(close) or close <= 0:
+            continue
         rec = {"c": close}
         for k in ("o", "h", "l"):
             try:
-                rec[k] = float(r[k])
+                val = float(r[k])
+                rec[k] = val if (math.isfinite(val) and val > 0) else close
             except (TypeError, ValueError, KeyError):
                 rec[k] = close
         for k in ("v", "p"):
             try:
-                rec[k] = float(r[k])
+                val = float(r[k])
+                rec[k] = val if math.isfinite(val) else 0.0
             except (TypeError, ValueError, KeyError):
                 rec[k] = 0.0
         out[d] = rec
