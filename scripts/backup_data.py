@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from cache_io import atomic_write_json, data_path, get_data_dir
+from cache_io import atomic_write_json, data_path, get_data_dir, parse_int_env
 
 BACKUP_TARGETS = (
     "snapshot.json",
@@ -96,7 +96,7 @@ def run_backup(keep_days=30, backup_root=None):
 
 def main():
     ap = argparse.ArgumentParser(description="Portfolio Monitor 生产数据原子备份")
-    ap.add_argument("--keep-days", type=int, default=int(os.environ.get("BACKUP_KEEP_DAYS", "30")))
+    ap.add_argument("--keep-days", type=int, default=parse_int_env("BACKUP_KEEP_DAYS", 30, minimum=1))
     ap.add_argument("--backup-root", default="")
     args = ap.parse_args()
     res = run_backup(keep_days=args.keep_days, backup_root=args.backup_root or None)
