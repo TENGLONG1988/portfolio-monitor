@@ -39,7 +39,7 @@ import newgen_core
 import ops_center
 import permanent_core
 import roll_futures_core
-from cache_io import TTLCache, atomic_write_bytes, atomic_write_json, circuit_breaker_status, data_path, read_json, resolve_snapshot_path
+from cache_io import TTLCache, atomic_write_bytes, atomic_write_json, circuit_breaker_status, data_path, parse_int_env, read_json, resolve_snapshot_path
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 
@@ -1220,7 +1220,7 @@ _FastHTTPServer = _BoundedHTTPServer
 
 def main():
     host = os.environ.get("BIND_HOST", "0.0.0.0").strip() or "0.0.0.0"
-    port = int(os.environ.get("PORT", "3000"))
+    port = parse_int_env("PORT", 3000, minimum=1)
     loaded = _preload_disk_pages()
     # 监听前即用 snapshot.json 纯内存预填首页 `/`，确保无磁盘缓存的首次冷访问也 < 5ms
     if _PAGE_CACHES["/"].peek() is None:

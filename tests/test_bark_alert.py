@@ -75,7 +75,7 @@ class TestBarkAlert(unittest.TestCase):
                 severity="P0",
                 group="custom-group",
                 server_url="https://bark.example.com///",
-                device_key="<YOUR_BARK_KEY>",
+                device_key="dummy-bark-unit-test-key",
                 timeout=7,
             )
 
@@ -87,7 +87,7 @@ class TestBarkAlert(unittest.TestCase):
         self.assertEqual(
             captured["body"],
             {
-                "device_key": "<YOUR_BARK_KEY>",
+                "device_key": "dummy-bark-unit-test-key",
                 "title": "Test Title",
                 "body": "Test Body",
                 "group": "custom-group",
@@ -103,7 +103,7 @@ class TestBarkAlert(unittest.TestCase):
             captured["body"] = json.loads(req.data.decode("utf-8"))
             return _FakeHTTPResponse()
 
-        with mock.patch.dict(os.environ, {"BARK_DEVICE_KEY": "<YOUR_BARK_KEY>"}, clear=True):
+        with mock.patch.dict(os.environ, {"BARK_DEVICE_KEY": "dummy-bark-unit-test-key"}, clear=True):
             with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
                 res = alert_watchdog.send_bark_alert("Alert", "Details", severity="P1")
 
@@ -121,19 +121,19 @@ class TestBarkAlert(unittest.TestCase):
 
         with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
             r1 = alert_watchdog.send_bark_alert(
-                "Same Alert", "Body", device_key="<YOUR_BARK_KEY>",
+                "Same Alert", "Body", device_key="dummy-bark-unit-test-key",
                 fingerprint="fp-1", cooldown_sec=3600, now_ts=1000.0,
             )
             r2 = alert_watchdog.send_bark_alert(
-                "Same Alert", "Body", device_key="<YOUR_BARK_KEY>",
+                "Same Alert", "Body", device_key="dummy-bark-unit-test-key",
                 fingerprint="fp-1", cooldown_sec=3600, now_ts=1500.0,
             )
             r3 = alert_watchdog.send_bark_alert(
-                "Different Alert", "Body", device_key="<YOUR_BARK_KEY>",
+                "Different Alert", "Body", device_key="dummy-bark-unit-test-key",
                 fingerprint="fp-2", cooldown_sec=3600, now_ts=1500.0,
             )
             r4 = alert_watchdog.send_bark_alert(
-                "Same Alert", "Body", device_key="<YOUR_BARK_KEY>",
+                "Same Alert", "Body", device_key="dummy-bark-unit-test-key",
                 fingerprint="fp-1", cooldown_sec=3600, now_ts=4600.0,
             )
 
@@ -159,7 +159,7 @@ class TestBarkAlert(unittest.TestCase):
 
         def worker():
             res = alert_watchdog.send_bark_alert(
-                "Concurrent Alert", "Body", device_key="<YOUR_BARK_KEY>",
+                "Concurrent Alert", "Body", device_key="dummy-bark-unit-test-key",
                 fingerprint="fp-concurrent", cooldown_sec=3600, now_ts=2000.0,
             )
             results.append(res)
@@ -242,7 +242,7 @@ class TestBarkAlert(unittest.TestCase):
                             cooldown_sec=3600,
                             state_path=state_file,
                             bark_server_url="https://api.day.app",
-                            bark_device_key="<YOUR_BARK_KEY>",
+                            bark_device_key="dummy-bark-unit-test-key",
                             bark_cooldown_sec=3600,
                         )
                         r2 = alert_watchdog.run_check(
@@ -252,7 +252,7 @@ class TestBarkAlert(unittest.TestCase):
                             cooldown_sec=3600,
                             state_path=state_file,
                             bark_server_url="https://api.day.app",
-                            bark_device_key="<YOUR_BARK_KEY>",
+                            bark_device_key="dummy-bark-unit-test-key",
                             bark_cooldown_sec=3600,
                         )
 
@@ -287,7 +287,7 @@ class TestBarkAlert(unittest.TestCase):
                                 "http://127.0.0.1:3000",
                                 webhook_url="https://hooks.example.com/test",
                                 state_path=state_file,
-                                bark_device_key="<YOUR_BARK_KEY>",
+                                bark_device_key="dummy-bark-unit-test-key",
                             )
 
             self.assertFalse(res["ok"])
