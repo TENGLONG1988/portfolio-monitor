@@ -41,8 +41,15 @@ def _esc(s):
     return _html.escape(str(s or ""), quote=True)
 
 
+_CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def today_cn():
+    return datetime.datetime.now(_CN_TZ).date()
+
+
 def _today_str():
-    return datetime.date.today().isoformat()
+    return today_cn().isoformat()
 
 
 def _combo_adjust_hint(r):
@@ -213,7 +220,7 @@ def _eval_roll_futures(rf, today=None):
     early_days = int(rf.get("early_days", 3))
     slope_thresh = float(rf.get("slope_thresh", 0.0))
     as_of = rf.get("end") or ""
-    today_d = _parse_iso_date(today) or datetime.date.today()
+    today_d = _parse_iso_date(today) or today_cn()
 
     # 采集近期换月历史（优先 IC 及其他品种最新换月记录）
     for code in rf.get("order") or ("IC",):

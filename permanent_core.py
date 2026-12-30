@@ -17,6 +17,13 @@ from concurrent.futures import ThreadPoolExecutor
 from cache_io import TTLCache, atomic_write_json, data_path, http_get_text, read_json
 from metrics import RF, nav_stats
 
+_CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def today_cn():
+    return datetime.datetime.now(_CN_TZ).date()
+
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 NAV_API = "https://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex={p}&pageSize=20&startDate={s}&endDate={e}"
 NAV_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://fundf10.eastmoney.com/"}
@@ -165,7 +172,7 @@ def _fetch_seg(code, year):
 
 def _fetch_one(code):
     """抓单只全部历史并还原为分红再投资复权净值 FQJZ -> {date: fqjz}。"""
-    this_year = time.localtime().tm_year
+    this_year = today_cn().year
     years = list(range(2010, this_year + 1))
 
     def _one_year(year):
@@ -186,7 +193,7 @@ def fetch_incremental_codes(codes, cached):
     """增量抓取指定基金列表（回看 30 天，按重叠锚点无缝续接 FQJZ 复权净值）。"""
     last = min(max(cached[c]) for c in codes)
     start = (datetime.date.fromisoformat(last) - datetime.timedelta(days=30)).isoformat()
-    end = datetime.date.today().isoformat()
+    end = today_cn().isoformat()
 
     with ThreadPoolExecutor(max_workers=min(len(codes), 8)) as ex:
         segs = list(ex.map(lambda code: _fetch_range_raw(code, start, end), codes))
