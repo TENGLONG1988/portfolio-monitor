@@ -14,6 +14,7 @@
 - 严格 HTTP 语义：仅 200 HTML 带 60s 缓存，503 错误页与 JSON 探针一律 Cache-Control: no-store。
 """
 import base64
+import datetime
 import gzip
 import hashlib
 import hmac
@@ -43,6 +44,7 @@ import roll_futures_core
 from cache_io import TTLCache, atomic_write_bytes, atomic_write_json, circuit_breaker_status, data_path, parse_int_env, read_json, resolve_snapshot_path
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+_CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
 
 _LOG_LEVEL = getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO)
 _logger = logging.getLogger("portfolio_monitor")
@@ -1019,8 +1021,8 @@ class Handler(BaseHTTPRequestHandler):
             sa = dv.survivorship_audit(uni, dv.dd.load_st_events())
             _cache_p = dv.dd._existing_cache_path()
             try:
-                _cache_mtime = time.strftime(
-                    "%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(_cache_p)))
+                _cache_mtime = datetime.datetime.fromtimestamp(
+                    os.path.getmtime(_cache_p), tz=_CN_TZ).strftime("%Y-%m-%d %H:%M")
             except OSError:
                 _cache_mtime = None
             self._send(200, "application/json; charset=utf-8",
