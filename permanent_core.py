@@ -10,6 +10,7 @@
 """
 import datetime
 import json
+import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -87,16 +88,21 @@ def build_fqjz_series(raw_rows, anchor_nav=None):
             ljjz = float(rec)
             jzzzl = None
         if prev_fq is None:
-            fq = float(anchor_nav) if anchor_nav is not None else float(ljjz if ljjz is not None else 1.0)
+            if anchor_nav is not None and float(anchor_nav) > 0:
+                fq = float(anchor_nav)
+            elif ljjz is not None and float(ljjz) > 0:
+                fq = float(ljjz)
+            else:
+                fq = 1.0
         elif jzzzl is not None and jzzzl > -99.0:
             fq = prev_fq * (1.0 + float(jzzzl) / 100.0)
-        elif ljjz is not None and prev_ljjz and prev_ljjz > 0:
+        elif ljjz is not None and float(ljjz) > 0 and prev_ljjz and prev_ljjz > 0:
             fq = prev_fq * (float(ljjz) / float(prev_ljjz))
         else:
             fq = prev_fq
         out[d] = round(fq, 6)
         prev_fq = fq
-        if ljjz is not None:
+        if ljjz is not None and float(ljjz) > 0:
             prev_ljjz = float(ljjz)
     return out
 
@@ -104,19 +110,30 @@ def build_fqjz_series(raw_rows, anchor_nav=None):
 def _extract_rows(data, seg):
     rows = (data.get("Data") or {}).get("LSJZList") or []
     for x in rows:
-        raw_v = x.get("LJJZ")
         fsrq = x.get("FSRQ")
-        if not fsrq or not raw_v:
+        if not fsrq:
             continue
-        try:
-            ljjz = float(raw_v)
-        except (TypeError, ValueError):
+        ljjz = None
+        for key in ("LJJZ", "DWJZ"):
+            raw_v = x.get(key)
+            if raw_v in (None, "", "--"):
+                continue
+            try:
+                val = float(raw_v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and val > 0:
+                ljjz = val
+                break
+        if ljjz is None:
             continue
         jzzzl = None
         raw_r = x.get("JZZZL")
         if raw_r not in (None, "", "--"):
             try:
-                jzzzl = float(raw_r)
+                rval = float(raw_r)
+                if math.isfinite(rval):
+                    jzzzl = rval
             except (TypeError, ValueError):
                 jzzzl = None
         seg[fsrq] = {"ljjz": ljjz, "jzzzl": jzzzl}
@@ -131,8 +148,9 @@ def _fetch_range_raw(code, s, e):
     total = int(first.get("TotalCount") or 0)
     seg = {}
     n1 = _extract_rows(first, seg)
-    if not n1 or (total and len(seg) >= total):
-        if total and len(seg) < total * 0.99:
+    raw_seen = n1
+    if not n1 or (total and raw_seen >= total):
+        if total and raw_seen < total * 0.99:
             return None
         return seg
     if total > n1:
@@ -142,17 +160,19 @@ def _fetch_range_raw(code, s, e):
         for data in results:
             if data is None:
                 return None
-            _extract_rows(data, seg)
+            raw_seen += _extract_rows(data, seg)
     else:
         p = 2
         while True:
             data = _fetch_page(code, p, s, e)
             if data is None:
                 return None
-            if not _extract_rows(data, seg):
+            got = _extract_rows(data, seg)
+            if not got:
                 break
+            raw_seen += got
             p += 1
-    if total and len(seg) < total * 0.99:
+    if total and raw_seen < total * 0.99:
         return None
     return seg
 

@@ -144,9 +144,29 @@ def _load_nav_cache():
     return _seed_from_existing_caches()
 
 
+def _fetch_std_one(code):
+    """抓单只标准/QDII基金全量复权净值（单年异常降级跳过，避免单个远年失败拖垮整只基金）。"""
+    this_year = time.localtime().tm_year
+    years = list(range(2010, this_year + 1))
+
+    def _one_year(year):
+        for _ in range(3):
+            seg = pc._fetch_seg(code, year)
+            if seg is not None:
+                return seg
+        _logger.warning("std nav year fetch failed code=%s year=%d; skipping year", code, year)
+        return {}
+
+    raw_all = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(years))) as ex:
+        for seg in ex.map(_one_year, years):
+            raw_all.update(seg)
+    return pc.build_fqjz_series(raw_all)
+
+
 def _fetch_codes(codes):
     """获取全部去重基金历史净值（单只失败不影响其余基金）。"""
-    codes = sorted(set(str(c) for c in codes if c))
+    codes = sorted(set(str(c).strip() for c in codes if c and str(c).strip()))
     if not codes:
         return {}
     cached = _load_nav_cache()
@@ -187,7 +207,7 @@ def _fetch_codes(codes):
             try:
                 if code in mc.NAV_FIXED_ONE:
                     return code, _fetch_mmf_one(code)
-                return code, pc._fetch_one(code)
+                return code, _fetch_std_one(code)
             except Exception as exc:
                 _logger.warning("missing nav fetch failed code=%s err=%s", code, exc)
                 return code, {}
@@ -210,8 +230,8 @@ def compute_combo(name, funds, threshold, navs, cost_rate=REBAL_COST_RATE, rf=RF
         return None
     legs = []
     for item in funds:
-        code, fname, w_pct = str(item[0]), str(item[1]), float(item[2])
-        if w_pct <= 0:
+        code, fname, w_pct = str(item[0]).strip(), str(item[1]), float(item[2])
+        if not code or w_pct <= 0:
             continue
         legs.append({"code": code, "name": fname, "target_pct": w_pct})
     if not legs:
@@ -229,20 +249,46 @@ def compute_combo(name, funds, threshold, navs, cost_rate=REBAL_COST_RATE, rf=RF
         _logger.warning("combo_bt skipped combo=%s reason=missing_navs codes=%s", name, ",".join(missing_codes))
         return None
 
-    common = set(navs[codes[0]])
+    # 过滤掉每只成分基金自身为 None/NaN/<=0 的异常交易日，避免 _shares_at 除零或污染曲线
+    clean_navs = {}
+    for c in codes:
+        clean_navs[c] = {
+            d: float(v)
+            for d, v in navs[c].items()
+            if isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+        }
+        if not clean_navs[c]:
+            _logger.warning("combo_bt skipped combo=%s reason=no_valid_navs code=%s", name, c)
+            return None
+
+    common = set(clean_navs[codes[0]])
     for c in codes[1:]:
-        common &= set(navs[c])
-    # 过滤掉任何成分基金为 None/NaN/<=0 的异常交易日，避免 _shares_at 除零或污染曲线
-    valid_dates = []
-    for d in sorted(common):
-        ok = True
-        for c in codes:
-            v = navs[c].get(d)
-            if not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
-                ok = False
-                break
-        if ok:
-            valid_dates.append(d)
+        common &= set(clean_navs[c])
+    valid_dates = sorted(common)
+    aligned_navs = clean_navs
+
+    # 跨市场 QDII / 错日公布净值基金可能出现严格交集 <2；此时严格因果前向填充（起点取各成分首日之最大者，绝不回填未来）
+    if len(valid_dates) < 2 and len(codes) > 1:
+        common_start = max(min(clean_navs[c]) for c in codes)
+        union_dates = sorted({d for c in codes for d in clean_navs[c] if d >= common_start})
+        if len(union_dates) >= 2:
+            ff_navs = {c: {} for c in codes}
+            last_val = {}
+            for c in codes:
+                prior = [d for d in clean_navs[c] if d <= common_start]
+                last_val[c] = clean_navs[c][max(prior)]
+            for d in union_dates:
+                for c in codes:
+                    if d in clean_navs[c]:
+                        last_val[c] = clean_navs[c][d]
+                    ff_navs[c][d] = last_val[c]
+            aligned_navs = ff_navs
+            valid_dates = union_dates
+            _logger.info(
+                "combo_bt aligned combo=%s via causal forward-fill start=%s points=%d",
+                name, common_start, len(valid_dates),
+            )
+
     if len(valid_dates) < 2:
         _logger.warning("combo_bt skipped combo=%s reason=insufficient_common_dates count=%d", name, len(valid_dates))
         return None
@@ -250,21 +296,21 @@ def compute_combo(name, funds, threshold, navs, cost_rate=REBAL_COST_RATE, rf=RF
     start, end = dates[0], dates[-1]
 
     def _shares_at(d, total):
-        return [w * total / navs[c][d] for w, c in zip(weights, codes)]
+        return [w * total / aligned_navs[c][d] for w, c in zip(weights, codes)]
 
     def _replay(band):
         sh = _shares_at(start, 1.0)
         raw, events = [], []
         pending_rebal = False
         for i, d in enumerate(dates):
-            mkt = [s * navs[c][d] for s, c in zip(sh, codes)]
+            mkt = [s * aligned_navs[c][d] for s, c in zip(sh, codes)]
             v = sum(mkt)
             if pending_rebal:
                 tgt_mkt = [w * v for w in weights]
                 traded = sum(abs(t - m) for t, m in zip(tgt_mkt, mkt))
                 v = max(1e-9, v - traded * cost_rate)
                 sh = _shares_at(d, v)
-                mkt = [s * navs[c][d] for s, c in zip(sh, codes)]
+                mkt = [s * aligned_navs[c][d] for s, c in zip(sh, codes)]
                 pending_rebal = False
             raw.append(v)
             cur_w = [m / v for m in mkt]
@@ -280,7 +326,7 @@ def compute_combo(name, funds, threshold, navs, cost_rate=REBAL_COST_RATE, rf=RF
                         "name": legs[k]["name"],
                         "w": round(cur_w[k] * 100.0, 2),
                         "t": round(weights[k] * 100.0, 2),
-                        "r": round((navs[codes[k]][d] / navs[codes[k]][start] - 1.0) * 100.0, 2),
+                        "r": round((aligned_navs[codes[k]][d] / aligned_navs[codes[k]][start] - 1.0) * 100.0, 2),
                     }
                     for k in range(len(legs))
                 ]
@@ -329,8 +375,8 @@ def _compute_uncached(snap=None):
     all_codes = []
     for c in combos.values():
         for item in c.get("funds") or []:
-            if item and item[0]:
-                all_codes.append(str(item[0]))
+            if item and item[0] and str(item[0]).strip():
+                all_codes.append(str(item[0]).strip())
     navs = _fetch_codes(all_codes)
     if not navs:
         _logger.warning("combo_bt skipped all combos reason=no_navs")
