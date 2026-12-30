@@ -20,6 +20,7 @@ import hmac
 import html as _html
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -911,16 +912,20 @@ class Handler(BaseHTTPRequestHandler):
                        extra_headers={"WWW-Authenticate": challenge} if challenge else None)
             return
         if path == "/healthz":
+            payload = {
+                "ok": True,
+                "as_of": SNAP["as_of"] if SNAP else None,
+                "combos": len(COMBO_NAMES),
+                "sample_snapshot": _USING_SAMPLE_SNAPSHOT,
+            }
+            # 启用鉴权时，未鉴权存活探针仅返回最小状态，避免泄露内部异常详情与缓存诊断
+            diag_ok, _ = _check_auth(self.headers, "/")
+            if diag_ok:
+                payload["circuit_breakers"] = circuit_breaker_status()
+                payload["page_cache"] = page_cache_status()
+                payload["ops_errors"] = ops_errors_status()
             self._send(200, "application/json; charset=utf-8",
-                       json.dumps({
-                           "ok": True,
-                           "as_of": SNAP["as_of"] if SNAP else None,
-                           "combos": len(COMBO_NAMES),
-                           "sample_snapshot": _USING_SAMPLE_SNAPSHOT,
-                           "circuit_breakers": circuit_breaker_status(),
-                           "page_cache": page_cache_status(),
-                           "ops_errors": ops_errors_status(),
-                       }).encode("utf-8"))
+                       json.dumps(payload).encode("utf-8"))
             return
         if path == "/ops-healthz":
             results, _, _ = compute_once() if SNAP is not None else ([], {}, [])
@@ -1182,14 +1187,35 @@ def _dividend_daily_refresh_loop():
         _STOP_EVENT.wait(900.0)
 
 
+def _parse_float_env(name, default, minimum=None):
+    """安全解析有限浮点环境变量：空串、非数字、NaN/Inf 均回退 default，并可选裁剪下界。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(minimum, val) if minimum is not None else val
+
+
 class _BoundedHTTPServer(HTTPServer):
     """有界线程池 HTTP 服务：限制最大并发线程数并强制单连接读写超时。"""
     request_queue_size = 64
     allow_reuse_address = True
 
     def __init__(self, server_address, RequestHandlerClass, max_workers=None, socket_timeout=None):
-        self.max_workers = max(2, int(max_workers or os.environ.get("MAX_WORKERS", "32")))
-        self.socket_timeout = max(1.0, float(socket_timeout or os.environ.get("REQUEST_TIMEOUT", "15")))
+        if max_workers is not None:
+            self.max_workers = max(2, int(max_workers))
+        else:
+            self.max_workers = parse_int_env("MAX_WORKERS", 32, minimum=2)
+        if socket_timeout is not None:
+            st = float(socket_timeout)
+            self.socket_timeout = max(1.0, st) if math.isfinite(st) else 15.0
+        else:
+            self.socket_timeout = _parse_float_env("REQUEST_TIMEOUT", 15.0, minimum=1.0)
         self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="http-worker")
         super().__init__(server_address, RequestHandlerClass)
 
