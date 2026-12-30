@@ -108,6 +108,102 @@ class TestNavCurveResilience(unittest.TestCase):
         self.assertIn("DOMContentLoaded", html)
         self.assertIn("openHash", html)
 
+    def test_extract_rows_falls_back_to_dwjz_when_ljjz_blank(self):
+        payload = {
+            "Data": {
+                "LSJZList": [
+                    {"FSRQ": "2024-01-02", "LJJZ": "", "DWJZ": "1.2345", "JZZZL": "0.50"},
+                    {"FSRQ": "2024-01-03", "LJJZ": "--", "DWJZ": "1.2400", "JZZZL": "0.45"},
+                    {"FSRQ": "2024-01-04", "LJJZ": "0", "DWJZ": "1.2500", "JZZZL": "0.81"},
+                    {"FSRQ": "2024-01-05", "LJJZ": "", "DWJZ": "", "JZZZL": ""},
+                ]
+            }
+        }
+        seg = {}
+        raw_n = pc._extract_rows(payload, seg)
+        self.assertEqual(raw_n, 4)
+        self.assertEqual(set(seg.keys()), {"2024-01-02", "2024-01-03", "2024-01-04"})
+        self.assertAlmostEqual(seg["2024-01-02"]["ljjz"], 1.2345)
+        self.assertAlmostEqual(seg["2024-01-04"]["ljjz"], 1.2500)
+
+    def test_fetch_range_raw_tolerates_blank_nav_rows_but_rejects_truncation(self):
+        # 10 rows total, 2 rows completely blank (20% blank > 1%): pagination is complete -> should succeed
+        complete_page = {
+            "TotalCount": 10,
+            "Data": {
+                "LSJZList": [
+                    {"FSRQ": f"2024-01-{d:02d}", "LJJZ": "1.0", "DWJZ": "1.0", "JZZZL": "0.1"}
+                    for d in range(1, 9)
+                ] + [
+                    {"FSRQ": "2024-01-09", "LJJZ": "", "DWJZ": "", "JZZZL": ""},
+                    {"FSRQ": "2024-01-10", "LJJZ": "", "DWJZ": "", "JZZZL": ""},
+                ]
+            },
+        }
+        with patch.object(pc, "_fetch_page", return_value=complete_page):
+            res = pc._fetch_range_raw("000001", "2024-01-01", "2024-01-31")
+        self.assertIsNotNone(res)
+        self.assertEqual(len(res), 8)
+
+        # Truncated pagination (TotalCount=100, page 2 fails -> None): must still return None
+        page1 = {
+            "TotalCount": 100,
+            "Data": {
+                "LSJZList": [
+                    {"FSRQ": f"2024-01-{d:02d}", "LJJZ": "1.0", "DWJZ": "1.0", "JZZZL": "0.1"}
+                    for d in range(1, 21)
+                ]
+            },
+        }
+
+        def fake_truncated(code, pg, s, e):
+            return page1 if pg == 1 else None
+
+        with patch.object(pc, "_fetch_page", side_effect=fake_truncated):
+            self.assertIsNone(pc._fetch_range_raw("000001", "2024-01-01", "2024-01-31"))
+
+    def test_build_fqjz_series_does_not_zero_poison(self):
+        raw = {
+            "2024-01-02": {"ljjz": 0.0, "jzzzl": None},
+            "2024-01-03": {"ljjz": 1.05, "jzzzl": 5.0},
+            "2024-01-04": {"ljjz": 0.0, "jzzzl": None},
+            "2024-01-05": {"ljjz": 1.155, "jzzzl": None},
+        }
+        out = pc.build_fqjz_series(raw)
+        self.assertAlmostEqual(out["2024-01-02"], 1.0)
+        self.assertAlmostEqual(out["2024-01-03"], 1.05)
+        self.assertAlmostEqual(out["2024-01-04"], 1.05)
+        self.assertAlmostEqual(out["2024-01-05"], 1.155)
+
+    def test_fetch_std_one_isolates_single_failed_year(self):
+        def fake_seg(code, year):
+            if year == 2015:
+                return None
+            if year == 2024:
+                return {
+                    "2024-01-02": {"ljjz": 1.0, "jzzzl": None},
+                    "2024-01-03": {"ljjz": 1.02, "jzzzl": 2.0},
+                }
+            return {}
+
+        with patch.object(pc, "_fetch_seg", side_effect=fake_seg):
+            out = cb._fetch_std_one("000001")
+        self.assertEqual(sorted(out.keys()), ["2024-01-02", "2024-01-03"])
+        self.assertAlmostEqual(out["2024-01-03"], 1.02)
+
+    def test_compute_combo_causal_forward_fill_for_offset_qdii_dates(self):
+        # Leg A (e.g. US QDII) and Leg B (e.g. CN/Gold) have 0 exact overlapping dates
+        navs = {
+            "US1": {"2024-01-01": 1.0, "2024-01-03": 1.1, "2024-01-05": 1.21},
+            "CN1": {"2024-01-02": 2.0, "2024-01-04": 2.02, "2024-01-06": 2.04},
+        }
+        bt = cb.compute_combo("永久组合(美)", [[" US1 ", "美股QDII", 50.0], ["CN1", "黄金", 50.0]], 10.0, navs)
+        self.assertIsNotNone(bt)
+        # Must start at max(first_dates) = 2024-01-02 (zero backfill before CN1 exists)
+        self.assertEqual(bt["start"], "2024-01-02")
+        self.assertEqual(bt["dates"], ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"])
+        self.assertTrue(all(math.isfinite(v) and v > 0 for v in bt["rebal"]["values"]))
+
 
 class TestMobileOverflowCSS(unittest.TestCase):
     def test_combo_backtest_mobile_css(self):
