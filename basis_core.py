@@ -22,6 +22,7 @@
 """
 import datetime
 import json
+import math
 import os
 import sys
 
@@ -132,8 +133,9 @@ def _basis_and_rolls(bars, spot, dates):
         sp = spot[d]
         raw_days = (exp - dd).days
         basis = sp - fp
+        sp_ok = isinstance(sp, (int, float)) and not isinstance(sp, bool) and math.isfinite(sp) and sp > 0
         # 到期前 ROLL_WINDOW（5）天内分母极小，强行折算年化会制造 ±100%~200% 伪尖峰，故置 None。
-        if raw_days > ROLL_WINDOW:
+        if raw_days > ROLL_WINDOW and sp_ok:
             days_left = raw_days
             ann_disc = (basis / sp) * (365.0 / days_left) * 100.0
         else:
@@ -142,7 +144,7 @@ def _basis_and_rolls(bars, spot, dates):
         rows.append({
             "d": d, "code": code, "exp": exp.isoformat(),
             "fut": fp, "spot": sp, "basis": basis,
-            "basis_pct": basis / sp * 100.0, "ann_disc": ann_disc,
+            "basis_pct": (basis / sp * 100.0) if sp_ok else None, "ann_disc": ann_disc,
             "days_left": days_left,
         })
 

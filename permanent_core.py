@@ -775,7 +775,7 @@ background:var(--surface);border:1px solid var(--line);border-top:2.5px solid va
 .pf-kpi:last-child{border-right:0}
 .pf-kpi span{font-size:var(--text-sm);font-weight:500;color:var(--muted)}
 .pf-kpi b{font:700 22px/1.18 var(--num);font-variant-numeric:tabular-nums;color:var(--ink);letter-spacing:-.02em}
-.pf-kpi small{font-size:var(--text-sm);color:var(--faint2);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pf-kpi small{font-size:var(--text-sm);color:var(--faint2);font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:break-word;line-height:1.35}
 .pf-ctrl{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:4px 0 10px}
 .pf-legend{display:flex;gap:8px;flex-wrap:wrap;font-size:var(--text-sm);color:var(--strong);font-weight:550}
 .pf-legend span{display:inline-flex;align-items:center;gap:7px;background:var(--surface);border:1px solid var(--line);padding:4px 10px;border-radius:5px}
