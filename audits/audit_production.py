@@ -7,6 +7,7 @@ import lzma
 import os
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -263,30 +264,55 @@ def test_dividend_daily_update():
         dd._MEM.clear()
         dd._MEM.update(old_mem)
 
-    # 4. 预压缩缓存 .dividend_cache.json.xz 回退读取（部署减包）：明文缺失时可按指纹定位并解析
+    # 4. 双源缓存按 price_end 选优（部署随包 xz vs 沙箱持久卷旧明文 / 日更新明文）
     old_path = dd.CACHE_PATH
     old_mem = dict(dd._MEM)
     try:
         with tempfile.TemporaryDirectory() as td:
             fake_json = os.path.join(td, ".dividend_cache.json")
-            payload = {"price_end": today.isoformat(), "prices": {"000001": {"2026-12-18": 10.0}},
-                       "divs": {}, "fin": {}, "debt": {}}
-            with lzma.open(fake_json + ".xz", "wb") as f:
-                f.write(json.dumps(payload).encode("utf-8"))
+            xz_path = fake_json + ".xz"
+            old_day = (today - datetime.timedelta(days=4)).isoformat()
+            new_day = today.isoformat()
+            xz_payload = {"price_end": new_day, "src": "xz", "prices": {"000001": {new_day: 10.0}},
+                          "divs": {}, "fin": {}, "debt": {}}
+            plain_payload = {"price_end": old_day, "src": "plain", "prices": {"000001": {old_day: 9.0}},
+                             "divs": {}, "fin": {}, "debt": {}}
+
+            def _write_json(path, obj, mt):
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(obj, f)
+                os.utime(path, (mt, mt))
+
+            # 仅 xz：可定位并解析
+            with lzma.open(xz_path, "wb") as f:
+                f.write(json.dumps(xz_payload).encode("utf-8"))
             dd.CACHE_PATH = fake_json
-            xz_ok = (
-                dd._existing_cache_path() == fake_json + ".xz"
-                and dd._read_cache_disk() == payload
-                and dd._disk_sig() is not None
-            )
-            # 明文重新出现时优先明文（不回退旧 xz）
+            xz_only = (dd._existing_cache_path() == xz_path
+                       and dd._read_cache_disk() == xz_payload
+                       and dd._disk_sig() is not None)
+
+            # 沙箱持久卷残留旧明文（即便 mtime 比新 xz 更晚）不得压过随包新 xz
+            _write_json(fake_json, plain_payload, time.time() + 60)
+            stale_plain = dd._read_cache_disk() == xz_payload
+            sig_both = dd._disk_sig()
+
+            # 日更增量写出更新明文后，明文胜出
+            fresh_plain = dict(plain_payload, price_end=new_day, src="fresh-plain")
+            _write_json(fake_json, fresh_plain, time.time() + 120)
+            plain_wins = dd._read_cache_disk() == fresh_plain and dd._disk_sig() != sig_both
+
+            # 新源损坏自动回退另一有效源；两源都损坏则 fail-closed
             with open(fake_json, "w", encoding="utf-8") as f:
-                json.dump({"price_end": today.isoformat(), "plain": True}, f)
-            dd._MEM["data"] = None
-            plain_ok = (dd._existing_cache_path() == fake_json
-                        and dd._read_cache_disk().get("plain") is True
-                        and dd._disk_sig() == dd._disk_sig(fake_json))
-            check("PROD-DIV-CACHE-XZ", xz_ok and plain_ok, f"xz={xz_ok} plain={plain_ok}")
+                f.write("{broken-plain")
+            fallback = dd._read_cache_disk() == xz_payload
+            with open(xz_path, "wb") as f:
+                f.write(b"broken-xz")
+            fail_closed = dd._read_cache_disk() is None
+
+            check("PROD-DIV-CACHE-XZ",
+                  all((xz_only, stale_plain, plain_wins, fallback, fail_closed)),
+                  f"xz_only={xz_only} stale_plain={stale_plain} plain_wins={plain_wins} "
+                  f"fallback={fallback} fail_closed={fail_closed}")
     finally:
         dd.CACHE_PATH = old_path
         dd._MEM.clear()

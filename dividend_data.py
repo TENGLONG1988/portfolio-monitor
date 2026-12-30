@@ -718,38 +718,73 @@ def load_universe():
     return d
 
 
+def _cache_paths():
+    """磁盘缓存的两个可能来源：明文（日更增量写入）与预压缩 xz（部署随包上传）。"""
+    return (CACHE_PATH, CACHE_PATH + ".xz")
+
+
+def _load_cache_file(path):
+    """读取单个缓存源；缺失或损坏返回 None（由调用方按源选优，不静默吞唯一源故障）。"""
+    try:
+        if path.endswith(".xz"):
+            with lzma.open(path, "rb") as f:
+                return json.load(f)
+        return read_json(path)
+    except Exception:
+        return None
+
+
+def _cache_rank(obj, path):
+    """按数据末端 price_end 排序，同端点按 mtime，再同则明文优先。
+
+    price_end 是业务事实源，文件系统 mtime 不可靠：沙箱持久卷的旧明文可能在部署后
+    被后台增量刷新写新 mtime，仍落后于随包新 xz；按 price_end 选才不会让旧数据冒充最新。
+    """
+    pe = str(obj.get("price_end") or "")[:10] if isinstance(obj, dict) else ""
+    try:
+        mt = os.stat(path).st_mtime_ns
+    except OSError:
+        mt = 0
+    return (pe, mt, 0 if path.endswith(".xz") else 1)
+
+
 def _existing_cache_path():
-    """返回当前实际存在的磁盘缓存路径：优先明文 .json，其次预压缩 .json.xz（部署减小上传体积用）。"""
-    if os.path.exists(CACHE_PATH):
-        return CACHE_PATH
-    xz = CACHE_PATH + ".xz"
-    if os.path.exists(xz):
-        return xz
-    return CACHE_PATH
+    """返回当前两源中 mtime 最新者（轻量 O(1) 探测；内容选优以 _read_cache_disk 为准）。"""
+    best, best_mt = None, -1
+    for p in _cache_paths():
+        try:
+            mt = os.stat(p).st_mtime_ns
+        except OSError:
+            continue
+        if mt > best_mt:
+            best, best_mt = p, mt
+    return best or CACHE_PATH
 
 
 def _read_cache_disk():
-    """读取磁盘缓存：明文 JSON 优先，缺失时回退读取 lzma 压缩的 .json.xz；失败返回 None（fail-closed）。"""
-    try:
-        if os.path.exists(CACHE_PATH):
-            return read_json(CACHE_PATH)
-        xz = CACHE_PATH + ".xz"
-        if os.path.exists(xz):
-            with lzma.open(xz, "rb") as f:
-                return json.load(f)
-    except Exception:
-        return None
-    return None
+    """按 price_end 选取明文与 xz 中较新的有效缓存；单源损坏回退另一源，均失效返回 None（fail-closed）。"""
+    best, best_rank = None, None
+    for p in _cache_paths():
+        obj = _load_cache_file(p)
+        if not isinstance(obj, dict):
+            continue
+        rank = _cache_rank(obj, p)
+        if best_rank is None or rank > best_rank:
+            best, best_rank = obj, rank
+    return best
 
 
 def _disk_sig(path=None):
-    """返回磁盘缓存文件的轻量指纹 (mtime_ns, size, ino)，用于 O(1) 检测外部进程刷新。"""
-    target = path or _existing_cache_path()
-    try:
-        st = os.stat(target)
-        return (st.st_mtime_ns, st.st_size, st.st_ino)
-    except OSError:
-        return None
+    """返回磁盘缓存全部来源的轻量指纹，用于 O(1) 检测任一来源的外部写入/上传。"""
+    targets = (path,) if path else _cache_paths()
+    sigs = []
+    for t in targets:
+        try:
+            st = os.stat(t)
+            sigs.append((st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            sigs.append(None)
+    return tuple(sigs) if any(sigs) else None
 
 
 _CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
