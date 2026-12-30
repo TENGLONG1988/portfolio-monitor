@@ -22,10 +22,13 @@ import html as _html
 import json
 import os
 import re
+import sys
 import time
 import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
+
+from cache_io import atomic_write_json
 
 # ============ 路径 ============
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -105,17 +108,19 @@ def _read_xlsx(path):
 def _load_cache():
     if os.path.exists(NAV_CACHE):
         try:
-            return json.load(open(NAV_CACHE, "r", encoding="utf-8"))
-        except Exception:
+            with open(NAV_CACHE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            sys.stderr.write("[monitor_core] cache read failed {}: {}\n".format(NAV_CACHE, exc))
             return {}
     return {}
 
 
 def _save_cache(cache):
     try:
-        json.dump(cache, open(NAV_CACHE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    except Exception:
-        pass
+        atomic_write_json(NAV_CACHE, cache)
+    except Exception as exc:
+        sys.stderr.write("[monitor_core] cache write failed {}: {}\n".format(NAV_CACHE, exc))
 
 
 _NAV_RETRY = 1           # 瞬时失败重试次数（共 2 次尝试）
@@ -191,8 +196,8 @@ def _bootstrap():
                 if re.match(r"^\d{4}-\d{2}-\d{2}$", d):
                     try:
                         hist.append({"date": d, "rate": float(bv)})
-                    except Exception:
-                        pass
+                    except (TypeError, ValueError) as exc:
+                        sys.stderr.write("[monitor_core] invalid history rate {} {}: {}\n".format(combo, d, exc))
         # 无 xlsx（如纯截图导入的组合）时，回退到 config 的 seed 锚点
         if not actual and c.get("seed"):
             sd = c["seed"]
@@ -203,9 +208,10 @@ def _bootstrap():
         state_path = os.path.join(BASE, "state_%s.json" % combo)
         if os.path.exists(state_path):
             try:
-                anchor = json.load(open(state_path, "r", encoding="utf-8")).get("last_nav_date", anchor)
-            except Exception:
-                pass
+                with open(state_path, "r", encoding="utf-8") as f:
+                    anchor = json.load(f).get("last_nav_date", anchor)
+            except Exception as exc:
+                sys.stderr.write("[monitor_core] state read failed {}: {}\n".format(state_path, exc))
         store["combos"][combo] = {"last_nav_date": anchor, "actual": actual, "history": hist}
         _log("  冷启动 {}: 锚定日={}, 实际比例 {} 只, 历史 {} 条".format(combo, anchor, len(actual), len(hist)))
     return store
