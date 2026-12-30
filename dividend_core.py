@@ -1059,7 +1059,7 @@ def simulate(prices, divs, fin, stocks, params=None, debt=None, st_events=None):
         "rebal_events": rebal_events[-12:],
         "params": p,
         "notes": NOTES,
-        "updated": datetime.date.today().isoformat(),
+        "updated": dd.today_cn().isoformat(),
         "stocks": len(codes),
     }
 
