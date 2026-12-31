@@ -836,6 +836,71 @@ def _eval_dividend_enhance(dr):
     }], hist
 
 
+def _eval_gold_macro(gm):
+    """监控「黄金宏观」（/gold-macro）：美债 10Y 实际利率 DFII10 阶梯阈值 + 央行购金变量，自动联动 /ops-healthz 与 Bark 推送。"""
+    if not gm or not isinstance(gm.get("latest"), dict) or not isinstance(gm.get("regime"), dict):
+        return [], []
+    lt = gm["latest"]
+    reg = gm["regime"]
+    cb_reg = gm.get("cb_regime") or {}
+    dt = lt.get("date") or ""
+    val = float(lt.get("dfii10") or 0.0)
+    ma60 = lt.get("ma60")
+    c60 = lt.get("chg_60d_bp")
+    dgs = lt.get("dgs10")
+    be = lt.get("t10yie")
+    code = reg.get("code") or "HIGH_REAL"
+    lvl = reg.get("ops_level") or "ok"
+
+    decomp = (
+        "10Y名义 {:.2f}% − 通胀预期 {:.2f}%".format(float(dgs), float(be))
+        if (dgs is not None and be is not None) else "FRED DFII10"
+    )
+    ma_txt = "MA60 {:.2f}%".format(float(ma60)) if ma60 is not None else "MA60 —"
+    c60_txt = "60日 {:+.0f}bp".format(float(c60)) if c60 is not None else "60日 —"
+    cb_lbl = cb_reg.get("label") or "央行购金跟踪中"
+
+    hist = []
+    if lt.get("is_stale"):
+        days = int(lt.get("stale_days") or 0)
+        title = "黄金宏观数据过期（DFII10 停留在 {}，滞后 {} 天）".format(dt, days)
+        detail = "最新读数 {:.2f}%（{}），请检查服务器访问 FRED 网络连通性。".format(val, decomp)
+        return [{
+            "key": "gold_macro", "cat": "gold_macro", "module": "黄金宏观", "link": "/gold-macro",
+            "level": "warn", "date": dt, "title": title, "detail": detail,
+        }], hist
+
+    if code in ("NEG_REAL", "LOW_REAL"):
+        title = "黄金宏观触发{}：美债 10Y 实际利率 {:.2f}%".format(reg.get("short", "击球区"), val)
+        detail = "{}（{}，{}）；{}；{}".format(decomp, ma_txt, c60_txt, cb_lbl, reg.get("action_hint", ""))
+        hist.append({
+            "id": "{}|gold_macro|{}".format(dt, code),
+            "date": dt, "cat": "gold_macro", "module": "黄金宏观", "link": "/gold-macro",
+            "level": "action", "title": title, "detail": detail,
+        })
+    elif code == "ACCUMULATE":
+        title = "黄金宏观进入分批建仓区：美债 10Y 实际利率 {:.2f}%".format(val)
+        detail = "{}（{}，{}）；{}；{}".format(decomp, ma_txt, c60_txt, cb_lbl, reg.get("action_hint", ""))
+        hist.append({
+            "id": "{}|gold_macro|{}".format(dt, code),
+            "date": dt, "cat": "gold_macro", "module": "黄金宏观", "link": "/gold-macro",
+            "level": "warn", "title": title, "detail": detail,
+        })
+    elif code == "TREND_TURN":
+        title = "黄金宏观高位拐点预警：美债 10Y 实际利率 {:.2f}%（{}）".format(val, c60_txt)
+        detail = "{}（{}）；{}；{}".format(decomp, ma_txt, cb_lbl, reg.get("action_hint", ""))
+    else:
+        title = "黄金宏观高息压制中（DFII10 {:.2f}%），观望/持底仓".format(val)
+        detail = "{}（{}，{}）；{}；跌破 1.5% 触发 Bark 建仓提醒，跌破 0.5%/0% 触发强击球区推送。".format(
+            decomp, ma_txt, c60_txt, cb_lbl,
+        )
+
+    return [{
+        "key": "gold_macro", "cat": "gold_macro", "module": "黄金宏观", "link": "/gold-macro",
+        "level": lvl, "date": dt, "title": title, "detail": detail,
+    }], hist
+
+
 def merge_history(new_records, history_file=HISTORY_FILE, max_items=MAX_HISTORY):
     """线程安全合并并持久化历史操作指令记录（按 id 去重，仅在变化时原子写盘）。"""
     with _HISTORY_LOCK:
@@ -874,7 +939,7 @@ def merge_history(new_records, history_file=HISTORY_FILE, max_items=MAX_HISTORY)
 
 def build_ops(results=None, threshold=10.0, mgr=None, rf=None,
               perm=None, iv_series=None, div=None, ubd=None, perm_regime=None,
-              dividend_enhance=None,
+              dividend_enhance=None, gold_macro=None,
               history_file=HISTORY_FILE, today=None):
     """汇总全站各监控模块的操作指令与持久化历史记录。"""
     items = []
@@ -888,6 +953,7 @@ def build_ops(results=None, threshold=10.0, mgr=None, rf=None,
         (_eval_usd_bond, (ubd,)),
         (_eval_perm_regime, (perm_regime,)),
         (_eval_dividend_enhance, (dividend_enhance,)),
+        (_eval_gold_macro, (gold_macro,)),
     ):
         sub_items, sub_hist = fn(*args)
         items.extend(sub_items)

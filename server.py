@@ -412,6 +412,7 @@ PAGES = (
     ("/dividend", "红利"),
     ("/regime", "红利增强"),
     ("/perm-regime", "永久增强"),
+    ("/gold-macro", "黄金宏观"),
 )
 _PAGE_NAMES = {p: n for p, n in PAGES}
 
@@ -452,6 +453,7 @@ _NAV_CSS = """
 <a href="/dividend" data-page="/dividend">红利</a>
 <a href="/regime" data-page="/regime">红利增强</a>
 <a href="/perm-regime" data-page="/perm-regime">永久增强</a>
+<a href="/gold-macro" data-page="/gold-macro">黄金宏观</a>
 </nav>
 <style>
 .pnav{display:inline-flex;align-items:stretch;gap:2px;flex-wrap:nowrap;align-self:stretch}
@@ -548,6 +550,12 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
             return rs._CACHE.peek()
         return rs.compute()
 
+    def _load_gm():
+        import gold_macro_core as gm
+        if cached_only:
+            return gm._CACHE.peek()
+        return gm.compute()
+
     if cached_only:
         res = {
             "rf": roll_futures_core._CACHE.peek(),
@@ -557,6 +565,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
             "ubd": _safe_call(_load_ubd, "ubd"),
             "pr": _safe_call(_load_pr, "pr"),
             "dr": _safe_call(_load_dr, "dr"),
+            "gm": _safe_call(_load_gm, "gm"),
         }
     else:
         tasks = {
@@ -568,6 +577,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
             "ubd": _load_ubd,
             "pr": _load_pr,
             "dr": _load_dr,
+            "gm": _load_gm,
         }
         res = {}
         with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
@@ -578,6 +588,7 @@ def _collect_ops(results, mgr, cached_only=False, include_slow=True):
         results=results, threshold=THRESHOLD, mgr=mgr,
         rf=res["rf"], perm=res["perm"], iv_series=res["iv"],
         div=res["div"], ubd=res["ubd"], perm_regime=res["pr"], dividend_enhance=res["dr"],
+        gold_macro=res["gm"],
     )
 
 
@@ -665,6 +676,7 @@ _PAGE_SLUGS = {
     "/dividend": "dividend",
     "/regime": "regime",
     "/perm-regime": "perm-regime",
+    "/gold-macro": "gold-macro",
 }
 
 
@@ -850,6 +862,16 @@ def _render_page_bytes(path, fast_boot=False, include_slow=True):
             raise RuntimeError("永久增强策略板块渲染失败")
         html = _shell("永久增强策略数据截至 " + d["end"], block,
                       pr.PR_CSS, active=path)
+    elif path == "/gold-macro":
+        import gold_macro_core as gm
+        d = gm.compute()
+        if not d:
+            raise RuntimeError("黄金宏观监控数据不可用")
+        block = gm.render_block(d)
+        if not block:
+            raise RuntimeError("黄金宏观板块渲染失败")
+        html = _shell("黄金宏观监控数据截至 " + d["end"], block,
+                      gm.GM_CSS, active=path)
     else:
         raise RuntimeError("未知页面: " + path)
     raw = html.encode("utf-8")
@@ -1119,7 +1141,7 @@ def _warmup_all():
     """后台错峰无阻塞预热与定时保鲜：低并发防 GIL 与接口限流争抢，首页实盘优先。"""
     if _STOP_EVENT.wait(1.5):
         return
-    sub_pages = ("/usd-bond", "/basis", "/dual", "/permanent")
+    sub_pages = ("/usd-bond", "/gold-macro", "/basis", "/dual", "/permanent")
 
     def warm_one(p, include_slow=True):
         if _STOP_EVENT.is_set():
