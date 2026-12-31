@@ -267,7 +267,7 @@ def _fetch_industry(code):
 
 def _end_year_exclusive():
     """动态截止年份（含当年），杜绝硬编码 2027 导致跨年静默漏抓。"""
-    return datetime.date.today().year + 1
+    return today_cn().year + 1
 
 
 def _years_range():
@@ -544,7 +544,7 @@ def _assemble(cand, names, allrows, finrows, debtrows, inds, prices, t0):
             "fin": fin_out,
             "debt": debt_out,
             "price_end": max(max(p) for p in prices_out.values() if p),
-            "updated": datetime.date.today().isoformat(),
+            "updated": today_cn().isoformat(),
             "market_scan": True}
     atomic_write_json(CACHE_PATH, data)
     _MEM["data"], _MEM["ts"], _MEM["sig"] = data, time.time(), _disk_sig()
