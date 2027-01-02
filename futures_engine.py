@@ -21,6 +21,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 from cache_io import http_get_text
 
+_CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def today_cn():
+    """返回北京时间（Asia/Shanghai, UTC+8）当前日期，避免云端服务器 EST/UTC 时区漂移。"""
+    return datetime.datetime.now(_CN_TZ).date()
+
 FUT_URL = ("https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_x="
            "/InnerFuturesNewService.getDailyKLine?symbol={code}")
 IDX_URL = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
@@ -165,7 +172,7 @@ def fetch_index(index_code, anchor):
     单次最多 2000 条，故按 IDX_CHUNK_YEARS 个自然年分段取数再合并，锚点再远也不会被截断；
     任一段失败即整体失败（fail-closed），不拼接残缺样本。返回 {date: close}，仅保留 >= anchor 的 bar。
     """
-    today = datetime.date.today()
+    today = today_cn()
     segs, beg = [], anchor
     while beg <= today:
         end = min(datetime.date(beg.year + IDX_CHUNK_YEARS - 1, 12, 31), today)
@@ -261,7 +268,7 @@ def fetch_product(prefix, cached_fut=None, cached_spot=None, full=False, today=N
     - 未来尚未挂牌的合约接口返回 None 属正常，跳过；增量抓取网络异常时退回缓存并如实由数据日期体现。
     """
     spec = SPECS[prefix]
-    today = today or datetime.date.today()
+    today = today or today_cn()
     anchor = anchor_date(prefix)
     atxt = anchor.isoformat()
     to_ym = add_months(today.year, today.month, FORWARD_MONTHS)
